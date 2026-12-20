@@ -1494,7 +1494,15 @@ class StudioWorker:
                 "INSERT INTO audit(created,target,action,detail) VALUES (?,?,?,?)",
                 (now, "worker", "studio_job_quarantined", _json({"job_id": row["id"]})),
             )
-        db.execute("RELEASE studio_job")
+        except BaseException:
+            # Storage failures and cancellation must escape the quarantine
+            # path. Some SQLite errors have already rolled back the transaction.
+            if db.in_transaction:
+                db.execute("ROLLBACK TO studio_job")
+            raise
+        finally:
+            if db.in_transaction:
+                db.execute("RELEASE studio_job")
 
     def _load(self, studio, row):
         job = json.loads(row["document"])
@@ -1705,6 +1713,7 @@ class StudioWorker:
         # A claim is already durable. Returning to the poll loop here would
         # recover it as interrupted even though no provider has been called.
         delay = 0.1
+        warned = False
         while True:
             try:
                 # Each attempt checks cancellation and the budget under the
@@ -1713,8 +1722,9 @@ class StudioWorker:
             except sqlite3.OperationalError as error:
                 if not _busy(error):
                     raise
-                if delay == 0.1:
+                if not warned:
                     log.warning("Studio database busy. Retrying agent reservation.")
+                    warned = True
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 1)
 

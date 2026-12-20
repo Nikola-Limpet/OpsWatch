@@ -62,6 +62,24 @@ def workspace(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_isolation_releases_the_job_savepoint_without_committing_partial_work(workspace, cancel):
+    module, config, store, studio = workspace
+    worker = module.StudioWorker(config)
+    db = store.db
+    db.execute("BEGIN IMMEDIATE")
+    failure = asyncio.CancelledError if cancel else sqlite3.OperationalError
+    with pytest.raises(failure):
+        with worker._isolate(studio, {}):
+            db.execute("INSERT INTO state VALUES ('partial', '1')")
+            raise failure()
+    assert db.in_transaction
+    assert store.get("partial") is None
+    with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
+        db.execute("RELEASE studio_job")
+    db.rollback()
+
+
 async def test_empty_reads_and_idle_worker_never_create_runtime_database(tmp_path):
     module = studio_module()
     config = Config(data_dir=str(tmp_path / "not-started"))

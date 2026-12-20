@@ -1,5 +1,6 @@
 """Exercise comment publication without calling GitHub or starting a reviewer."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -49,6 +50,10 @@ def respond(client, *records):
     client.side_effect = [item if isinstance(item, Exception) else json.dumps(item) for item in records]
 
 
+def history_page(page=1):
+    return [dict(POSTED, id=page * 100 + i, body="earlier comment") for i in range(100)]
+
+
 async def publish(*, github="owner/web", number=17, head=HEAD, results=None, authorized=lambda: True):
     return await publish_review(
         "owner",
@@ -71,7 +76,7 @@ async def test_reviews_are_one_commit_pinned_comment_under_the_authenticated_acc
         assert call.kwargs["env"]["GH_HOST"] == "github.com"
         assert "TELEGRAM_BOT_TOKEN" not in call.kwargs["env"]
     assert account.args[0][-1] == "user"
-    assert check.args[0][-1].startswith(ENDPOINT + "/reviews?")
+    assert check.args[0][-1] == ENDPOINT + "/reviews?per_page=100&page=1"
     assert recheck.args[0][-1] == "user"
     assert pull.args[0][-1] == ENDPOINT
     assert post.args[0][4:] == [ENDPOINT + "/reviews", "--method", "POST", "--input", "-"]
@@ -205,8 +210,7 @@ async def test_current_pr_is_rechecked_immediately_before_posting(github, change
 
 @pytest.mark.parametrize("changed", [dict(ACTOR, id=8), dict(ACTOR, login="other")])
 async def test_account_switch_during_pagination_prevents_publication(github, changed):
-    first_page = [dict(POSTED, id=i, body="earlier comment") for i in range(1, 31)]
-    respond(github, ACTOR, first_page, [], changed)
+    respond(github, ACTOR, history_page(), [], changed)
     with pytest.raises(StaleReview, match="account changed"):
         await publish()
     assert github.await_args_list[-2].args[0][-1].endswith("&page=2")
@@ -216,7 +220,6 @@ async def test_account_switch_during_pagination_prevents_publication(github, cha
 
 async def test_authorization_revoked_during_pagination_prevents_publication(github):
     allowed = True
-    other = [dict(POSTED, id=i, body="earlier comment") for i in range(1, 31)]
 
     async def read(argv, **kwargs):
         nonlocal allowed
@@ -225,7 +228,7 @@ async def test_authorization_revoked_during_pagination_prevents_publication(gith
             allowed = False
             return "[]"
         if path.endswith("&page=1"):
-            return json.dumps(other)
+            return json.dumps(history_page())
         return json.dumps({"user": ACTOR, ENDPOINT: PULL}[path])
 
     github.side_effect = read
@@ -235,22 +238,54 @@ async def test_authorization_revoked_during_pagination_prevents_publication(gith
     assert all("--method" not in call.args[0] for call in github.await_args_list)
 
 
-async def test_lost_response_recovers_own_comment_on_later_page_without_reposting(github):
+async def test_full_final_history_page_without_receipt_defers_delivery(github, monkeypatch):
+    monkeypatch.setattr("opswatch.review_comment._MAX_HISTORY_PAGES", 2)
+    respond(github, ACTOR, history_page(), history_page(2))
+    with pytest.raises(RuntimeError, match="page limit"):
+        await publish()
+    assert github.await_count == 3
+    assert github.await_args.args[0][-1].endswith("&page=2")
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_history_timeout_interrupts_pending_page_and_defers_delivery(github, monkeypatch):
+    # The zero budget expires at the first suspension, here during the second page.
+    monkeypatch.setattr("opswatch.review_comment._HISTORY_TIMEOUT", 0)
+
+    async def read(argv, **kwargs):
+        if argv[-1] == "user":
+            return json.dumps(ACTOR)
+        if argv[-1].endswith("&page=1"):
+            return json.dumps(history_page())
+        await asyncio.sleep(0)
+        return "[]"
+
+    github.side_effect = read
+    with pytest.raises(RuntimeError, match="history timed out"):
+        await publish()
+    assert github.await_args.args[0][-1].endswith("&page=2")
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_lost_response_recovers_own_comment_on_later_page_without_reposting(github, monkeypatch):
+    monkeypatch.setattr("opswatch.review_comment._MAX_HISTORY_PAGES", 2)
     respond(github, ACTOR, [], ACTOR, PULL, TimeoutError("private response"))
     with pytest.raises(RuntimeError, match="GitHub review request failed") as caught:
         await publish()
     assert "private" not in str(caught.value)
     different_actor = dict(POSTED, user={"id": 88, "login": "owner"})
     different_commit = dict(POSTED, commit_id="b" * 40)
-    first = [different_actor, different_commit] * 15
-    respond(github, ACTOR, first, [dict(POSTED, html_url="https://untrusted.example")])
+    first, last = history_page(), history_page(2)
+    first[:2] = [different_actor, different_commit]
+    last[-1] = dict(POSTED, html_url="https://untrusted.example")
+    respond(github, ACTOR, first, last)
     assert await publish(authorized=lambda: False) == URL
     assert github.await_args.args[0][-1].endswith("&page=2")
     assert sum("--method" in call.args[0] for call in github.await_args_list) == 1
 
 
 async def test_repeated_history_page_cannot_trigger_a_duplicate_write(github):
-    page = [dict(POSTED, id=i, body="ordinary conversation") for i in range(1, 31)]
+    page = history_page()
     respond(github, ACTOR, page, page)
     with pytest.raises(RuntimeError, match="repeated"):
         await publish()
@@ -264,7 +299,7 @@ async def test_unrelated_comments_never_suppress_an_eligible_review(github):
     assert "--method" in github.await_args.args[0]
 
 
-@pytest.mark.parametrize("invalid", [[{}], {}, None, "private payload"])
+@pytest.mark.parametrize("invalid", [[{}], {}, None, "private payload", history_page() + [POSTED]])
 async def test_invalid_delivery_history_prevents_writes(github, invalid):
     respond(github, ACTOR, invalid)
     with pytest.raises(RuntimeError) as caught:

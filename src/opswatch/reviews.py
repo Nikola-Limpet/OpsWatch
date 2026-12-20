@@ -9,7 +9,15 @@ import time
 
 import yaml
 
-from .account_reviews import ACCOUNT, AUTO_SINCE, SCAN, account_targets, read_state
+from .account_reviews import (
+    ACCOUNT,
+    AUTO_SINCE,
+    BEGIN_IMMEDIATE,
+    SCAN,
+    account_targets,
+    read_state,
+    withdraw_publication,
+)
 from .config import Config
 from .process import run
 from .redact import sanitize
@@ -18,7 +26,7 @@ from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store
 
 SCAN_INTERVAL = 120
-BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
+MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
 
 
 class _DraftPull(ValueError):
@@ -75,24 +83,27 @@ def review_snapshot(config, db):
     repos = account_targets(scope) if scope else _repositories(config)
     jobs = []
     if (
-        repos
-        and db is not None
+        db is not None
         and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_reviews'").fetchone()
     ):
         # One JSON parameter also supports accounts with thousands of repositories.
         mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
+        columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
+        pending = "OR comment_status='pending'" if "comment_status" in columns else ""
         rows = db.execute(
-            """WITH mapped(repository,github,base) AS (
+            f"""WITH mapped(repository,github,base) AS (
                  SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
                  FROM json_each(?)
                ), visible AS (
-                 SELECT m.repository AS mapped_repository,r.* FROM pr_reviews r JOIN mapped m
+                 SELECT coalesce(m.repository,r.github) AS mapped_repository,r.*
+                 FROM pr_reviews r LEFT JOIN mapped m
                  ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                      (m.repository=r.repository AND m.base=r.base))
+                 WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
                )
-               SELECT * FROM visible WHERE status IN ('queued','reviewing')
+               SELECT * FROM visible WHERE status IN ('queued','reviewing') {pending}
                OR id IN (SELECT id FROM visible ORDER BY id DESC LIMIT 20) ORDER BY id DESC""",
-            (json.dumps(mapped),),
+            (json.dumps(mapped), MANUAL_WITHDRAWN if not scope else None),
         )
         jobs = [_public(row) for row in rows]
     return {
@@ -175,8 +186,15 @@ class PullRequests:
                 )
         elif action == "off":
             with self.db as db:
+                db.execute(BEGIN_IMMEDIATE)
+                if self.store.get(ACCOUNT):
+                    db.execute(
+                        "UPDATE pr_reviews SET status='interrupted',updated=?,error=? "
+                        "WHERE status IN ('queued','reviewing') AND auto_since IS NULL AND base=''",
+                        (time.time(), MANUAL_WITHDRAWN),
+                    )
                 db.execute("DELETE FROM state WHERE name IN (?,?,?)", (AUTO_SINCE, ACCOUNT, "review_heads"))
-                db.execute("UPDATE pr_reviews SET comment_status='skipped' WHERE comment_status='pending'")
+                withdraw_publication(db)
                 db.execute(
                     "UPDATE pr_reviews SET status='interrupted',updated=?,error=? "
                     "WHERE status='queued' AND auto_since IS NOT NULL",
@@ -199,7 +217,8 @@ class PullRequests:
                 return True, None
             seen = self.db.execute(
                 "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-                "AND (? IS NULL OR expected_head=?) LIMIT 1",
+                "AND (? IS NULL OR (expected_head=? AND (status!='interrupted' OR started IS NOT NULL))) "
+                "LIMIT 1",
                 (github, number, head, head),
             ).fetchone()
             if seen:
@@ -221,13 +240,19 @@ class PullRequests:
         # Revisit a newer push on the next scan if another job is executing.
         return True, None
 
-    def enqueue(self, repository, number, *, auto_since=None, expected_head=None, base=None, publish=False):
+    def enqueue(self, repository, number, *, auto_since=None, expected_head=None, base=None, approval=None):
         if not isinstance(repository, str) or type(number) is not int or not 1 <= number <= 999999999:
             raise ValueError("Choose a repository and a valid pull request number")
-        repo, limit = self._destination(repository)
         now = time.time()
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
+            repo, limit = self._destination(repository)
+            publish = bool(
+                auto_since is not None
+                and approval
+                and approval["post_comments"]
+                and approval == self.store.get(ACCOUNT)
+            )
             values = (repo.id, repo.github, repo.base or base or "", number)
             handled, request = self._reserve_existing(values, auto_since, expected_head, publish)
             if handled:

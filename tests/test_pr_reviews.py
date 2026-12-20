@@ -230,7 +230,10 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
         "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
     }
     since = jobs.configure_automatic("on")["enabled_since"]
-    jobs.enqueue("web", 17, auto_since=since, expected_head=HEAD, publish=True)
+    scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
+    store.set("review_account", scope)
+    repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
+    jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
     await jobs.execute(jobs.claim())
     result = review_snapshot(config, store.db)["pr_reviews"][0]
     assert len(commands.prompts) == 2

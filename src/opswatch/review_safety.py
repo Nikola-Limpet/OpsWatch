@@ -14,7 +14,7 @@ _TOKEN = re.compile(
     r"(?i)(?:gh[oprsu]_|github_pat_|(?<!\w)sk-|xox[baprs]-|glpat-|sk_live_|rk_live_)"
     r"[\w-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}"
 )
-_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?[ \t]*(?:=|:)[ \t]*""")
+_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?[ \t]*[=:][ \t]*""")
 # Only a self-contained, single-line value may be hidden one line at a time.
 _SCALAR = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*'|[\w./+~-]+)[,;]?[ \t]*""")
 _PATH = re.compile(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Callable
@@ -14,7 +15,9 @@ from .review_safety import safe_report_text
 from .reviewers import Review
 
 _LABELS = {"bugs": "Bug review", "quality": "Code quality"}
-_PAGE_SIZE = 30
+_PAGE_SIZE = 100
+_MAX_HISTORY_PAGES = 10
+_HISTORY_TIMEOUT = 20
 _SENSITIVE = re.compile(
     r"(?i)\b(?:gh[oprsu]_|github_pat_|sk-)[\w-]+|\b[a-z][a-z0-9+.-]{0,31}://\S+|"
     r"(?<![\w./])(?:[A-Z]:[\\/]|[~.]?/|\\\\)\S+"
@@ -118,11 +121,10 @@ def _published_id(review, actor_id, head):
 
 async def _existing(env, endpoint, actor_id, head):
     # Recover the receipt after a lost POST response before attempting any new write.
-    page = 1
     last_ids = set()
-    while True:
+    for page in range(1, _MAX_HISTORY_PAGES + 1):
         reviews = await _api(env, f"{endpoint}?per_page={_PAGE_SIZE}&page={page}")
-        if not isinstance(reviews, list):
+        if not isinstance(reviews, list) or len(reviews) > _PAGE_SIZE:
             raise RuntimeError("Invalid GitHub review list")
         for review in reviews:
             if identity := _published_id(review, actor_id, head):
@@ -133,7 +135,8 @@ async def _existing(env, endpoint, actor_id, head):
         if last_id in last_ids:
             raise RuntimeError("GitHub repeated a review page")
         last_ids.add(last_id)
-        page += 1
+    # A full last page cannot prove that the next page has no receipt.
+    raise RuntimeError("GitHub review history exceeded the page limit")
 
 
 def _check_pull(pull, github: str, number: int, head: str, base: str, base_sha: str):
@@ -181,7 +184,11 @@ async def publish_review(
     actor_id = await _actor_id(env, account)
     pull = f"repos/{github}/pulls/{number}"
     endpoint = f"{pull}/reviews"
-    identity = await _existing(env, endpoint, actor_id, head)
+    try:
+        async with asyncio.timeout(_HISTORY_TIMEOUT):
+            identity = await _existing(env, endpoint, actor_id, head)
+    except TimeoutError:
+        raise RuntimeError("GitHub review history timed out") from None
     if not identity:
         # The CLI can switch accounts while we page through review history.
         if await _actor_id(env, account) != actor_id:

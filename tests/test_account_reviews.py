@@ -367,3 +367,75 @@ async def test_review_service_has_its_own_heartbeat_lock_and_shutdown(account, m
                 await serve(jobs.config, jobs.store)
             worker.cancel()
     assert snapshot(jobs.config)["review_worker"]["status"] == "not_started"
+
+
+async def test_local_publication_revocation_succeeds_offline(account, reviewer, publisher):
+    jobs, repos, query = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    query.reset_mock()
+    query.side_effect = ValueError("Offline")
+    await enable_account(jobs, "OWNER", False)
+    query.assert_not_awaited()
+    assert not public(jobs)["auto_reviews"]["post_comments"]
+    assert public(jobs)["pr_reviews"][0]["comment_status"] == "skipped"
+    await deliver_one(jobs)
+    publisher.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reactivate", [False, True])
+async def test_stale_scan_cannot_restore_publication_during_reservation(account, reactivate):
+    from opswatch.account_reviews import _reserve
+
+    jobs, _, _ = account
+    before = jobs.store.get("review_account")
+    since = jobs.store.get("auto_review_since")
+    await enable_account(jobs, "owner", False)
+    if reactivate:
+        await enable_account(jobs, "owner", True)
+    _reserve(jobs, [(time.time(), FIRST, head())], since, before)
+    assert jobs.claim()["publish"] == 0
+
+
+async def test_withdrawn_unstarted_revision_can_return_after_reactivation(account):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    assert public(jobs)["pr_reviews"][0]["status"] == "queued"
+    jobs.configure_automatic("off")
+    set_head(repos, OLD)
+    await enable_account(jobs, "owner", True)
+    set_head(repos)
+    await scan(jobs)
+    assert jobs.claim()["expected_head"] == NEW
+    assert jobs.claim() is None
+
+
+async def test_disabling_coverage_explicitly_interrupts_manual_account_reviews(account):
+    jobs, _, _ = account
+    repo = public(jobs)["review_repositories"][0]
+    jobs.enqueue(repo["id"], 12)
+    jobs.configure_automatic("off")
+    assert jobs.claim() is None
+    data = public(jobs)
+    assert data["review_repositories"] == []
+    assert data["pr_reviews"][0]["status"] == "interrupted"
+    assert "account coverage was turned off" in data["pr_reviews"][0]["error"]
+
+
+async def test_pending_delivery_stays_visible_outside_recent_history(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    with jobs.db:
+        jobs.db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated) "
+            "VALUES('web',?,'main',?,'passed',1,2)",
+            [(FIRST, n) for n in range(11, 32)],
+        )
+    assert public(jobs)["pr_reviews"][-1]["comment_status"] == "pending"
+    assert len(public(jobs)["pr_reviews"]) == 21
+    await deliver_one(jobs)
+    assert len(public(jobs)["pr_reviews"]) == 20

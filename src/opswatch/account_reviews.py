@@ -13,6 +13,7 @@ from .repairs import DailyLimitReached
 ACCOUNT = "review_account"
 AUTO_SINCE = "auto_review_since"
 SCAN = "auto_review_scan"
+BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
 
 
 class Destination(NamedTuple):
@@ -48,23 +49,47 @@ def account_targets(scope):
     }
 
 
+def withdraw_publication(db):
+    db.execute(
+        "UPDATE pr_reviews SET publish=0,comment_status='skipped' "
+        "WHERE publish=1 AND (status IN ('queued','reviewing') OR comment_status='pending')"
+    )
+
+
+def _disable_comments(requests, account):
+    # Revocation must work while offline. Advance the revision so an old scan
+    # cannot grant itself permission after publication is turned back on.
+    with requests.db as db:
+        db.execute(BEGIN_IMMEDIATE)
+        scope = requests.store.get(ACCOUNT)
+        if not scope:
+            return False
+        if scope["account"].casefold() != account.casefold():
+            raise ValueError("Disable automatic reviews before switching GitHub accounts.")
+        scope["post_comments"] = False
+        scope["revision"] = scope.get("revision", 0) + 1
+        _write(db, ACCOUNT, scope)
+        withdraw_publication(db)
+        return True
+
+
 async def enable_account(requests, account, post_comments, *, baseline=None):
     """Record current open heads without reviewing historical PRs on first activation."""
+    if not post_comments and _disable_comments(requests, account):
+        return
     since = time.time()
+    previous = requests.store.get(ACCOUNT)
     login, repos = await inventory(account)
     with requests.db as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.execute(BEGIN_IMMEDIATE)
         existing = requests.store.get(ACCOUNT)
+        if existing != previous:
+            raise ValueError("Review settings changed while verifying the GitHub account. Please retry.")
         if existing and existing["account"] != login:
             raise ValueError("Disable automatic reviews before switching GitHub accounts.")
         if existing and requests.store.get(AUTO_SINCE) is not None:
             existing["post_comments"] = post_comments
             _write(db, ACCOUNT, existing)
-            if not post_comments:
-                db.execute(
-                    "UPDATE pr_reviews SET publish=0,comment_status='skipped' "
-                    "WHERE publish=1 AND (status IN ('queued','reviewing') OR comment_status='pending')"
-                )
             return
         if baseline is None:
             heads = {
@@ -146,7 +171,7 @@ def _reserve(requests, candidates, since, scope):
                 auto_since=since,
                 expected_head=pull.head,
                 base=pull.base,
-                publish=scope["post_comments"],
+                approval=scope,
             )
         except DailyLimitReached:
             pending = sum(
@@ -178,7 +203,7 @@ async def scan_account(requests, scope, since):
         return
     observed, candidates = _eligible(repos, requests.store.get("review_heads", {}), since, now)
     with requests.db as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.execute(BEGIN_IMMEDIATE)
         if requests.store.get(AUTO_SINCE) != since or requests.store.get(ACCOUNT) != scope:
             return
         scope["repositories"] = sorted(repos)

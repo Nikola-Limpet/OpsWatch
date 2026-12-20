@@ -131,10 +131,16 @@ the review stays in OpsWatch.
 
 Before posting, the worker checks the destination, account, open and ready state, base branch,
 both commit IDs and local authorization. If delivery is uncertain, it looks for the existing
-review before retrying. Check **Agent reviews** for the delivery status and the link to a
-posted review. Run `opswatch auto-reviews on --account YOUR_LOGIN` without `--post-comments`
-to keep scanning with comments disabled. Run `opswatch auto-reviews off` to stop discovery
-and withdraw queued automatic requests and pending comments. Posted comments remain on GitHub.
+review before retrying. Each lookup checks up to 1,000 reviews over at most 20 seconds.
+An incomplete lookup defers publication to avoid a duplicate. **Agent reviews** shows
+pending deliveries, failed attempts and links to posted comments.
+
+Run `opswatch auto-reviews on --account YOUR_LOGIN` without `--post-comments` to keep
+scanning with comments disabled. For the configured account this works offline and
+withdraws pending comments. Turning publication back on applies to future reviews.
+Run `opswatch auto-reviews off` to stop discovery and withdraw queued automatic requests
+and pending comments. Unfinished manual reviews that relied on account coverage appear as
+interrupted. Posted comments remain on GitHub.
 
 ## When work stops moving
 

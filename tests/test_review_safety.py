@@ -2,6 +2,7 @@
 
 import pytest
 
+from opswatch.redact import redact_text
 from opswatch.review_safety import MAX_PATCH_BYTES, prepare_review, safe_report_text
 
 SECRET = "sensitive-sample-not-for-inference"
@@ -15,6 +16,50 @@ def patch(name, change, *, old=None):
 
 
 VISIBLE = patch("logic.py", "+def total(price, n):\n+    return price + n")
+
+
+@pytest.mark.parametrize("allow_partial", [True, False])
+def test_diff_markers_do_not_turn_decorators_into_addresses(allow_partial):
+    raw = patch("views.py", '+@app.route("/health")\n+def health(): ...')
+    result = prepare_review(raw, allow_partial=allow_partial)
+    assert result.batches[0] == raw
+    assert not result.limited
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "+owner+alerts@example.org",
+        "-owner@example.org",
+        " owner@example.org",
+        "++@example.org",
+        "--@example.org",
+        '+@app.route("owner@example.org")',
+        '-@app.route("owner@example.org")',
+        f'+@app.route("ghp_{SECRET}")',
+    ],
+)
+def test_diff_markers_do_not_exempt_sensitive_source_text(line):
+    raw = patch("logic.py", f"{line}\n+keep()")
+    result = prepare_review(raw, allow_partial=True)
+    assert result.limited
+    assert result.batches[0] == raw.replace(line, line[0] + "[line omitted]")
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_decorator_handling_keeps_whole_block_secret_detection(monkeypatch):
+    monkeypatch.setenv("SERVICE_PRIVATE_KEY", "+@one.example\n+@two.example")
+    raw = patch("logic.py", "+@one.example\n+@two.example")
+    result = prepare_review(raw + VISIBLE, allow_partial=True)
+    assert result.batches[0] == VISIBLE
+    assert result.limited
+
+
+@pytest.mark.parametrize("address", ["+@example.org", "-@example.org"])
+def test_free_text_and_reviewer_outputs_have_no_diff_markers(address):
+    assert redact_text(address) == "[email redacted]"
+    assert safe_report_text(address, 700) == "[redacted]"
 
 
 @pytest.mark.parametrize(

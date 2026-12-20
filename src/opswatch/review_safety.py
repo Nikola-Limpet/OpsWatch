@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import re
-import sys
 from io import StringIO
 from typing import NamedTuple
 
-from .redact import SECRET_KEY, redact_text
+from .redact import SECRET_KEY, redact_diff, redact_text
 from .review_batches import MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
 
 _KEY_BOUNDARY = re.compile(r"-----(?:BEGIN|END) [^\r\n]*PRIVATE KEY-----", re.I)
@@ -100,7 +99,7 @@ def _safe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
     # name and value or the ends of a private key in separate reviewer prompts.
-    masked = redact_text(block, sys.maxsize)
+    masked = redact_diff(block)
     if block.count("\n") != masked.count("\n"):
         return "", 0
     lines = StringIO()

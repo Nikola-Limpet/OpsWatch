@@ -51,9 +51,11 @@ Inference sends the diff and relevant context to the Codex provider. Only enable
 you can share with it.
 
 The worker screens each complete file diff locally before dividing it into batches. It
-hides lines with detected secrets or email addresses and omits credential files, files
-with ambiguous multiline values, private keys, binary data or unreadable text. The filter
-cannot recognize every possible secret. Keep credentials out of source control.
+hides lines with detected secrets or email addresses. Git's `+` and `-` markers leave
+decorators such as `@pytest.mark.parametrize` visible. A sensitive argument still hides
+the entire line. The worker omits credential files, files with ambiguous multiline values,
+private keys, binary data or unreadable text. The filter cannot recognize every possible
+secret. Keep credentials out of source control.
 
 **Partial review** means some changes still need manual inspection. The dashboard and
 GitHub comment label these reviews even when the agents found no issues in the visible
@@ -131,9 +133,9 @@ to mapped coverage or changing accounts. Turning discovery back on starts a new 
 The default is four review requests per rolling 24 hours. Each request uses one slot when
 the reviewers start, including requests that later fail. Each batch uses two Codex calls.
 For example, a PR split into 250 batches uses 500 calls and one slot. Additional eligible
-PRs wait for a slot and are reconsidered
-on later scans. Check the worker, backlog and scan warnings in **Agent reviews** or run
-`opswatch auto-reviews status` for the latest scan. The worker retries temporary GitHub
+PRs wait for a slot and are reconsidered on later scans. Check the worker, backlog and scan
+warnings in **Agent reviews** or run `opswatch auto-reviews status` for the latest scan.
+The worker retries temporary GitHub
 read failures before automatic reviews for up to 24 hours. A restart can resume an interrupted
 fetch. Once the reviewers have started, an interrupted job needs a manual re-review.
 

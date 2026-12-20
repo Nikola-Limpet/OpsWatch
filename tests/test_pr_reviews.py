@@ -222,26 +222,49 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
     assert "private-value" not in str(result)
 
 
-@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
-async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
-    workspace, commands, verdict
-):
+async def run_automatic_review(workspace, commands):
     config, store, jobs = workspace
     commands.metadata["isDraft"] = False
-    commands.diff = DIFF + '+token = "sensitive-input"\n'
-    commands.metadata["additions"] = 2
-    commands.results[1] = {
-        "verdict": verdict,
-        "summary": "cart.py:1 ghp_sensitiveoutput",
-        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
-    }
     since = jobs.configure_automatic("on")["enabled_since"]
     scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
     store.set("review_account", scope)
     repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
     jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
     await jobs.execute(jobs.claim())
-    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    return review_snapshot(config, store.db)["pr_reviews"][0]
+
+
+async def test_automatic_review_sends_decorator_only_changes_to_both_reviewers(workspace, commands):
+    commands.diff = """diff --git a/test_cart.py b/test_cart.py
+--- a/test_cart.py
++++ b/test_cart.py
+@@ -1,2 +1,2 @@
+-@pytest.mark.skip
++@pytest.mark.parametrize("count", [0, 1])
+ def test_cart(count):
+"""
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert not result["coverage_limited"]
+    assert result["comment_status"] == "pending"
+    assert {review["role"] for review in result["reviews"]} == {"bugs", "quality"}
+    assert len(commands.prompts) == 2
+    assert all(commands.diff in prompt for prompt in commands.prompts)
+
+
+@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
+async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
+    workspace, commands, verdict
+):
+    _, store, _ = workspace
+    commands.metadata["additions"] = 2
+    commands.diff = DIFF + '+token = "sensitive-input"\n'
+    commands.results[1] = {
+        "verdict": verdict,
+        "summary": "cart.py:1 ghp_sensitiveoutput",
+        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
+    }
+    result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
     for prompt in commands.prompts:
         assert "sensitive-input" not in prompt
@@ -624,17 +647,6 @@ def large_pr(commands, *, filtered=False):
     commands.results = [dict(verdict="pass", summary=f"Batch notes {n}", findings=[]) for n in range(6)]
 
 
-async def run_account_pr(workspace):
-    config, store, jobs = workspace
-    since = jobs.configure_automatic("on")["enabled_since"]
-    scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
-    store.set("review_account", scope)
-    repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
-    jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
-    await jobs.execute(jobs.claim())
-    return review_snapshot(config, store.db)["pr_reviews"][0]
-
-
 @pytest.mark.parametrize("filtered", [False, True])
 async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot(
     workspace, commands, monkeypatch, filtered
@@ -655,7 +667,7 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
 
     monkeypatch.setattr("opswatch.reviews.run", run_pair)
     async with asyncio.timeout(10):
-        result = await run_account_pr(workspace)
+        result = await run_automatic_review(workspace, commands)
     assert progress == [0, 0, 1, 1, 2, 2]
     assert result["status"] == ("partial" if filtered else "passed")
     assert result["comment_status"] == "pending"
@@ -695,7 +707,7 @@ async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comm
     commands.results[5].update(
         verdict="changes_requested", findings=["last.py:9 bug", "last.py:10 ghp_synthetic_hidden_report"]
     )
-    result = await run_account_pr(workspace)
+    result = await run_automatic_review(workspace, commands)
     assert result["status"] == "changes_requested"
     assert result["comment_status"] == "pending"
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
@@ -709,7 +721,7 @@ async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comm
 async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
     large_pr(commands)
     commands.results[2] = TimeoutError("private failure")
-    result = await run_account_pr(workspace)
+    result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 4
     assert result["status"] == "blocked"
     assert result["comment_status"] == "skipped"
@@ -722,7 +734,7 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
 async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands):
     large_pr(commands)
     commands.after_review = {"headRefOid": "f" * 40}
-    result = await run_account_pr(workspace)
+    result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
     assert result["review_progress"]["completed"] == 1
     assert result["status"] == "blocked"

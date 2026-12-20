@@ -157,6 +157,7 @@ class Service:
                 if not target.enabled:
                     continue
                 if isinstance(result, Exception):
+                    self.next_check[target.id] = time.monotonic() + target.interval_seconds
                     log.error("%s collection failed: %s", target.id, redact_text(str(result), 300))
                     self.store.observe(
                         Observation(

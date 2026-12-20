@@ -16,12 +16,19 @@ QUIET_SECONDS = 15 * 60
 
 
 class Store:
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, *, timeout: float = 10):
         directory = Path(data_dir)
         self.directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
-        self.db = sqlite3.connect(directory / "opswatch.sqlite3", timeout=10)
+        self.db = sqlite3.connect(directory / "opswatch.sqlite3", timeout=timeout)
+        try:
+            self._initialize(directory)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize(self, directory: Path):
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""

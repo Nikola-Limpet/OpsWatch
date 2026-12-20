@@ -24,7 +24,7 @@ import yaml
 
 from .agent import Agent
 from .config import Config, load_config
-from .health import monitor_status, recent_sample
+from .health import monitor_status, recent, recent_sample
 from .pstack import catalog, incident_playbook, workflow_document
 from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
@@ -121,6 +121,11 @@ def _state(db, key, default=None):
 
 
 HOURLY_LIMIT = "Hourly agent limit reached. Recorded evidence remains available."
+_BUDGET_FAILURE = (
+    "status='failed' AND CASE WHEN json_valid(document) THEN json_extract(document,'$.error')=? "
+    "AND json_type(document,'$.agent_run_id') IS NULL END"
+)
+_BUDGET_ERROR = "Agent execution failed. " + HOURLY_LIMIT
 
 
 def _agent_budget(config, db):
@@ -1407,6 +1412,64 @@ def _busy(error):
     return getattr(error, "sqlite_errorcode", 0) & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
+# Both the dashboard and bridge poll the same database. Share a heartbeat well
+# inside the 30-second stale threshold, independently of cancellation polling.
+_HEARTBEAT_INTERVAL = 5
+_SQLITE_WAIT = 0.025
+_BUSY_GRACE = 3
+
+
+def _fresh_heartbeat(db):
+    try:
+        last = _state(db, "studio_heartbeat")
+    except (TypeError, ValueError, RecursionError):
+        # A damaged timestamp must not prevent the worker from replacing it.
+        return False
+    return recent(last, time.time(), _HEARTBEAT_INTERVAL)
+
+
+def _heartbeat(store):
+    if not _fresh_heartbeat(store.db):
+        store.set("studio_heartbeat", time.time())
+
+
+def _poll_status(path: Path) -> tuple[bool, bool]:
+    """Return whether there is work to claim or a heartbeat to refresh."""
+    # This read only avoids idle writes. The actual claim still rechecks under
+    # BEGIN IMMEDIATE, including orphan recovery and pre-inference quota failures.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=_SQLITE_WAIT)) as db:
+        if not _exists(db, "studio_jobs"):
+            return False, False
+        pending = db.execute(
+            f"SELECT 1 FROM studio_jobs WHERE status IN ('queued','running') OR ({_BUDGET_FAILURE}) LIMIT 1",
+            (_BUDGET_ERROR,),
+        ).fetchone()
+        return pending is not None, not _fresh_heartbeat(db)
+
+
+async def _retry_busy(phase, operation, *, keep_retrying=False):
+    """Retry a single SQLite operation after rollback. Never replay an agent call."""
+    deadline = time.monotonic() + _BUSY_GRACE
+    delay = 0.05
+    warned = False
+    while True:
+        try:
+            return operation()
+        except sqlite3.OperationalError as error:
+            if not _busy(error):
+                raise
+            if time.monotonic() >= deadline:
+                if not keep_retrying:
+                    raise  # The outer poll warns and defers this operation.
+                if not warned:
+                    log.warning("Studio database busy. Retrying %s.", phase)
+                    warned = True
+            else:
+                log.debug("Studio database busy. Retrying %s.", phase)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 1 if keep_retrying else 0.25)
+
+
 @contextmanager
 def _retry_on_next_poll():
     """Let SQLite contention delay a poll without retrying an agent request."""
@@ -1592,10 +1655,7 @@ class StudioWorker:
         # Earlier versions failed before inference at the quota boundary. Resume those
         # exact requests, without retrying provider failures or archived conversations.
         rows = studio.db.execute(
-            "SELECT * FROM studio_jobs WHERE status='failed' AND CASE WHEN json_valid(document) "
-            "THEN json_extract(document,'$.error')=? AND json_type(document,'$.agent_run_id') IS NULL "
-            "END ORDER BY sequence DESC",
-            ("Agent execution failed. " + HOURLY_LIMIT,),
+            f"SELECT * FROM studio_jobs WHERE {_BUDGET_FAILURE} ORDER BY sequence DESC", (_BUDGET_ERROR,)
         ).fetchall()
         for row in rows:
             with self._isolate(studio, row):
@@ -1712,21 +1772,7 @@ class StudioWorker:
     async def _reserve_when_ready(self, studio):
         # A claim is already durable. Returning to the poll loop here would
         # recover it as interrupted even though no provider has been called.
-        delay = 0.1
-        warned = False
-        while True:
-            try:
-                # Each attempt checks cancellation and the budget under the
-                # write lock. A failed transaction leaves no pending receipt.
-                return self._reserve(studio)
-            except sqlite3.OperationalError as error:
-                if not _busy(error):
-                    raise
-                if not warned:
-                    log.warning("Studio database busy. Retrying agent reservation.")
-                    warned = True
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 1)
+        return await _retry_busy("agent reservation", lambda: self._reserve(studio), keep_retrying=True)
 
     def _problems(self, text, job, private):
         try:
@@ -1794,19 +1840,12 @@ class StudioWorker:
     async def _persist(self, studio, job, status, **result):
         # Keep the completed result in memory during contention. BEGIN IMMEDIATE
         # serializes the terminal-state check and receipt write with job_cancel.
-        delay = 0.1
-        while True:
-            try:
-                with studio.db:
-                    studio.db.execute("BEGIN IMMEDIATE")
-                    studio._finish(job, status, **result)
-                return
-            except sqlite3.OperationalError as error:
-                if not _busy(error):
-                    raise
-                log.warning("Studio database busy. Retrying job save.")
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 2)
+        def save():
+            with studio.db:
+                studio.db.execute("BEGIN IMMEDIATE")
+                studio._finish(job, status, **result)
+
+        await _retry_busy("job save", save, keep_retrying=True)
 
     async def _invoke(self, studio, job, private):
         prompt = _prompt(job["kind"], private)
@@ -1817,13 +1856,19 @@ class StudioWorker:
                 return await agent.invoke(prompt)
 
         task = asyncio.create_task(invoke())
+
+        def running():
+            # Recheck cancellation on every retry, even when a heartbeat is delayed.
+            if studio._get("jobs", job["id"], "Agent job")["status"] != "running":
+                return False
+            if not task.done():
+                _heartbeat(studio.store)
+            return True
+
         try:
             while not task.done():
                 with _retry_on_next_poll():
-                    studio.store.set("studio_heartbeat", time.time())
-                with _retry_on_next_poll():
-                    current = studio._get("jobs", job["id"], "Agent job")
-                    if current["status"] != "running":
+                    if not await _retry_busy("agent poll", running):
                         return None
                 await asyncio.wait({task}, timeout=0.25)
             if task.cancelled():
@@ -1865,35 +1910,39 @@ class StudioWorker:
                 )
             raise
         finally:
-            with _retry_on_next_poll():
-                studio.store.set("studio_heartbeat", time.time())
+            if not asyncio.current_task().cancelling():
+                with _retry_on_next_poll():
+                    await _retry_busy("heartbeat", lambda: _heartbeat(studio.store))
 
     async def run_once(self) -> bool:
         path = Path(self.config.data_dir).resolve() / "opswatch.sqlite3"
         if not path.exists():
             return False
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
-            if not _exists(db, "studio_jobs"):
-                return False
+        pending, heartbeat_due = await _retry_busy("queue read", lambda: _poll_status(path))
+        if not pending and not heartbeat_due:
+            return False
         lock_path = path.with_name("studio-worker.lock")
         with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
-            with closing(Store(self.config.data_dir)) as store:
-                # Keep synchronous waits short even on the first heartbeat
-                # and claim so the host can process cancellation and shutdown.
-                store.db.execute("PRAGMA busy_timeout=100")
+
+            def open_store():
+                return Store(self.config.data_dir, timeout=_SQLITE_WAIT)
+
+            with closing(await _retry_busy("database setup", open_store)) as store:
+                await _retry_busy("heartbeat", lambda: _heartbeat(store))
+                if not pending:
+                    return False
                 try:
                     self.config = _scope_config(self.config)
                 except ValueError as error:
                     # Retain the last valid budget. Scope validation still fails
                     # closed before invoking an agent for an invalid workspace.
                     log.warning("Studio settings reload failed. %s", error)
-                studio = Studio(self.config, store)
-                store.set("studio_heartbeat", time.time())
-                claimed = self._claim(studio)
+                studio = await _retry_busy("Studio setup", lambda: Studio(self.config, store))
+                claimed = await _retry_busy("job claim", lambda: self._claim(studio))
                 if claimed:
                     await self._execute(studio, *claimed)
                     return True

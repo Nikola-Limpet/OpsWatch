@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import importlib.util
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -543,6 +544,131 @@ async def test_removed_application_fails_queued_work_before_spending_agent_budge
     assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
 
 
+async def test_idle_workers_share_one_heartbeat_without_claiming_a_write_lock(workspace, monkeypatch):
+    module, config, store, _ = workspace
+    clock = [10_000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    first, second = module.StudioWorker(config), module.StudioWorker(config)
+    assert not await first.run_once()
+    initial = store.get("studio_heartbeat")
+    assert initial == clock[0]
+    # The bridge must be able to read an empty queue while the monitor writes.
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        clock[0] += 2
+        assert not await second.run_once()
+        assert store.get("studio_heartbeat") == initial
+    clock[0] += 5
+    assert not await second.run_once()
+    assert store.get("studio_heartbeat") == clock[0]
+    assert module.studio_snapshot(config)["worker"]["status"] == "running"
+
+
+@pytest.mark.parametrize("value", ["not JSON", "null", "1e30"])
+async def test_worker_replaces_an_invalid_or_future_heartbeat(workspace, value):
+    module, config, store, _ = workspace
+    with store.db:
+        store.db.execute("INSERT INTO state VALUES('studio_heartbeat',?)", (value,))
+    assert not await module.StudioWorker(config).run_once()
+    assert module.studio_snapshot(config)["worker"]["status"] == "running"
+    assert 0 < store.get("studio_heartbeat") <= time.time()
+
+
+@pytest.mark.parametrize(
+    ("queued", "upgrade"),
+    [
+        (False, None),
+        (True, None),
+        (False, "DELETE FROM state WHERE name='last_incident_id'"),
+        (True, "DROP INDEX studio_job_queue"),
+    ],
+)
+async def test_monitor_write_burst_clears_in_the_same_studio_poll(
+    workspace, monkeypatch, caplog, queued, upgrade
+):
+    module, config, store, studio = workspace
+    if queued:
+        action(studio, "report_create")
+        store.set("studio_heartbeat", time.time())
+    if upgrade:
+        # An older workspace may need a write while opening the store or Studio.
+        with store.db:
+            store.db.execute(upgrade)
+    calls = []
+
+    async def invoke(self, prompt):
+        calls.append(prompt)
+        return "Saved exactly once"
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    store.db.execute("BEGIN IMMEDIATE")
+    release = asyncio.get_running_loop().call_later(0.32, store.db.rollback)
+    try:
+        assert await asyncio.wait_for(module.StudioWorker(config).run_once(), 3) is queued
+        assert not store.db.in_transaction
+    finally:
+        release.cancel()
+        store.db.rollback()
+    assert "Studio database busy" not in caplog.text
+    assert store.get("studio_heartbeat")
+    assert len(calls) == int(queued)
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == int(queued)
+
+
+async def test_sustained_write_lock_still_warns_and_leaves_queued_work_intact(workspace, monkeypatch, caplog):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")["job"]
+    store.set("studio_heartbeat", time.time())
+    monkeypatch.setattr(module, "_BUSY_GRACE", 0.1)
+    worker = module.StudioWorker(config)
+    stop = asyncio.Event()
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        task = asyncio.create_task(worker.serve(stop))
+        try:
+            async with asyncio.timeout(3):
+                while "Studio database busy" not in caplog.text:
+                    await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 1)
+        assert studio._get("jobs", queued["id"], "Job")["status"] == "queued"
+        assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
+
+
+async def test_stop_during_contention_releases_worker_lock_without_spending_budget(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    waiting = asyncio.Event()
+    worker = module.StudioWorker(config)
+    original = worker._claim
+
+    def claim(current):
+        waiting.set()
+        return original(current)
+
+    async def invoke(self, prompt):
+        return "Second worker"
+
+    monkeypatch.setattr(worker, "_claim", claim)
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    store.set("studio_heartbeat", time.time())
+    stop = asyncio.Event()
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        task = asyncio.create_task(worker.serve(stop))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            assert not await module.StudioWorker(config).run_once()
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 1)
+        assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
+    assert await module.StudioWorker(config).run_once()
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+    assert studio._get("reports", queued["report"]["id"], "Report")["content"] == "Second worker"
+
+
 async def test_worker_resumes_queued_work_after_a_temporary_write_lock(workspace, monkeypatch, caplog):
     module, config, store, studio = workspace
     queued = action(studio, "report_create")
@@ -567,6 +693,7 @@ async def test_worker_resumes_queued_work_after_a_temporary_write_lock(workspace
 
     monkeypatch.setattr(worker, "_claim", claim_with_contention)
     monkeypatch.setattr(Agent, "invoke", invoke)
+    caplog.set_level(logging.DEBUG, logger=module.__name__)
     original_run = worker.run_once
 
     async def finish_after_job():
@@ -577,6 +704,7 @@ async def test_worker_resumes_queued_work_after_a_temporary_write_lock(workspace
     await asyncio.wait_for(worker.serve(stop), 6)
     assert attempts == 2
     assert "Studio database busy" in caplog.text
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
     assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
     result = action(studio, "report_read", {"report_id": queued["report"]["id"]})
     assert result["report"]["status"] == "succeeded"
@@ -584,6 +712,7 @@ async def test_worker_resumes_queued_work_after_a_temporary_write_lock(workspace
 
 async def test_busy_heartbeat_preserves_an_inflight_response(workspace, monkeypatch):
     module, config, store, studio = workspace
+    monkeypatch.setattr(module, "_HEARTBEAT_INTERVAL", 0)
     queued = action(studio, "report_create")
     started, missed = asyncio.Event(), asyncio.Event()
     original_set = Store.set
@@ -1476,6 +1605,7 @@ async def test_real_run_matching_legacy_budget_error_is_never_reinvoked(workspac
 
 async def test_storage_error_cleans_up_live_provider_and_recovers_receipt(workspace, monkeypatch):
     module, config, store, studio = workspace
+    monkeypatch.setattr(module, "_HEARTBEAT_INTERVAL", 0)
     queued = action(studio, "report_create")
     started, finished = asyncio.Event(), asyncio.Event()
     original = Store.set

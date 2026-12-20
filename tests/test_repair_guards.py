@@ -313,3 +313,103 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
     assert result["status"] == "pr_open"
     assert result["commit_sha"] == "c" * 40
     assert result["summary"] == "Check missing customer"
+
+
+async def test_setup_refreshes_both_the_prompt_and_the_durable_repair_evidence(worker, monkeypatch):
+    worker.jobs.enqueue_automatic()
+    job = worker.jobs.claim()
+    latest = "TypeError: invalid customer record at src/order.ts:95"
+    prompts = []
+
+    def update():
+        worker.store.observe(
+            Observation(
+                "web",
+                "error",
+                "application error",
+                False,
+                "Still failing",
+                {"message": latest},
+                immediate=True,
+            ),
+            worker.config,
+        )
+
+    def observe(argv, kwargs):
+        if argv[0] == "codex":
+            prompts.append(kwargs["stdin"])
+
+    result, _ = await run_job(worker, monkeypatch, job, "setup", update, observe)
+    assert result["status"] == "pr_open"
+    assert latest in prompts[0]
+    assert result["evidence"]["evidence"]["message"] == latest
+    assert result["evidence"]["occurrences"] == 3
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("change", ["key", "opened"])
+def test_a_reused_legacy_reference_cannot_attach_an_old_job_to_another_failure(worker, automatic, change):
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    jobs = worker.jobs
+    ref = worker.store.incidents()[0]["ref"]
+    queued = jobs.enqueue_automatic()[0] if automatic else jobs.enqueue(ref, "owner")
+    # Simulate pre-upgrade databases with an old job and a recycled incident number.
+    with worker.store.db as db:
+        if change == "key":
+            db.execute("UPDATE incidents SET key='different-error'")
+        else:
+            db.execute("UPDATE incidents SET opened=opened-120")
+    new = jobs.enqueue_automatic()[0] if automatic else jobs.enqueue(ref, "owner")
+    assert new["id"] != queued["id"]
+    assert jobs.claim()["id"] == new["id"]
+    assert jobs.get(queued["id"])["status"] == "cancelled"
+    assert "reused" in jobs.get(queued["id"])["summary"]
+
+
+@pytest.mark.parametrize("setting", ["max_per_day", "auto_fix_cooldown_seconds"])
+def test_worker_honors_stricter_saved_limits_without_restart(worker, tmp_path, setting):
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    job = worker.jobs.enqueue_automatic()[0]
+    worker.jobs.update(job["id"], "blocked")
+    now = time.time()
+    condition = Observation(
+        "web",
+        "another",
+        "application error",
+        False,
+        "Another failure",
+        {"message": "TypeError: invalid record at src/order.ts:15"},
+        immediate=True,
+    )
+    worker.store.observe(condition, worker.config, now - 180)
+    worker.store.observe(condition, worker.config, now)
+    path = worker.config._source_path = tmp_path / "settings.yaml"
+    saved = worker.config.model_copy(deep=True)
+    setattr(saved.repair, setting, 1 if setting == "max_per_day" else 3600)
+    path.write_text(saved.model_dump_json())
+    assert worker.jobs.enqueue_automatic() == []
+    if setting == "max_per_day":
+        with pytest.raises(ValueError, match="Daily repair-job limit"):
+            worker.jobs.enqueue(worker.store.incidents()[0]["ref"], "owner")
+    assert len(worker.jobs.list()) == 1
+
+
+def test_job_record_preserves_all_checked_paths_and_redacts_each_entry(worker):
+    job = worker.jobs.enqueue_automatic()[0]
+    paths = [f"src/file{i}.py" for i in range(50)]
+    checks = [f"check-{i}" for i in range(22)] + ["verify token=private-value"]
+    worker.jobs.update(job["id"], "publishing", changed_files=paths, checks=checks)
+    recorded = worker.jobs.get(job["id"])
+    assert recorded["changed_files"] == paths
+    assert len(recorded["checks"]) == len(checks)
+    assert "private-value" not in recorded["checks"][-1]
+
+
+def test_unrelated_incidents_cannot_hide_eligible_work_beyond_dashboard_limit(worker):
+    with worker.store.db as db:
+        db.executemany(
+            "INSERT INTO incidents(target,key,kind,evidence,status,updated) "
+            "VALUES('other',?,'security','{}','open',?)",
+            [(f"scan:{n}", time.time()) for n in range(201)],
+        )
+    assert worker.jobs.enqueue_automatic()[0]["incident"] == "OW-0001"

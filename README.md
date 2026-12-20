@@ -146,8 +146,11 @@ with networking disabled. GitHub credentials are reserved for the controller's G
 Use trusted repositories and commands. Setup and checks still run locally under the worker's
 operating-system account, with its file access and network privileges.
 
-Validation must leave the staged patch, branch and tracked files unchanged. The controller pushes
-one commit containing the validated tree on the original base. The draft describes the incident
+Validation must leave the staged patch, branch and tracked files unchanged. Changes under
+`.github/workflows/` or `.github/actions/` stop for local review because a branch push can
+trigger CI before draft review. Keep [workflow permissions](https://docs.github.com/en/actions/reference/security/secure-use)
+narrow even for ordinary application patches. The controller pushes one commit containing
+the validated tree on the original base. The draft describes the incident
 reference and check count. Review the detailed summary and command list locally before merging.
 
 ## Agent Studio and engineering workflow

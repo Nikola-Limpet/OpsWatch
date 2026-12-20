@@ -110,6 +110,9 @@ def validate_paths(paths: list[str]):
         path = Path(value)
         if path.is_absolute() or ".." in path.parts:
             raise ValueError("Invalid changed path")
+        # A workflow can run on the branch push, before draft PR review.
+        if path.as_posix().casefold().startswith((".github/workflows/", ".github/actions/")):
+            raise ValueError(f"GitHub Actions changes require local review before publication: {value}")
         if any(
             (part.startswith(".env") and part not in {".env.example", ".env.sample"})
             or part
@@ -157,6 +160,27 @@ async def _commit_patch(command, tree: Path, base: str, branch: str, staged: str
         raise ValueError("Git returned an invalid commit ID")
     await command(["git", "update-ref", f"refs/heads/{branch}", commit, base], cwd=tree)
     return commit
+
+
+class DailyLimitReached(ValueError):
+    """The rolling limit was reached while reserving a repair job."""
+
+
+def _same_incident(original: dict, current: dict | None) -> bool:
+    # Legacy workspaces could recycle the numeric reference after retention.
+    return current is not None and all(
+        original.get(key) == current[key] for key in ("target", "key", "opened")
+    )
+
+
+def _job_fields(values: dict) -> dict:
+    # The general evidence sanitizer truncates lists at 20. Keep all validated
+    # paths and check names so the local publication record is complete.
+    fields = sanitize(values)
+    for key in ("changed_files", "checks"):
+        if key in values:
+            fields[key] = [sanitize(entry) for entry in values[key]]
+    return fields
 
 
 class Repairs:
@@ -217,7 +241,9 @@ class Repairs:
             repeats = item["occurrences"]
         if item["kind"] != "application error" or not code_error_evidence(message) or repeats < 2:
             return "Current evidence does not justify an automatic code repair"
-        if now - item["opened"] < settings.auto_fix_delay_seconds:
+        if now - item["opened"] < max(
+            settings.auto_fix_delay_seconds, self.config.repair.auto_fix_delay_seconds
+        ):
             return "Incident has not persisted long enough"
         if not 0 <= now - item["updated"] <= target.interval_seconds * 3 + 30:
             return "Incident evidence is stale; wait for a fresh observation"
@@ -233,37 +259,83 @@ class Repairs:
             return []
         refresh_selection(self.config)
         now = time.time() if now is None else now
-        repositories = {r.id for r in settings.repositories if r in config.repair.repositories}
+        repositories = {r.id: r for r in settings.repositories if r in config.repair.repositories}
         targets = {t.id: t for t in self.config.targets if t.enabled and t.repair_repo in repositories}
+        if not targets:
+            return []
         queued = []
-        for item in self.store.incidents(200):
+        oldest = now - max((t.interval_seconds for t in config.targets if t.enabled), default=0) * 3 - 30
+        rows = self.store.db.execute(
+            "SELECT * FROM incidents WHERE status='open' AND kind='application error' "
+            "AND updated>=? ORDER BY updated DESC",
+            (oldest,),
+        ).fetchall()
+        for row in rows:
+            item = self.store.incident_dict(row)
             target = targets.get(item["target"])
             if not target or self.automatic_skip_reason(item, now, target.repair_repo, config=config):
                 continue
-            if self.store.db.execute(
-                "SELECT 1 FROM repair_jobs WHERE incident=? "
-                "AND (json_extract(payload,'$.requested_by')='automatic' OR status IN "
-                "('queued','preparing','coding','validating','publishing','pr_open','interrupted','cancel_requested'))",
-                (item["ref"],),
-            ).fetchone():
-                continue
-            if self.store.db.execute(
-                "SELECT 1 FROM repair_jobs WHERE repository=? AND created>? LIMIT 1",
-                (target.repair_repo, now - settings.auto_fix_cooldown_seconds),
-            ).fetchone():
-                continue
-            count = self.store.db.execute(
-                "SELECT count(*) FROM repair_jobs WHERE created>?", (now - 86400,)
-            ).fetchone()[0]
-            if count >= settings.max_per_day:
-                break
             try:
-                queued.append(self.enqueue(item["ref"], "automatic"))
-            except ValueError as error:
-                if "Daily repair-job limit" in str(error):
-                    break
-                raise
+                job = self._queue_automatic(item, repositories[target.repair_repo], now)
+            except DailyLimitReached:
+                break
+            if job:
+                queued.append(job)
         return queued
+
+    def _queue_automatic(self, original, repo, now):
+        with self.store.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            config = self._execution_config()
+            if config is None or repo not in config.repair.repositories:
+                return None
+            item = self.store.incident(original["ref"])
+            if not _same_incident(original, item) or self.automatic_skip_reason(
+                item, now, repo.id, config=config
+            ):
+                return None
+            if self._existing_job(item, automatic=True):
+                return None
+            cooldown = max(
+                config.repair.auto_fix_cooldown_seconds, self.config.repair.auto_fix_cooldown_seconds
+            )
+            if db.execute(
+                "SELECT 1 FROM repair_jobs WHERE repository=? AND created>? LIMIT 1",
+                (repo.id, now - cooldown),
+            ).fetchone():
+                return None
+            return self._insert_job(item, repo, "automatic", True, config, now)
+
+    def _existing_job(self, item, *, automatic=False):
+        for row in self.store.db.execute(
+            "SELECT * FROM repair_jobs WHERE incident=? ORDER BY id DESC", (item["ref"],)
+        ):
+            existing = self.decode(row)
+            if not _same_incident(existing.get("evidence", {}), item):
+                continue
+            if existing["status"] in DEDUP or (automatic and existing.get("requested_by") == "automatic"):
+                return existing
+        return None
+
+    def _insert_job(self, item, repo, user, uses_mapping, config, now):
+        count = self.store.db.execute(
+            "SELECT count(*) FROM repair_jobs WHERE created>?", (now - 86400,)
+        ).fetchone()[0]
+        if count >= min(self.config.repair.max_per_day, config.repair.max_per_day):
+            raise DailyLimitReached("Daily repair-job limit reached; monitoring continues")
+        payload = {
+            "requested_by": user,
+            "uses_mapping": uses_mapping,
+            "destination": [repo.github, repo.base],
+            "evidence": item,
+            "branch": f"opswatch/{item['ref'].lower()}-{uuid.uuid4().hex[:8]}",
+        }
+        cursor = self.store.db.execute(
+            "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+            "VALUES (?,?,'queued',?,?,?)",
+            (item["ref"], repo.id, now, now, json.dumps(sanitize(payload))),
+        )
+        return self.get(f"RF-{cursor.lastrowid:04d}")
 
     def pending_notifications(self):
         return [
@@ -299,7 +371,7 @@ class Repairs:
             for k, v in old.items()
             if k not in {"id", "incident", "repository", "status", "created", "updated", "notified"}
         }
-        fields.update(sanitize(values))
+        fields.update(_job_fields(values))
         self.store.db.execute(
             "UPDATE repair_jobs SET status=?,updated=?,payload=? WHERE id=?",
             (status, time.time(), json.dumps(fields), int(old["id"][3:])),
@@ -324,40 +396,17 @@ class Repairs:
             raise ValueError("Unknown repair repository. Use /repos.")
         if item["kind"] in {"monitoring", "security"}:
             raise ValueError("This monitoring/security incident needs configuration review; use /diagnose")
-        db = self.store.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            for row in db.execute(
-                "SELECT * FROM repair_jobs WHERE incident=? ORDER BY id DESC", (item["ref"],)
-            ):
-                existing = self.decode(row)
-                if existing["status"] in DEDUP:
-                    db.commit()
-                    return existing
-            count = db.execute(
-                "SELECT count(*) FROM repair_jobs WHERE created>?", (time.time() - 86400,)
-            ).fetchone()[0]
-            if count >= self.config.repair.max_per_day:
-                raise ValueError("Daily repair-job limit reached; monitoring continues")
-            now = time.time()
-            payload = {
-                "requested_by": user,
-                "uses_mapping": uses_mapping,
-                "destination": [repo.github, repo.base],
-                "evidence": item,
-                "branch": f"opswatch/{item['ref'].lower()}-{uuid.uuid4().hex[:8]}",
-            }
-            cursor = db.execute(
-                "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
-                "VALUES (?,?,'queued',?,?,?)",
-                (item["ref"], repository, now, now, json.dumps(sanitize(payload))),
+        with self.store.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            config = self._execution_config()
+            if config is None or not config.repair.enabled:
+                raise ValueError("Cannot verify saved repair settings or repairs are disabled")
+            current = self.store.incident(item["ref"])
+            if not _same_incident(item, current):
+                raise ValueError("Incident changed. Check the incident reference and try again.")
+            return self._existing_job(current) or self._insert_job(
+                current, repo, user, uses_mapping, config, time.time()
             )
-            number = cursor.lastrowid
-            db.commit()
-            return self.get(f"RF-{number:04d}")
-        except BaseException:
-            db.rollback()
-            raise
 
     def claim(self):
         db = self.store.db
@@ -416,8 +465,10 @@ class Repairs:
             or job["destination"] != [repo.github, repo.base]
         ):
             return "Repair repository settings changed"
+        current = self.store.incident(job["incident"])
+        if not _same_incident(job.get("evidence", {}), current):
+            return "Original incident is missing or its reference was reused"
         if job.get("requested_by") == "automatic":
-            current = self.store.incident(job["incident"])
             reason = self.automatic_skip_reason(current, repository=job["repository"], config=config)
             if not reason and job["status"] in {"queued", "preparing"}:
                 job["evidence"] = current
@@ -613,7 +664,7 @@ class RepairWorker:
                 )
             )
         )
-        self.jobs.update(job["id"], "coding")
+        self.jobs.update(job["id"], "coding", evidence=job["evidence"])
         model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
         await run(
             [

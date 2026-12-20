@@ -1,17 +1,28 @@
-import { type ReactNode } from "react";
+import { Spinner } from "@/components/ui/spinner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  NativeSelect,
+  NativeSelectOption,
+  NativeSelectOptGroup,
+} from "@/components/ui/native-select";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { useContext, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { PageActions } from "@/components/page-actions";
 import {
   AlertCircle,
-  Check,
   ChevronDown,
   Clock3,
   FileText,
   Info,
-  LoaderCircle,
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { useSnapshot } from "../../api";
+import { Mascot } from "../../brand";
 import {
   errorMessage,
   formatTime,
@@ -35,6 +46,15 @@ export function PageHeading({
   children: ReactNode;
   action?: ReactNode;
 }) {
+  const target = useContext(PageActions);
+  if (target) {
+    return (
+      <>
+        {action && createPortal(action, target)}
+        <p className="sr-only">{children}</p>
+      </>
+    );
+  }
   return (
     <header className="studio-heading">
       <div>
@@ -52,7 +72,7 @@ export function Loading({
 }) {
   return (
     <div className="studio-loading" role="status">
-      <LoaderCircle size={18} className="studio-spin" />
+      <Mascot pose="waiting" size={64} />
       {children}
     </div>
   );
@@ -65,25 +85,26 @@ export function ErrorNotice({
   retry?: () => void;
 }) {
   return (
-    <div className="studio-error" role="alert">
-      <AlertCircle size={17} />
-      <div>{errorMessage(error)}</div>
+    <Alert className="studio-error" variant="destructive">
+      <AlertCircle aria-hidden="true" />
+      <AlertDescription>{errorMessage(error)}</AlertDescription>
       {retry ? (
-        <button className="studio-text-button" onClick={retry}>
+        <Button variant="ghost" size="lg" onClick={retry}>
           Try again
-        </button>
+        </Button>
       ) : null}
-    </div>
+    </Alert>
   );
 }
 export function StatusBadge({ status }: { status: string }) {
   return (
-    <span className={`badge studio-status studio-status-${status}`}>
-      {status === "running" ? (
-        <LoaderCircle size={12} className="studio-spin" />
-      ) : null}
+    <Badge
+      variant="secondary"
+      className={`studio-status studio-status-${status}`}
+    >
+      {status === "running" ? <Spinner aria-hidden="true" /> : null}
       {humanize(status)}
-    </span>
+    </Badge>
   );
 }
 export function OlderRecords({
@@ -103,16 +124,19 @@ export function OlderRecords({
   return (
     <div className="studio-older-records">
       {error ? <ErrorNotice error={error} /> : null}
-      <button
-        className="button"
+      <Button
+        variant="outline"
+        size="lg"
         type="button"
         aria-label={`Load older ${label}`}
         disabled={loading}
         onClick={load}
       >
-        {loading ? <LoaderCircle size={14} className="studio-spin" /> : null}
+        {loading ? (
+          <Spinner data-icon="inline-start" aria-hidden="true" />
+        ) : null}
         {loading ? "Loading…" : `Load older ${label}`}
-      </button>
+      </Button>
     </div>
   );
 }
@@ -131,9 +155,9 @@ export function ScopePicker({
   const value =
     scope.kind === "workspace" ? "workspace" : `${scope.kind}:${scope.id}`;
   return (
-    <label className="studio-select-label" htmlFor={id}>
-      <span>Scope</span>
-      <select
+    <Field className="studio-select-label" orientation="horizontal">
+      <FieldLabel htmlFor={id}>Scope</FieldLabel>
+      <NativeSelect
         id={id}
         value={value}
         disabled={disabled}
@@ -146,34 +170,44 @@ export function ScopePicker({
           );
         }}
       >
-        <option value="workspace">Whole workspace</option>
+        <NativeSelectOption value="workspace">
+          Whole workspace
+        </NativeSelectOption>
         {(snapshot.data?.projects?.length ?? 0) > 0 ? (
-          <optgroup label="Projects">
+          <NativeSelectOptGroup label="Projects">
             {snapshot.data?.projects.map((project) => (
-              <option key={project.id} value={`project:${project.id}`}>
+              <NativeSelectOption
+                key={project.id}
+                value={`project:${project.id}`}
+              >
                 {project.name}
-              </option>
+              </NativeSelectOption>
             ))}
-          </optgroup>
+          </NativeSelectOptGroup>
         ) : null}
         {(snapshot.data?.services?.length ?? 0) > 0 ? (
-          <optgroup label="Services">
+          <NativeSelectOptGroup label="Services">
             {snapshot.data?.services.map((service) => (
-              <option key={service.id} value={`service:${service.id}`}>
+              <NativeSelectOption
+                key={service.id}
+                value={`service:${service.id}`}
+              >
                 {service.name} · {service.environment}
-              </option>
+              </NativeSelectOption>
             ))}
-          </optgroup>
+          </NativeSelectOptGroup>
         ) : null}
         {scope.kind !== "workspace" &&
         ![
           ...(snapshot.data?.projects ?? []),
           ...(snapshot.data?.services ?? []),
         ].some((item) => item.id === scope.id) ? (
-          <option value={value}>{scopeName(scope, snapshot.data)}</option>
+          <NativeSelectOption value={value}>
+            {scopeName(scope, snapshot.data)}
+          </NativeSelectOption>
         ) : null}
-      </select>
-    </label>
+      </NativeSelect>
+    </Field>
   );
 }
 export function ScopeLabel({ scope }: { scope: Scope }) {
@@ -191,13 +225,19 @@ export function WorkerState({ worker }: { worker: StudioOverview["worker"] }) {
       className={`studio-worker studio-worker-${worker.status}`}
       title={`Last cycle: ${formatTime(worker.last_cycle)}${worker.budget?.next_available_at ? `. Budget resumes ${formatTime(worker.budget.next_available_at)}` : ""}`}
     >
-      <span className="studio-state-dot" />
-      {labels[worker.status]}
-      {worker.queued > 0 ? (
-        <span className="muted"> · {worker.queued} queued</span>
-      ) : null}
-      {worker.budget?.available === 0 ? (
-        <span className="muted"> · {worker.budget.used}/{worker.budget.limit} hourly runs used</span>
+      <span className="studio-worker-label">
+        <span className="studio-state-dot" />
+        {labels[worker.status]}
+      </span>
+      {worker.queued > 0 || worker.budget?.available === 0 ? (
+        <span className="muted studio-worker-counts">
+          {worker.queued > 0 ? <span>{worker.queued} queued</span> : null}
+          {worker.budget?.available === 0 ? (
+            <span>
+              {worker.budget.used}/{worker.budget.limit} hourly runs used
+            </span>
+          ) : null}
+        </span>
       ) : null}
     </span>
   );
@@ -274,26 +314,28 @@ export function Feedback({
       <span className="studio-small muted">
         {selected ? "Feedback saved" : "Was this useful?"}
       </span>
-      <button
+      <Button
         type="button"
-        className="studio-icon-button"
+        variant="ghost"
+        size="icon-lg"
         aria-label="Helpful"
         aria-pressed={selected === "helpful"}
         disabled={mutation.isPending}
         onClick={() => rate("helpful")}
       >
-        <ThumbsUp size={14} />
-      </button>
-      <button
+        <ThumbsUp />
+      </Button>
+      <Button
         type="button"
-        className="studio-icon-button"
+        variant="ghost"
+        size="icon-lg"
         aria-label="Unhelpful"
         aria-pressed={selected === "unhelpful"}
         disabled={mutation.isPending}
         onClick={() => rate("unhelpful")}
       >
-        <ThumbsDown size={14} />
-      </button>
+        <ThumbsDown />
+      </Button>
       {mutation.error ? (
         <span role="alert" className="studio-feedback-error">
           {errorMessage(mutation.error)}
@@ -411,6 +453,23 @@ function PromptCoverage({ coverage }: { coverage: InputCoverage }) {
     </details>
   );
 }
+function ContextCount({
+  available,
+  included,
+}: {
+  readonly available?: number;
+  readonly included?: number;
+}) {
+  if (available == null) return <dd className="muted">Unverified</dd>;
+  if (available === 0) return <dd className="muted">None recorded</dd>;
+  return (
+    <dd>
+      {included ?? "–"}
+      <span className="muted"> / {available}</span>
+    </dd>
+  );
+}
+
 export function ContextPanel({
   context,
   preferences,
@@ -444,14 +503,8 @@ export function ContextPanel({
         <dl className="studio-count-list">
           {Object.entries(labels).map(([key, label]) => (
             <div key={key}>
-              <dt>
-                <Check size={13} />
-                {label}
-              </dt>
-              <dd>
-                {included[key] ?? 0}
-                <span className="muted"> / {counts[key] ?? 0}</span>
-              </dd>
+              <dt>{label}</dt>
+              <ContextCount available={counts[key]} included={included[key]} />
             </div>
           ))}
         </dl>

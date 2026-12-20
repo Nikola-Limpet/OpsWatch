@@ -1,19 +1,27 @@
-/* Agent Studio extends OpsWatch's established graphite workspace.
-   THESIS: saved conversations and their evidence remain visible together.
-   OWN-WORLD: Geist, neutral panels, thin separators, semantic state labels.
-   STORY: select scope, ask a question, inspect sources, review proposed work.
-   FIRST VIEWPORT: session list, readable conversation, application context.
-   FORM: responsive three-column workspace from the approved generated reference. */
+import { Button } from "@/components/ui/button";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { Spinner } from "@/components/ui/spinner";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useState } from "react";
 import {
   FileText,
-  LoaderCircle,
   MessageSquare,
   Plus,
   Search,
   WandSparkles,
 } from "lucide-react";
 import { Conversation } from "./chat";
+import { Mascot, studioPose } from "../../brand";
 import {
   ContextPanel,
   ErrorNotice,
@@ -75,22 +83,23 @@ export function StudioPage() {
     );
   }
   return (
-    <div className="studio-page">
+    <div className="studio-page studio-chat-page">
       <PageHeading
         title="Agent Studio"
         action={
-          <button
-            className="button button-primary"
+          <Button
+            size="lg"
+            className="studio-new-session"
             onClick={newSession}
             disabled={create.isPending || !data}
           >
             {create.isPending ? (
-              <LoaderCircle size={15} className="studio-spin" />
+              <Spinner aria-hidden="true" data-icon="inline-start" />
             ) : (
-              <Plus size={16} />
+              <Plus data-icon="inline-start" />
             )}
-            {create.isPending ? "Saving session…" : "New session"}
-          </button>
+            <span>{create.isPending ? "Saving session…" : "New session"}</span>
+          </Button>
         }
       >
         Investigate with your application context.
@@ -102,44 +111,40 @@ export function StudioPage() {
       ) : data ? (
         <>
           <div className="studio-toolbar panel">
-            <div
-              className="studio-role-picker"
-              role="radiogroup"
-              aria-label="New session role"
-            >
+            <div className="studio-role-picker">
               <span className="studio-toolbar-label">New session role</span>
-              {(Object.keys(ROLE_LABELS) as StudioRole[]).map((value) => {
-                const Icon = roleIcons[value];
-                return (
-                  <button
-                    type="button"
-                    key={value}
-                    role="radio"
-                    aria-checked={role === value}
-                    className={role === value ? "is-selected" : ""}
-                    onClick={() => {
-                      setRole(value);
-                      setPlaybook(
-                        value === "improvement"
-                          ? "reflection"
-                          : "investigation",
-                      );
-                    }}
-                  >
-                    <Icon size={15} />
-                    <span>{ROLE_LABELS[value]}</span>
-                  </button>
-                );
-              })}
+              <ToggleGroup
+                type="single"
+                role="radiogroup"
+                aria-label="New session role"
+                value={role}
+                onValueChange={(value) => {
+                  if (!value) return;
+                  setRole(value as StudioRole);
+                  setPlaybook(
+                    value === "improvement" ? "reflection" : "investigation",
+                  );
+                }}
+              >
+                {(Object.keys(ROLE_LABELS) as StudioRole[]).map((value) => {
+                  const Icon = roleIcons[value];
+                  return (
+                    <ToggleGroupItem value={value} key={value}>
+                      <Icon aria-hidden="true" />
+                      {ROLE_LABELS[value]}
+                    </ToggleGroupItem>
+                  );
+                })}
+              </ToggleGroup>
             </div>
             <ScopePicker scope={scope} onChange={setScope} />
             {data.pstack ? (
-              <label
+              <Field
                 className="studio-select-label studio-playbook-select"
-                htmlFor="studio-playbook"
+                orientation="horizontal"
               >
-                <span>Playbook</span>
-                <select
+                <FieldLabel htmlFor="studio-playbook">Playbook</FieldLabel>
+                <NativeSelect
                   id="studio-playbook"
                   aria-label="Pstack playbook"
                   value={playbook}
@@ -148,12 +153,12 @@ export function StudioPage() {
                   }
                 >
                   {data.pstack.playbooks.map((item) => (
-                    <option key={item.id} value={item.id}>
+                    <NativeSelectOption key={item.id} value={item.id}>
                       {item.title}
-                    </option>
+                    </NativeSelectOption>
                   ))}
-                </select>
-              </label>
+                </NativeSelect>
+              </Field>
             ) : null}
             <WorkerState worker={data.worker} />
           </div>
@@ -177,52 +182,51 @@ export function StudioPage() {
                 <h2>Sessions</h2>
                 <span className="studio-small muted">{sessions.length}</span>
               </div>
-              <label className="studio-search">
-                <Search size={15} />
-                <input
-                  aria-label="Search sessions"
+              <InputGroup className="studio-search">
+                <InputGroupInput
+                  id="session-search"
                   placeholder="Search sessions…"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
                 />
-              </label>
+                <InputGroupAddon htmlFor="session-search">
+                  <Search aria-hidden="true" />
+                  <span className="sr-only">Search sessions</span>
+                </InputGroupAddon>
+              </InputGroup>
               <label className="studio-archive-toggle">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={archived}
-                  onChange={(event) => setArchived(event.target.checked)}
+                  onCheckedChange={(checked) => setArchived(checked === true)}
                 />
                 Show archived
               </label>
               <div className="studio-session-list">
                 {sessions.length ? (
                   sessions.map((session) => (
-                    <button
+                    <Button
+                      variant="ghost"
                       key={session.id}
-                      className={`studio-session-item ${currentId === session.id ? "is-selected" : ""}`}
+                      className="studio-session-item"
                       aria-pressed={currentId === session.id}
                       onClick={() => select(session.id)}
                     >
-                      <div className="studio-session-title">
+                      <span className="studio-session-title">
                         <strong>{session.title}</strong>
                         {session.active_job_id ? (
-                          <LoaderCircle
-                            className="studio-spin"
-                            size={13}
-                            aria-label="Active job"
-                          />
+                          <Spinner aria-label="Active job" />
                         ) : null}
-                      </div>
-                      <p>
+                      </span>
+                      <span className="studio-session-preview">
                         {session.last_message
                           ? sessionPreview(session.last_message)
                           : "No messages yet"}
-                      </p>
-                      <div className="studio-session-meta">
+                      </span>
+                      <span className="studio-session-meta">
                         <span>{ROLE_LABELS[session.role]}</span>
                         <time>{formatTime(session.updated)}</time>
-                      </div>
-                    </button>
+                      </span>
+                    </Button>
                   ))
                 ) : (
                   <div className="studio-empty-list">
@@ -263,20 +267,20 @@ export function StudioPage() {
             ) : (
               <>
                 <section className="panel studio-start">
-                  <MessageSquare size={30} />
+                  <Mascot pose={studioPose(role, "welcome")} size={96} />
                   <h2>Start with your application context</h2>
                   <p>
                     Create a scoped conversation to investigate recorded
                     evidence, write a report, or look for recurring problems.
                   </p>
-                  <button
-                    className="button button-primary"
+                  <Button
+                    size="lg"
                     disabled={create.isPending}
                     onClick={newSession}
                   >
-                    <Plus size={15} />
+                    <Plus data-icon="inline-start" />
                     New session
-                  </button>
+                  </Button>
                 </section>
                 <ContextPanel
                   context={data.context}

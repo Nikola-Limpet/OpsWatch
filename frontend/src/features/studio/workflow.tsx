@@ -1,10 +1,18 @@
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Spinner } from "@/components/ui/spinner";
 import { useState, type FormEvent } from "react";
 import { useForm } from "@tanstack/react-form";
 import {
   ArrowUpRight,
   Check,
   ClipboardList,
-  LoaderCircle,
   Save,
   WandSparkles,
 } from "lucide-react";
@@ -42,11 +50,7 @@ import {
 import { PstackGuide } from "./pstack";
 
 type PreferenceFields =
-  | "principles"
-  | "stack"
-  | "review_focus"
-  | "verification"
-  | "notes";
+  "principles" | "stack" | "review_focus" | "verification" | "notes";
 const listFields: {
   name: Exclude<PreferenceFields, "notes">;
   label: string;
@@ -129,7 +133,7 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
       <div className="studio-section-heading">
         <div className="studio-section-title">
           <h2>Engineering preferences</h2>
-          <span className="badge">Revision {base.revision}</span>
+          <Badge variant="outline">Revision {base.revision}</Badge>
         </div>
         <p className="muted">
           Saved preferences guide investigations, reports, and improvement
@@ -144,120 +148,133 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
           void form.handleSubmit();
         }}
       >
-        {preferences.revision !== base.revision ? (
-          <div className="studio-revision-notice" role="status">
-            <p>
-              A newer preference revision is saved. Your draft still uses
-              revision {base.revision}.
-            </p>
-            <button
-              className="studio-text-button"
-              type="button"
-              disabled={refresh.isPending}
-              onClick={() => void reload()}
+        <FieldGroup>
+          {preferences.revision !== base.revision ? (
+            <div className="studio-revision-notice" role="status">
+              <p>
+                A newer preference revision is saved. Your draft still uses
+                revision {base.revision}.
+              </p>
+              <Button
+                variant="ghost"
+                size="lg"
+                type="button"
+                disabled={refresh.isPending}
+                onClick={() => void reload()}
+              >
+                {refresh.isPending ? "Loading…" : "Reload saved preferences"}
+              </Button>
+            </div>
+          ) : null}
+          {listFields.map(({ name, label, hint }) => (
+            <form.Field
+              key={name}
+              name={name}
+              validators={{
+                onChange: ({ value }) => validatePreferenceLines(value),
+              }}
             >
-              {refresh.isPending ? "Loading…" : "Reload saved preferences"}
-            </button>
-          </div>
-        ) : null}
-        {listFields.map(({ name, label, hint }) => (
-          <form.Field
-            key={name}
-            name={name}
-            validators={{
-              onChange: ({ value }) => validatePreferenceLines(value),
-            }}
-          >
+              {(field) => (
+                <Field
+                  className="studio-field"
+                  data-invalid={field.state.meta.errors.length > 0}
+                >
+                  <FieldLabel htmlFor={`preference-${name}`}>
+                    {label}
+                  </FieldLabel>
+                  <Textarea
+                    id={`preference-${name}`}
+                    aria-label={label}
+                    value={field.state.value}
+                    onChange={(event) => {
+                      setSaved(false);
+                      field.handleChange(event.target.value);
+                    }}
+                    onBlur={field.handleBlur}
+                    rows={name === "stack" ? 3 : 4}
+                    aria-invalid={field.state.meta.errors.length > 0}
+                    aria-describedby={`preference-${name}-help`}
+                  />
+                  <small id={`preference-${name}-help`} className="muted">
+                    {hint} Up to 20 lines, 300 characters each.
+                  </small>
+                  {field.state.meta.errors.map((error, i) => (
+                    <span className="studio-field-error" role="alert" key={i}>
+                      {String(error)}
+                    </span>
+                  ))}
+                </Field>
+              )}
+            </form.Field>
+          ))}
+          <form.Field name="notes">
             {(field) => (
-              <label className="studio-field" htmlFor={`preference-${name}`}>
-                <span>{label}</span>
-                <textarea
-                  id={`preference-${name}`}
-                  aria-label={label}
+              <Field className="studio-field">
+                <FieldLabel htmlFor="preference-notes">
+                  Additional notes
+                </FieldLabel>
+                <Textarea
+                  id="preference-notes"
+                  rows={4}
+                  maxLength={4000}
                   value={field.state.value}
                   onChange={(event) => {
                     setSaved(false);
                     field.handleChange(event.target.value);
                   }}
                   onBlur={field.handleBlur}
-                  rows={name === "stack" ? 3 : 4}
-                  aria-invalid={field.state.meta.errors.length > 0}
-                  aria-describedby={`preference-${name}-help`}
                 />
-                <small id={`preference-${name}-help`} className="muted">
-                  {hint} Up to 20 lines, 300 characters each.
-                </small>
-                {field.state.meta.errors.map((error, i) => (
-                  <span className="studio-field-error" role="alert" key={i}>
-                    {String(error)}
-                  </span>
-                ))}
-              </label>
+              </Field>
             )}
           </form.Field>
-        ))}
-        <form.Field name="notes">
-          {(field) => (
-            <label className="studio-field" htmlFor="preference-notes">
-              <span>Additional notes</span>
-              <textarea
-                id="preference-notes"
-                rows={4}
-                maxLength={4000}
-                value={field.state.value}
-                onChange={(event) => {
-                  setSaved(false);
-                  field.handleChange(event.target.value);
-                }}
-                onBlur={field.handleBlur}
-              />
-            </label>
-          )}
-        </form.Field>
-        {refresh.error ? <ErrorNotice error={refresh.error} /> : null}
-        {save.error ? (
-          <>
-            <ErrorNotice error={save.error} />
-            <button
-              className="studio-text-button"
-              type="button"
-              disabled={refresh.isPending}
-              onClick={() => void reload()}
-            >
-              {refresh.isPending ? "Loading…" : "Reload saved preferences"}
-            </button>
-          </>
-        ) : null}
-        <div className="studio-form-footer">
-          <form.Subscribe
-            selector={(state) => [state.canSubmit, state.isSubmitting] as const}
-          >
-            {([canSubmit, isSubmitting]) => (
-              <button
-                type="submit"
-                className="button button-primary"
-                disabled={!canSubmit || isSubmitting}
+          {refresh.error ? <ErrorNotice error={refresh.error} /> : null}
+          {save.error ? (
+            <>
+              <ErrorNotice error={save.error} />
+              <Button
+                variant="ghost"
+                size="lg"
+                type="button"
+                disabled={refresh.isPending}
+                onClick={() => void reload()}
               >
-                {isSubmitting ? (
-                  <LoaderCircle size={15} className="studio-spin" />
-                ) : (
-                  <Save size={15} />
-                )}
-                {isSubmitting ? "Saving…" : "Save preferences"}
-              </button>
-            )}
-          </form.Subscribe>
-          {saved ? (
-            <span className="studio-save-confirmation" role="status">
-              <Check size={14} />
-              Preferences saved
-            </span>
+                {refresh.isPending ? "Loading…" : "Reload saved preferences"}
+              </Button>
+            </>
           ) : null}
-        </div>
-        <p className="studio-small muted">
-          Feedback informs new proposals. It never changes these preferences
-          automatically.
-        </p>
+          <div className="studio-form-footer">
+            <form.Subscribe
+              selector={(state) =>
+                [state.canSubmit, state.isSubmitting] as const
+              }
+            >
+              {([canSubmit, isSubmitting]) => (
+                <Button
+                  type="submit"
+                  size="lg"
+                  disabled={!canSubmit || isSubmitting}
+                >
+                  {isSubmitting ? (
+                    <Spinner aria-hidden="true" data-icon="inline-start" />
+                  ) : (
+                    <Save data-icon="inline-start" />
+                  )}
+                  {isSubmitting ? "Saving…" : "Save preferences"}
+                </Button>
+              )}
+            </form.Subscribe>
+            {saved ? (
+              <span className="studio-save-confirmation" role="status">
+                <Check size={14} />
+                Preferences saved
+              </span>
+            ) : null}
+          </div>
+          <p className="studio-small muted">
+            Feedback informs new proposals. It never changes these preferences
+            automatically.
+          </p>
+        </FieldGroup>
       </form>
     </section>
   );
@@ -289,48 +306,59 @@ function ImprovementComposer() {
           );
         }}
       >
-        <ScopePicker scope={scope} onChange={setScope} id="improvement-scope" />
-        <label className="studio-field" htmlFor="improvement-focus">
-          <span>
-            Focus <span className="muted">optional</span>
-          </span>
-          <textarea
-            id="improvement-focus"
-            rows={3}
-            maxLength={4000}
-            value={focus}
-            onChange={(event) => {
-              setFocus(event.target.value);
-              setCreated(null);
-            }}
-            placeholder="What should the agent examine?"
+        <FieldGroup>
+          <ScopePicker
+            scope={scope}
+            onChange={setScope}
+            id="improvement-scope"
           />
-        </label>
-        {create.error ? <ErrorNotice error={create.error} /> : null}
-        <div className="studio-form-footer">
-          <button className="button" type="submit" disabled={create.isPending}>
-            {create.isPending ? (
-              <LoaderCircle size={15} className="studio-spin" />
-            ) : (
-              <WandSparkles size={15} />
-            )}
-            {create.isPending ? "Saving job…" : "Propose improvements"}
-          </button>
-          {created ? (
-            <a
-              className="studio-inline-link"
-              href={`/studio?session=${created.session.id}`}
+          <Field className="studio-field">
+            <FieldLabel htmlFor="improvement-focus">
+              Focus <span className="muted">optional</span>
+            </FieldLabel>
+            <Textarea
+              id="improvement-focus"
+              rows={3}
+              maxLength={4000}
+              value={focus}
+              onChange={(event) => {
+                setFocus(event.target.value);
+                setCreated(null);
+              }}
+              placeholder="What should the agent examine?"
+            />
+          </Field>
+          {create.error ? <ErrorNotice error={create.error} /> : null}
+          <div className="studio-form-footer">
+            <Button
+              variant="outline"
+              size="lg"
+              type="submit"
+              disabled={create.isPending}
             >
-              Open saved session <ArrowUpRight size={14} />
-            </a>
+              {create.isPending ? (
+                <Spinner aria-hidden="true" data-icon="inline-start" />
+              ) : (
+                <WandSparkles data-icon="inline-start" />
+              )}
+              {create.isPending ? "Saving job…" : "Propose improvements"}
+            </Button>
+            {created ? (
+              <a
+                className="studio-inline-link"
+                href={`/studio?session=${created.session.id}`}
+              >
+                Open saved session <ArrowUpRight size={14} />
+              </a>
+            ) : null}
+          </div>
+          {created ? (
+            <p className="studio-small muted" role="status">
+              Improvement job saved. Proposals appear in the problem stack when
+              the local worker finishes.
+            </p>
           ) : null}
-        </div>
-        {created ? (
-          <p className="studio-small muted" role="status">
-            Improvement job saved. Proposals appear in the problem stack when
-            the local worker finishes.
-          </p>
-        ) : null}
+        </FieldGroup>
       </form>
     </section>
   );
@@ -384,9 +412,12 @@ function ProblemReview({ problem }: { problem: Problem }) {
       <header className="studio-problem-review-header">
         <div className="studio-title-line">
           <h3>{problem.title}</h3>
-          <span className={`badge studio-priority-${problem.priority}`}>
+          <Badge
+            variant="secondary"
+            className={`studio-priority-${problem.priority}`}
+          >
             {problem.priority} priority
-          </span>
+          </Badge>
         </div>
         <p className="studio-small muted">
           <ScopeLabel scope={problem.scope} /> · Proposed{" "}
@@ -408,80 +439,86 @@ function ProblemReview({ problem }: { problem: Problem }) {
         </a>
       ) : null}
       <form className="studio-problem-form" onSubmit={submit}>
-        {problem.revision !== base.revision ? (
-          <div className="studio-revision-notice">
-            <p>A newer review is saved. Reload it before updating.</p>
-            <button
-              className="studio-text-button"
-              type="button"
-              disabled={refresh.isPending}
-              onClick={() => void reload()}
-            >
-              Reload saved review
-            </button>
-          </div>
-        ) : null}
-        <label
-          className="studio-field"
-          htmlFor={`problem-status-${problem.id}`}
-        >
-          <span>Review status</span>
-          <select
-            id={`problem-status-${problem.id}`}
-            value={status}
-            onChange={(event) => {
-              setSaved(false);
-              setStatus(event.target.value as ProblemStatus);
-            }}
-          >
-            {problemStates.map((state) => (
-              <option key={state} value={state}>
-                {humanize(state)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="studio-field" htmlFor={`problem-notes-${problem.id}`}>
-          <span>Your review notes</span>
-          <textarea
-            id={`problem-notes-${problem.id}`}
-            rows={3}
-            maxLength={4000}
-            value={notes}
-            onChange={(event) => {
-              setSaved(false);
-              setNotes(event.target.value);
-            }}
-          />
-        </label>
-        {refresh.error ? <ErrorNotice error={refresh.error} /> : null}
-        {update.error ? (
-          <>
-            <ErrorNotice error={update.error} />
-            <button
-              className="studio-text-button"
-              type="button"
-              disabled={refresh.isPending}
-              onClick={() => void reload()}
-            >
-              Reload saved review
-            </button>
-          </>
-        ) : null}
-        <div className="studio-form-footer">
-          <button
-            className="button"
-            disabled={update.isPending || problem.revision !== base.revision}
-          >
-            {update.isPending ? "Saving…" : "Save review"}
-          </button>
-          {saved ? (
-            <span className="studio-save-confirmation" role="status">
-              <Check size={14} />
-              Review saved
-            </span>
+        <FieldGroup>
+          {problem.revision !== base.revision ? (
+            <div className="studio-revision-notice">
+              <p>A newer review is saved. Reload it before updating.</p>
+              <Button
+                variant="ghost"
+                size="lg"
+                type="button"
+                disabled={refresh.isPending}
+                onClick={() => void reload()}
+              >
+                Reload saved review
+              </Button>
+            </div>
           ) : null}
-        </div>
+          <Field className="studio-field">
+            <FieldLabel htmlFor={`problem-status-${problem.id}`}>
+              Review status
+            </FieldLabel>
+            <NativeSelect
+              id={`problem-status-${problem.id}`}
+              value={status}
+              onChange={(event) => {
+                setSaved(false);
+                setStatus(event.target.value as ProblemStatus);
+              }}
+            >
+              {problemStates.map((state) => (
+                <NativeSelectOption key={state} value={state}>
+                  {humanize(state)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </Field>
+          <Field className="studio-field">
+            <FieldLabel htmlFor={`problem-notes-${problem.id}`}>
+              Your review notes
+            </FieldLabel>
+            <Textarea
+              id={`problem-notes-${problem.id}`}
+              rows={3}
+              maxLength={4000}
+              value={notes}
+              onChange={(event) => {
+                setSaved(false);
+                setNotes(event.target.value);
+              }}
+            />
+          </Field>
+          {refresh.error ? <ErrorNotice error={refresh.error} /> : null}
+          {update.error ? (
+            <>
+              <ErrorNotice error={update.error} />
+              <Button
+                variant="ghost"
+                size="lg"
+                type="button"
+                disabled={refresh.isPending}
+                onClick={() => void reload()}
+              >
+                Reload saved review
+              </Button>
+            </>
+          ) : null}
+          <div className="studio-form-footer">
+            <Button
+              variant="outline"
+              size="lg"
+              disabled={update.isPending || problem.revision !== base.revision}
+            >
+              {update.isPending ? "Saving…" : "Save review"}
+            </Button>
+            {saved ? (
+              <span className="studio-save-confirmation" role="status">
+                <Check size={14} />
+                Review saved
+              </span>
+            ) : null}
+          </div>
+        </FieldGroup>
       </form>
       <Feedback type="problem" id={problem.id} rating={problem.feedback} />
     </article>
@@ -517,50 +554,51 @@ function ProblemStack({
       <div className="studio-section-heading">
         <div className="studio-section-title">
           <h2>Problem stack</h2>
-          <span className="badge">{savedProblems.items.length} recorded</span>
+          <Badge variant="outline">{savedProblems.items.length} recorded</Badge>
         </div>
         <p className="muted">
           Review proposals before accepting work. Status changes record your
           decision.
         </p>
-        <label className="studio-problem-filter" htmlFor="problem-filter">
-          <span className="studio-small">Show</span>
-          <select
+        <Field className="studio-problem-filter" orientation="horizontal">
+          <FieldLabel htmlFor="problem-filter">Show</FieldLabel>
+          <NativeSelect
             id="problem-filter"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
           >
-            <option value="open">Open problems</option>
-            <option value="all">All problems</option>
+            <NativeSelectOption value="open">Open problems</NativeSelectOption>
+            <NativeSelectOption value="all">All problems</NativeSelectOption>
             {problemStates.map((state) => (
-              <option key={state} value={state}>
+              <NativeSelectOption key={state} value={state}>
                 {humanize(state)}
-              </option>
+              </NativeSelectOption>
             ))}
-          </select>
-        </label>
+          </NativeSelect>
+        </Field>
       </div>
       {visible.length ? (
         <div className="studio-problem-workspace">
           <div className="studio-problem-list" aria-label="Problems">
             {visible.map((problem) => (
-              <button
+              <Button
+                variant="ghost"
                 type="button"
                 key={problem.id}
-                className={`studio-problem-list-item ${current?.id === problem.id ? "is-selected" : ""}`}
+                className="studio-problem-list-item"
                 aria-pressed={current?.id === problem.id}
                 onClick={() => setSelected(problem.id)}
               >
-                <div>
+                <span>
                   <strong>{problem.title}</strong>
                   <span
                     className={`studio-small studio-priority-${problem.priority}`}
                   >
                     {problem.priority} priority
                   </span>
-                </div>
+                </span>
                 <StatusBadge status={problem.status} />
-              </button>
+              </Button>
             ))}
           </div>
           {current ? (

@@ -44,7 +44,7 @@ def build(root: Path) -> Path:
             continue
         relative = path.relative_to(compiled)
         if relative not in {Path("index.html"), Path("assets/THIRD-PARTY-LICENSES.txt")} and (
-            relative.parts[0] != "assets" or path.suffix not in {".js", ".css", ".woff2"}
+            relative.parts[0] != "assets" or path.suffix not in {".js", ".css", ".woff2", ".svg", ".webp"}
         ):
             continue
         destination = assets / "web" / relative

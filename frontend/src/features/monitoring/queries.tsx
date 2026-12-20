@@ -1,16 +1,25 @@
+import { Button } from '@/components/ui/button';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
 import { Badge, Empty, number, timestamp } from '../../components';
+import type { Health, QuerySample } from '../../types';
+
+function queryHealth(query: QuerySample, fresh: boolean): Health {
+  if (!fresh || query.stale) return 'stale';
+  if (query.healthy == null) return 'unknown';
+  return query.healthy ? 'healthy' : 'warning';
+}
 
 export function QueriesPage() {
   const { data, isError } = useSnapshot();
   const [limit, setLimit] = useState(20);
   if (!data) return null;
+  const fresh = !isError && data.monitor.status === 'running';
   return (
     <section className="panel">
       <div className="panel-header">
         <div>
-          <h2>Database queries</h2>
+          <h2>Query observations</h2>
           <p>
             Recorded interval averages. Viewing this page does not execute SQL.
           </p>
@@ -23,15 +32,7 @@ export function QueriesPage() {
         >
           <div className="query-heading">
             <strong>{query.name}</strong>
-            <Badge
-              status={
-                isError || query.stale || data.monitor.status !== 'running'
-                  ? 'stale'
-                  : query.healthy
-                    ? 'healthy'
-                    : 'warning'
-              }
-            />
+            <Badge status={queryHealth(query, fresh)} />
           </div>
           <div className="query-meta">
             <span>
@@ -45,11 +46,9 @@ export function QueriesPage() {
             <span>
               Calls{' '}
               <strong>
-                {number(
-                  typeof query.evidence.interval_calls === 'number'
-                    ? query.evidence.interval_calls
-                    : 0,
-                )}
+                {typeof query.evidence.interval_calls === 'number'
+                  ? number(query.evidence.interval_calls)
+                  : 'No sample'}
               </strong>
             </span>
             <span>Recorded {timestamp(query.checked, data.timezone)}</span>
@@ -75,12 +74,13 @@ export function QueriesPage() {
       ) : null}
       {data.queries.length > limit ? (
         <div className="load-more">
-          <button
-            className="button"
+          <Button
+            variant="outline"
+            size="lg"
             onClick={() => setLimit((value) => value + 20)}
           >
             Show more queries
-          </button>
+          </Button>
           <span>
             {Math.min(limit, data.queries.length)} of {data.queries.length}{' '}
             recorded samples shown

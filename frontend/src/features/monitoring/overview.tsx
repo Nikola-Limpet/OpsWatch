@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowUpRight } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 import { useSnapshot } from '../../api';
 import {
   age,
@@ -9,186 +9,244 @@ import {
   incidentState,
   number,
   ServiceEvidence,
+  serviceHealth,
   timestamp,
 } from '../../components';
+import { orderedServices } from '@/components/monitoring-summary';
+import { Button } from '@/components/ui/button';
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  CardDescription,
+  CardFooter,
+  CardAction,
+} from '@/components/ui/card';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import type { Service } from '../../types';
 
 export function OverviewPage() {
-  const { data } = useSnapshot();
+  const { data, isError } = useSnapshot();
   const [evidence, setEvidence] = useState<Service | null>(null);
   if (!data) return null;
+  const current = !isError && data.monitor.status === 'running';
+  const services = orderedServices(data.services);
   const samples = data.services
     .filter((service) => service.latency_ms != null)
-    .sort((a, b) => (b.latency_ms || 0) - (a.latency_ms || 0))
+    .sort((a, b) => (b.latency_ms ?? 0) - (a.latency_ms ?? 0))
     .slice(0, 6);
   const scale = Math.max(
     1,
-    ...samples.map((service) => service.latency_ms || 0),
+    ...samples.map((service) => service.latency_ms ?? 0),
   );
+  const recent = [...data.incidents]
+    .sort(
+      (a, b) =>
+        Number(b.status === 'open') - Number(a.status === 'open') ||
+        b.updated - a.updated,
+    )
+    .slice(0, 4);
   return (
     <>
       <div className="overview-grid">
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>
-                Service health
-                <span className="counter">{data.summary.total}</span>
-              </h2>
-              <p>Latest checks, with attention needed first.</p>
-            </div>
-            <a className="text-link" href="/projects">
-              All services
-              <ArrowUpRight size={14} />
-            </a>
-          </div>
-          {data.services.length ? (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Service</th>
-                    <th scope="col">Provider</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Response</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.services.slice(0, 6).map((service) => (
-                    <tr key={service.id}>
-                      <td>
-                        <button
-                          className="service-button"
-                          aria-label={`View ${service.name} evidence`}
-                          onClick={() => setEvidence(service)}
-                        >
+        <Card>
+          <CardHeader>
+            <CardTitle>
+              <h2>Service health</h2>
+            </CardTitle>
+            <CardDescription>
+              {number(data.summary.total)} monitored · Attention first
+            </CardDescription>
+            <CardAction>
+              <Button asChild variant="outline">
+                <a href="/projects">
+                  All services{' '}
+                  <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                </a>
+              </Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="px-0">
+            {services.length ? (
+              <Table className="overview-services">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead scope="col">Service</TableHead>
+                    <TableHead scope="col">Provider</TableHead>
+                    <TableHead scope="col">Status</TableHead>
+                    <TableHead scope="col">Response</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {services.slice(0, 6).map((service) => (
+                    <TableRow key={service.id}>
+                      <TableCell>
+                        <div className="service-cell">
                           <Avatar service={service} />
-                          <span>
-                            <span className="service-name">{service.name}</span>
-                            <span className="service-sub">
+                          <div>
+                            <button
+                              className="service-button"
+                              aria-label={`View ${service.name} evidence`}
+                              aria-describedby={`environment-${service.id}`}
+                              onClick={() => setEvidence(service)}
+                            >
+                              {service.name}
+                            </button>
+                            <span
+                              className="service-sub"
+                              id={`environment-${service.id}`}
+                            >
                               {service.environment}
                             </span>
-                          </span>
-                        </button>
-                      </td>
-                      <td className="provider">{service.provider}</td>
-                      <td>
-                        <Badge status={service.status} />
-                      </td>
-                      <td
-                        className={`latency numeric ${service.latency_ms != null && service.latency_ms > service.threshold_ms ? 'slow' : ''}`}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell className="provider">
+                        {service.provider}
+                      </TableCell>
+                      <TableCell>
+                        <Badge status={serviceHealth(service, current)} />
+                      </TableCell>
+                      <TableCell
+                        className="numeric"
+                        data-slow={
+                          service.latency_ms != null &&
+                          service.latency_ms > service.threshold_ms
+                        }
                       >
-                        {service.latency_ms != null ? (
-                          <>
-                            {number(service.latency_ms)}{' '}
-                            <span className="inline-unit">ms</span>
-                          </>
-                        ) : (
-                          <span className="muted">No sample</span>
-                        )}
-                      </td>
-                    </tr>
+                        {service.latency_ms != null
+                          ? `${number(service.latency_ms)} ms`
+                          : 'No sample'}
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
+            ) : (
+              <Empty title="No services found" mascot="welcome">
+                Enable targets in your configuration to see recorded checks
+                here.
+              </Empty>
+            )}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>
+              <h2>Recent incidents</h2>
+            </CardTitle>
+            <CardDescription>
+              {number(data.summary.open_incidents)} open · Latest activity
+            </CardDescription>
+            <CardAction>
+              <Button asChild variant="outline">
+                <a href="/incidents">
+                  View all{' '}
+                  <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                </a>
+              </Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="px-0">
+            {recent.map((incident) => {
+              const gap =
+                incident.kind === 'monitoring' && incident.status === 'open';
+              return (
+                <a
+                  className="incident-card"
+                  key={incident.ref}
+                  href={`/incidents?ref=${encodeURIComponent(incident.ref)}`}
+                >
+                  <div>
+                    <strong>
+                      {data.services.find((s) => s.id === incident.target)
+                        ?.name || incident.target}
+                    </strong>
+                    <time title={timestamp(incident.updated, data.timezone)}>
+                      {age(incident.updated)}
+                    </time>
+                  </div>
+                  <p>{incident.title}</p>
+                  <div>
+                    <span className="mono">{incident.ref}</span>
+                    <Badge
+                      status={gap ? 'warning' : incidentState(incident)}
+                      label={gap ? 'Monitoring gap' : undefined}
+                    />
+                  </div>
+                </a>
+              );
+            })}
+            {!recent.length ? (
+              <Empty title="No incidents recorded" mascot="waiting">
+                Incidents will appear here as the monitor records them.
+              </Empty>
+            ) : null}
+          </CardContent>
+        </Card>
+      </div>
+      <Card className="response-panel">
+        <CardHeader>
+          <CardTitle>
+            <h2>Response times</h2>
+          </CardTitle>
+          <CardDescription>
+            {current
+              ? 'Latest HTTP measurement per service.'
+              : 'Last recorded samples. Current response times are unverified.'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {samples.length ? (
+            <div className="response-grid">
+              {samples.map((service) => {
+                const value = service.latency_ms ?? 0;
+                return (
+                  <div key={service.id}>
+                    <div className="response-label">
+                      <span>{service.name}</span>
+                      <strong>{number(value)} ms</strong>
+                    </div>
+                    <progress
+                      className="response-track"
+                      data-slow={value > service.threshold_ms}
+                      aria-label={`${service.name} response in milliseconds`}
+                      value={value}
+                      max={scale}
+                      aria-valuetext={`${number(value)} milliseconds, threshold ${number(service.threshold_ms)} milliseconds`}
+                    >
+                      {number(value)} ms
+                    </progress>
+                  </div>
+                );
+              })}
             </div>
           ) : (
-            <Empty title="No services found">
-              Enable targets in your configuration to see recorded checks here.
+            <Empty title="No current HTTP samples">
+              Response times appear after a reachable HTTP endpoint is checked.
             </Empty>
           )}
-          <div className="panel-footer">
-            <span className="dot healthy" />
-            Checks run independently for each service
-          </div>
-        </section>
-        <section className="panel recent-panel">
-          <div className="panel-header">
-            <div>
-              <h2>Recent incidents</h2>
-              <p>Latest recorded activity.</p>
-            </div>
-            <a className="text-link" href="/incidents">
-              View all
-              <ArrowUpRight size={14} />
-            </a>
-          </div>
-          {data.incidents.slice(0, 4).map((incident) => (
-            <a
-              className="incident-card"
-              key={incident.ref}
-              href={`/incidents?ref=${encodeURIComponent(incident.ref)}`}
-              aria-label={`View incident ${incident.ref}`}
-            >
-              <div className="incident-top">
-                <Badge status={incidentState(incident)} />
-                <time title={timestamp(incident.updated, data.timezone)}>
-                  {age(incident.updated)}
-                </time>
-              </div>
-              <h3>
-                {data.services.find((service) => service.id === incident.target)
-                  ?.name || incident.target}
-              </h3>
-              <p>{incident.title}</p>
-              <div className="incident-bottom">
-                <span className="mono">{incident.ref}</span>
-                <span>
-                  View evidence
-                  <ArrowUpRight size={13} />
-                </span>
-              </div>
-            </a>
-          ))}
-          {!data.incidents.length ? (
-            <Empty title="No incidents recorded">
-              Incidents will appear here as the monitor records them.
-            </Empty>
-          ) : null}
-        </section>
-      </div>
-      <section className="panel response-panel">
-        <div className="panel-header">
-          <div>
-            <h2>Response times</h2>
-            <p>Latest HTTP measurement per service.</p>
-          </div>
-          <span className="quiet-label">CURRENT SAMPLES · MS</span>
-        </div>
+        </CardContent>
         {samples.length ? (
-          <div className="response-grid">
-            {samples.map((service) => (
-              <div key={service.id}>
-                <div className="response-label">
-                  <span>{service.name}</span>
-                  <strong>{number(service.latency_ms || 0)} ms</strong>
-                </div>
-                <progress
-                  className={`response-track ${service.latency_ms != null && service.latency_ms > service.threshold_ms ? 'slow' : ''}`}
-                  aria-label={`${service.name} response in milliseconds`}
-                  value={service.latency_ms || 0}
-                  max={scale}
-                  aria-valuetext={`${number(service.latency_ms || 0)} milliseconds; threshold ${number(service.threshold_ms)} milliseconds`}
-                >
-                  {number(service.latency_ms || 0)} ms
-                </progress>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <Empty title="No current HTTP samples">
-            Response times appear after a reachable HTTP endpoint is checked.
-          </Empty>
-        )}
-        <div className="panel-footer">
-          Each bar shows one recorded sample. Thresholds come from your monitor
-          configuration.
-        </div>
-      </section>
+          <CardFooter>
+            Each bar shows one recorded sample. Amber marks a response above its
+            service threshold.
+          </CardFooter>
+        ) : null}
+      </Card>
       {evidence ? (
         <ServiceEvidence
-          service={evidence}
+          service={data.services.find((s) => s.id === evidence.id) ?? evidence}
           snapshot={data}
+          failed={isError}
           onClose={() => setEvidence(null)}
         />
       ) : null}

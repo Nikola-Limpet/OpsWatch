@@ -1,5 +1,10 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Bot } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import {
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { ArrowRight } from 'lucide-react';
 import { action } from '../../api';
 import { Badge } from '../../components';
 import type { Incident, Investigation, Snapshot } from '../../types';
@@ -31,31 +36,24 @@ export function InvestigationStatus({ job }: { job: Investigation }) {
 }
 export function InvestigationLink({ job }: { job: Investigation }) {
   return (
-    <a
-      className="button button-compact"
-      href={`/studio?session=${encodeURIComponent(job.session_id)}`}
-    >
-      Open investigation <ArrowRight size={14} aria-hidden="true" />
-    </a>
+    <Button asChild variant="outline">
+      <a href={`/studio?session=${encodeURIComponent(job.session_id)}`}>
+        Open investigation{' '}
+        <ArrowRight data-icon="inline-end" aria-hidden="true" />
+      </a>
+    </Button>
   );
 }
-export function IncidentAgent({
-  item,
-  data,
-  failed,
-  hasEvidence,
-}: {
-  item: Incident;
-  data: Snapshot;
-  failed: boolean;
-  hasEvidence: boolean;
-}) {
+export function useIncidentInvestigation(item: Incident, data: Snapshot) {
   const client = useQueryClient();
   const job = data.investigations?.find(
     (candidate) => candidate.incident === item.ref,
   );
   const active = investigationActive(job);
+  const mutationKey = ['incident-work', item.ref, 'investigate'];
+  const pending = useIsMutating({ mutationKey }) > 0;
   const start = useMutation({
+    mutationKey,
     retry: false,
     mutationFn: () =>
       action<{
@@ -91,67 +89,5 @@ export function IncidentAgent({
       void client.invalidateQueries({ queryKey: ['studio'] });
     },
   });
-  return (
-    <section className="detail-section" aria-label="Agent investigation">
-      <div className="section-heading">
-        <h3>Agent investigation</h3>
-        {job ? <InvestigationStatus job={job} /> : null}
-      </div>
-      <p>
-        {job?.summary ||
-          (job?.status === 'succeeded'
-            ? 'Investigation complete. Open the saved findings below.'
-            : active
-            ? 'The local agent will save its findings here and in Agent Studio. You can leave this page while it works.'
-            : 'Start an agent with this incident’s evidence. It will investigate the cause and save a proposed fix and verification steps in the dashboard.')}
-      </p>
-      {data.monitor.status !== 'running' ? (
-        <p className="detail-note">
-          The monitor is not current. The agent can review recorded evidence but
-          cannot confirm present production health.
-        </p>
-      ) : null}
-      {!hasEvidence ? (
-        <p className="detail-note">
-          The original failure evidence is unavailable. A new observation is
-          needed before investigation.
-        </p>
-      ) : null}
-      <div className="detail-links">
-        {!active && hasEvidence ? (
-          <button
-            className={`button ${item.repair?.available ? '' : 'button-primary'}`}
-            disabled={start.isPending || failed}
-            aria-busy={start.isPending || undefined}
-            onClick={() => {
-              if (!start.isPending) start.mutate();
-            }}
-          >
-            <Bot size={14} aria-hidden="true" />
-            {start.isPending
-              ? 'Starting agent…'
-              : job
-                ? 'Investigate again'
-                : 'Investigate with agent'}
-          </button>
-        ) : null}
-        {job ? <InvestigationLink job={job} /> : null}
-        {job ? (
-          <a className="button button-compact" href="/agents">
-            All agent work <ArrowRight size={14} aria-hidden="true" />
-          </a>
-        ) : null}
-      </div>
-      {start.error ? (
-        <p className="repair-error" role="alert">
-          {start.error.message} Refresh to check for saved agent work before
-          retrying.
-        </p>
-      ) : null}
-      <p className="detail-note">
-        Investigations save findings. Mapped code repairs run checks and prepare
-        a draft PR for review.
-      </p>
-    </section>
-  );
+  return { start, job, active, pending };
 }

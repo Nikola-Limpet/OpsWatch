@@ -12,6 +12,7 @@ import httpx
 from .agent import Agent
 from .config import Config, Target
 from .connectors import Collector
+from .health import MONITOR_TIMEOUT, recent
 from .redact import redact_text
 from .security import Security
 from .selection import refresh_selection
@@ -216,9 +217,26 @@ class Service:
                         ),
                         self.config,
                     )
-        self.store.set("heartbeat", time.time())
         if self.telegram:
             await self.telegram.deliver()
+
+    async def external_heartbeat(self):
+        from .config import secret
+
+        if not self.config.heartbeat_url_env:
+            return
+        now = time.time()
+        last = self.store.get("last_external_heartbeat_attempt") or self.store.get("last_external_heartbeat")
+        if recent(last, now, 60):
+            return
+        # Rate-limit failures too, keeping the last success separate for the health report.
+        self.store.set("last_external_heartbeat_attempt", now)
+        try:
+            response = await self.client.get(secret(self.config.heartbeat_url_env), timeout=10)
+            response.raise_for_status()
+            self.store.set("last_external_heartbeat", time.time())
+        except Exception as error:
+            log.warning("External heartbeat failed: %s", type(error).__name__)
 
     async def run(self):
         # One local poller and monitor per data directory; MCP readers may coexist.
@@ -262,23 +280,14 @@ class Service:
                         task.result()
                 now = time.monotonic()
                 # Resume a sleeping laptop with immediate checks, and record the monitoring gap.
-                if now - previous > 180:
+                if now - previous > MONITOR_TIMEOUT:
                     self.next_check.clear()
                     self.store.audit("monitor", "monitoring_gap", {"seconds": round(now - previous)})
                 previous = now
                 await self.cycle()
-                if self.config.heartbeat_url_env:
-                    from .config import secret
-
-                    if self.store.get("last_external_heartbeat", 0) < time.time() - 60:
-                        try:
-                            response = await self.client.get(
-                                secret(self.config.heartbeat_url_env), timeout=10
-                            )
-                            response.raise_for_status()
-                            self.store.set("last_external_heartbeat", time.time())
-                        except Exception as error:
-                            log.warning("External heartbeat failed: %s", type(error).__name__)
+                # A one-shot check also collects observations but cannot establish loop liveness.
+                self.store.set("heartbeat", time.time())
+                await self.external_heartbeat()
                 if self.store.get("last_prune", 0) < time.time() - 3600:
                     self.store.prune(self.config.retention_days)
                     self.store.set("last_prune", time.time())

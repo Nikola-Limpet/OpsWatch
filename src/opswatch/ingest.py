@@ -12,6 +12,7 @@ from starlette.routing import Route
 
 from .config import secret
 from .connectors import parse_logs
+from .health import monitor_status
 from .selection import refresh_selection
 
 
@@ -19,9 +20,7 @@ def application(service) -> Starlette:
     async def health(request: Request):
         refresh_selection(service.config)
         last = service.store.get("heartbeat", 0)
-        enabled = [t for t in service.config.targets if t.enabled]
-        limit = max([t.interval_seconds for t in enabled], default=60) * 3 + 30
-        live = bool(last and time.time() - last < limit)
+        live = monitor_status(last, time.time()) == "running"
         return JSONResponse(
             {"monitor": "running" if live else "stale", "last_cycle": last}, status_code=200 if live else 503
         )

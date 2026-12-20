@@ -1,0 +1,158 @@
+"""Read-only checks for the monitor itself, independent of application incidents."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from .config import Config, Target
+
+# The monitor runs its loop even between infrequent target checks.
+MONITOR_TIMEOUT = 180
+REPAIR_TIMEOUT = 60
+
+
+def recent(timestamp: float | None, now: float, limit: int) -> bool:
+    return type(timestamp) in (int, float) and 0 < timestamp <= now and now - timestamp <= limit
+
+
+def recent_sample(checked: float | None, now: float, interval: int) -> bool:
+    return recent(checked, now, interval * 3 + 30)
+
+
+def periodic(check: dict) -> bool:
+    # Earlier monitors only advanced the file cursor on complete lines.
+    # An idle, successful cursor can be old. Incomplete reads still matter.
+    return check["kind"] not in {"application error", "security", "query performance"} and not (
+        check["key"] == "file-cursor" and check["healthy"] == 1
+    )
+
+
+def applicable(target: Target, key: str) -> bool:
+    """Exclude checks retired by a configuration change, retaining incident history."""
+    if key.startswith("unit:"):
+        return target.kind == "server" and key[5:] in target.units
+    if key.startswith("docker:"):
+        return target.kind == "server" and key[7:] in target.containers
+    if key in {"http", "http-probe", "http-latency"}:
+        return target.kind in {"http", "railway", "vercel"} and bool(target.url)
+    return {
+        "runtime-logs": target.kind in {"railway", "vercel"} and target.logs,
+        "http-logs": target.kind == "railway" and target.logs,
+        "log-coverage": target.kind == "server" and target.logs and bool(target.units),
+        "file-cursor": target.kind == "logfile",
+        "health-url": target.kind == "vercel",
+        "query-statistics": target.kind == "postgres",
+        "database": target.kind == "postgres",
+        "issue-coverage": target.kind == "sentry",
+        "deployment": target.kind in {"railway", "vercel"},
+    }.get(key, True)
+
+
+def monitor_status(heartbeat: float | None, now: float) -> str:
+    if not heartbeat:
+        return "not_started"
+    return "running" if recent(heartbeat, now, MONITOR_TIMEOUT) else "stale"
+
+
+def _coverage_keys(target: Target, checks: dict):
+    yield "collector"
+    yield "processing"
+    for key in ("issue-coverage", "runtime-logs", "http-logs"):
+        if applicable(target, key):
+            yield key
+    # These are conditional on the collector version, connection or endpoint.
+    # A failed connection is an application outage. A challenge hides the result.
+    for key in ("http-probe", "health-url", "query-statistics", "log-coverage", "file-cursor"):
+        if not applicable(target, key) or (target.id, key) not in checks:
+            continue
+        healthy, _ = checks[target.id, key]
+        if (key == "http-probe" and healthy is None) or (key == "file-cursor" and healthy == 1):
+            continue
+        yield key
+
+
+def _read_health_data(config: Config) -> tuple[dict, dict, int]:
+    """Read only heartbeat timestamps, monitoring results and delivery counts."""
+    database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
+    state, checks = {}, {}
+    delivery_problems = 0
+    if database.exists():
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+            db.execute("BEGIN")
+            state = {
+                name: json.loads(value)
+                for name, value in db.execute(
+                    "SELECT name, value FROM state WHERE name IN "
+                    "('heartbeat', 'repair_heartbeat', 'last_external_heartbeat')"
+                )
+            }
+            checks = {
+                (target, key): (healthy, checked)
+                for target, key, healthy, checked in db.execute(
+                    "SELECT target, key, healthy, checked FROM checks WHERE kind='monitoring'"
+                )
+            }
+            if config.telegram.enabled:
+                delivery_problems = db.execute(
+                    "SELECT count(*) FROM outbox WHERE attempts > 0 OR created < ?",
+                    (time.time() - MONITOR_TIMEOUT,),
+                ).fetchone()[0]
+
+    return state, checks, delivery_problems
+
+
+def _coverage_problems(targets: list[Target], checks: dict, now: float) -> list[dict]:
+    problems = []
+    for target in targets:
+        for key in _coverage_keys(target, checks):
+            healthy, checked = checks.get((target.id, key), (None, None))
+            if checked is None:
+                status = "missing"
+            elif not recent_sample(checked, now, target.interval_seconds):
+                status = "stale"
+            elif healthy != 1:
+                status = "unknown" if healthy is None else "failed"
+            else:
+                continue
+            problems.append({"target": target.id, "check": key, "status": status})
+    return problems
+
+
+def health_report(config: Config) -> dict:
+    state, checks, delivery_problems = _read_health_data(config)
+    now = time.time()
+    monitor = monitor_status(state.get("heartbeat"), now)
+    problems = []
+    targets = [t for t in config.targets if t.enabled]
+    if monitor != "running":
+        problems.append({"check": "monitor", "status": monitor})
+    if not targets:
+        problems.append({"check": "targets", "status": "none_enabled"})
+    problems.extend(_coverage_problems(targets, checks, now))
+    for key, enabled, limit in (
+        ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
+        ("last_external_heartbeat", config.heartbeat_url_env, MONITOR_TIMEOUT),
+    ):
+        if enabled and not recent(state.get(key), now, limit):
+            problems.append({"check": key, "status": "stale" if state.get(key) else "missing"})
+    if delivery_problems:
+        problems.append({"check": "telegram", "status": "delayed", "count": delivery_problems})
+    return {
+        "status": "attention" if problems else "ok",
+        "monitor": monitor,
+        "enabled_targets": len(targets),
+        "problems": problems,
+    }
+
+
+def health_text(report: dict) -> str:
+    lines = [f"OpsWatch {report['status'].upper()} · enabled targets {report['enabled_targets']}"]
+    for problem in report["problems"]:
+        name = " / ".join(filter(None, (problem.get("target"), problem["check"])))
+        count = f" ({problem['count']})" if "count" in problem else ""
+        lines.append(f"- {name} · {problem['status'].replace('_', ' ')}{count}")
+    return "\n".join(lines)

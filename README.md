@@ -98,6 +98,34 @@ systemctl --user daemon-reload
 systemctl --user enable --now opswatch
 ```
 
+## Check the monitor itself
+
+Run `uv run opswatch health` for a local summary or `uv run opswatch health --json` for a
+supervisor. Both read the existing database without collecting data, sending messages or
+starting jobs. `opswatch status` shows the recorded application results. A service can be down
+while OpsWatch is correctly reporting the outage.
+
+| Exit code | Meaning | What to check |
+| --- | --- | --- |
+| 0 | Monitoring is current | Use `opswatch incidents` for application failures. |
+| 1 | Monitoring needs attention | Read the reported target IDs and check names. Verify the monitor, enabled targets and any affected worker or delivery channel. |
+| 2 | Configuration or storage is unavailable | Verify the config path, local file permissions and SQLite database. |
+
+The monitor needs a completed loop within three minutes. A one-time `opswatch check` does
+not refresh this heartbeat. Collection and processing results expire after three target
+intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
+coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
+Vercel health URLs, unavailable query statistics, the repair worker when enabled
+(60 seconds), and Telegram alerts
+that failed delivery or have waited over three minutes. It cannot verify that a person
+received a message. JSON includes target IDs, so keep it private.
+
+If the monitor's machine sleeps or loses power, a local command cannot alert you. To use
+an independent missing-heartbeat alert, set `heartbeat_url_env: OPSWATCH_HEARTBEAT_URL`
+in the local YAML and store the private HTTPS ping URL in that environment variable.
+The continuous monitor attempts a GET about once a minute. A missing success for three
+minutes also appears in `health`. This ping reports loop progress, even during outages.
+
 ## Configure integrations
 
 Start with [config.example.yaml](config.example.yaml) and [.env.example](.env.example). Configuration is validated before use.

@@ -9,6 +9,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from .config import Config
+from .health import applicable, monitor_status, periodic, recent_sample
 from .redact import redact_text
 
 
@@ -203,25 +204,38 @@ def incident_message(item: dict, config: Config) -> str:
     )
 
 
-def status_message(checks: list[dict], config: Config, heartbeat: float | None = None) -> str:
+def _target_status(rows: list[dict], now: float, interval: int, live: bool) -> str:
+    if not rows:
+        return "WAITING"
+    fresh = [r for r in rows if recent_sample(r["checked"], now, interval)]
+    if not live or not fresh:
+        return "STALE"
+    if any(r["healthy"] == 0 for r in fresh) or any(
+        r["healthy"] == 0 and r["kind"] in {"application error", "security"} for r in rows
+    ):
+        return "ATTENTION"
+    scheduled = [r for r in rows if periodic(r)]
+    if not scheduled or any(not recent_sample(r["checked"], now, interval) for r in scheduled):
+        return "STALE"
+    if any(r["healthy"] is None for r in scheduled):
+        return "UNKNOWN"
+    return "OK"
+
+
+def status_message(
+    checks: list[dict], config: Config, heartbeat: float | None = None, *, one_shot: bool = False
+) -> str:
     groups: dict[str, list] = {}
     for check in checks:
         groups.setdefault(check["target"], []).append(check)
-    lines = ["<b>Opswatch status</b>", html.escape(stamp(time.time(), config.timezone))]
+    now = time.time()
+    monitor = monitor_status(heartbeat, now)
+    lines = ["<b>Opswatch status</b>", html.escape(stamp(now, config.timezone))]
+    lines.append("One-time check" if one_shot else f"Monitor · {monitor.replace('_', ' ')}")
     enabled = [t for t in config.targets if t.enabled]
     for target in enabled:
-        rows = groups.get(target.id, [])
-        fresh = [r for r in rows if time.time() - r["checked"] <= target.interval_seconds * 3 + 30]
-        if not fresh:
-            state = "STALE" if rows else "WAITING"
-        elif any(r["healthy"] == 0 for r in fresh) or any(
-            r["healthy"] == 0 and r["kind"] in {"application error", "security"} for r in rows
-        ):
-            state = "ATTENTION"
-        elif any(r["healthy"] is None for r in fresh):
-            state = "UNKNOWN"
-        else:
-            state = "OK"
+        rows = [r for r in groups.get(target.id, []) if applicable(target, r["key"])]
+        state = _target_status(rows, now, target.interval_seconds, one_shot or monitor == "running")
         lines.append(f"<b>{state}</b> · {html.escape(target.name)}")
     if not enabled:
         lines.append("No enabled targets. Run opswatch discover.")

@@ -1701,6 +1701,23 @@ class StudioWorker:
             studio.db.rollback()
             raise
 
+    async def _reserve_when_ready(self, studio):
+        # A claim is already durable. Returning to the poll loop here would
+        # recover it as interrupted even though no provider has been called.
+        delay = 0.1
+        while True:
+            try:
+                # Each attempt checks cancellation and the budget under the
+                # write lock. A failed transaction leaves no pending receipt.
+                return self._reserve(studio)
+            except sqlite3.OperationalError as error:
+                if not _busy(error):
+                    raise
+                if delay == 0.1:
+                    log.warning("Studio database busy. Retrying agent reservation.")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 1)
+
     def _problems(self, text, job, private):
         try:
             text = text_value(text, "Improvement response", IMPROVEMENT_LIMIT)
@@ -1810,15 +1827,12 @@ class StudioWorker:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _execute(self, studio, job, private):
-        # Keep individual synchronous waits short so shutdown and owner
-        # cancellation can run between attempts on the host event loop.
-        studio.db.execute("PRAGMA busy_timeout=100")
         try:
             try:
                 selected = _scope_targets(self.config, private["context"]["scope"])
                 if job.get("incident_ref") and not any(t.enabled for t in selected):
                     raise ValueError("The incident service is no longer monitored.")
-                if self._reserve(studio) is None:
+                if await self._reserve_when_ready(studio) is None:
                     return
                 result = await self._invoke(studio, job, private)
             except sqlite3.Error:
@@ -1858,6 +1872,9 @@ class StudioWorker:
             except BlockingIOError:
                 return False
             with closing(Store(self.config.data_dir)) as store:
+                # Keep synchronous waits short even on the first heartbeat
+                # and claim so the host can process cancellation and shutdown.
+                store.db.execute("PRAGMA busy_timeout=100")
                 try:
                     self.config = _scope_config(self.config)
                 except ValueError as error:

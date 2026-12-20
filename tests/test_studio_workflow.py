@@ -284,3 +284,61 @@ async def test_embedded_worker_recovers_after_a_poll_failure(studio_relay, monke
     assert calls == 1 and "private details" not in caplog.text
     read = studio.dispatch("report_read", {"report_id": report["id"]}, str(uuid4()))
     assert read["report"]["content"] == "Saved through supervision"
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "budget", "stop"])
+async def test_write_lock_during_reservation(studio_relay, monkeypatch, outcome):
+    _, bridge, worker = studio_relay
+    studio = Studio(bridge.config, bridge.store)
+    worker.config.agent.max_per_hour = 1
+    work = studio.dispatch("report_create", {}, str(uuid4()))
+    started = asyncio.Event()
+    reserve = worker._reserve
+    calls = []
+    attempts = 0
+
+    def contend(current):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            studio.db.execute("BEGIN IMMEDIATE")
+            started.set()
+        return reserve(current)
+
+    async def invoke(self, prompt):
+        calls.append(prompt)
+        return "Reserved once"
+
+    monkeypatch.setattr(worker, "_reserve", contend)
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    stop = asyncio.Event()
+    task = asyncio.create_task(worker.serve(stop) if outcome == "stop" else worker.run_once())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if outcome == "stop":
+            stop.set()
+            await asyncio.wait_for(task, 1)
+            assert not calls
+            assert studio.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
+            return
+        await asyncio.sleep(0.4)
+        assert not task.done() and attempts > 1 and not calls
+        if outcome == "budget":
+            studio.db.execute("INSERT INTO agent_runs(created,response) VALUES (?, 'other')", (time.time(),))
+        studio.db.commit()
+        if outcome == "cancel":
+            studio.dispatch("job_cancel", {"job_id": work["job"]["id"]}, str(uuid4()))
+        assert await asyncio.wait_for(task, 3)
+    finally:
+        studio.db.rollback()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    expected = {"cancel": "cancelled", "budget": "queued", "success": "succeeded"}[outcome]
+    assert studio._get("jobs", work["job"]["id"], "Job")["status"] == expected
+    assert studio._get("reports", work["report"]["id"], "Report")["status"] == expected
+    assert not await worker.run_once()
+    assert len(calls) == (1 if outcome == "success" else 0)
+    receipts = [row[0] for row in studio.db.execute("SELECT response FROM agent_runs")]
+    assert receipts == {"cancel": [], "budget": ["other"], "success": ["Reserved once"]}[outcome]

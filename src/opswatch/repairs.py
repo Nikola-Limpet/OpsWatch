@@ -520,53 +520,85 @@ class Repairs:
                 ):
                     self._update(old, "superseded", pr_url=url, superseded_by=ref)
 
-    def _retry_reviewed(self, ref, verified_pr):
+    def _retry_prs(self, job, *, reviewing=False):
+        """Validate one linear history in creation order. Never follow arbitrary links."""
+        if reviewing and job["status"] in {"pr_open", "merged"}:
+            raise ValueError("Review the existing PR on GitHub. Open or merged repairs cannot be retried.")
+        if reviewing and job["status"] not in {"closed", "interrupted"}:
+            raise ValueError("Select an interrupted or closed job from opswatch repairs")
+        if not job.get("destination"):
+            raise ValueError("Legacy job lacks a verified destination")
+        previous = None
+        closed = {}
+        urls = set()
+        aliases = []
+        for row in self.store.db.execute(
+            "SELECT * FROM repair_jobs WHERE incident=? ORDER BY id", (job["incident"],)
+        ):
+            attempt = self.decode(row)
+            if not _same_incident(attempt.get("evidence", {}), job["evidence"]):
+                continue
+            ref = attempt["id"]
+            if row["id"] > int(job["id"][3:]):
+                raise ValueError(f"Review {ref} before requesting another repair")
+            if not previous and ref != job["id"]:
+                if attempt["status"] in {"blocked", "cancelled"} and not attempt.get("pr_url"):
+                    continue
+                if attempt["status"] == "superseded":
+                    # record_pull_request copies the replacement URL onto older failures.
+                    aliases.append(attempt)
+                    continue
+            if (
+                attempt["repository"] != job["repository"]
+                or attempt.get("destination") != job["destination"]
+                or attempt.get("retry_of") != (previous["id"] if previous else None)
+                or (previous and previous.get("retried_by") != ref)
+                or attempt.get("prior_pr") != next(reversed(closed), None)
+            ):
+                raise ValueError(f"Cannot verify the repair history at {ref}")
+            previous = attempt
+            if ref == job["id"] and not reviewing:
+                continue  # The active attempt has not published a PR yet.
+            if attempt["status"] == "closed" and attempt.get("pr_url"):
+                url = str(attempt["pr_url"]).lower()
+                if url in urls:
+                    raise ValueError("Cannot verify duplicate GitHub PR records")
+                urls.add(url)
+                # A delivery receipt may advance while GitHub is answering.
+                attempt.pop("notified", None)
+                closed[ref] = attempt
+            elif (
+                attempt["status"] != "interrupted"
+                or attempt.get("interrupted_phase") not in {"preparing", "coding", "validating"}
+                or attempt.get("commit_sha")
+                or attempt.get("pr_url")
+            ):
+                raise ValueError(f"Publication cannot be ruled out for {ref}. Review the PRs on GitHub.")
+        if not previous or previous["id"] != job["id"] or previous.get("retried_by"):
+            raise ValueError("Cannot verify the latest repair attempt")
+        for alias in aliases:
+            replacement = closed.get(str(alias.get("superseded_by")))
+            if (
+                not replacement
+                or alias.get("pr_url") != replacement["pr_url"]
+                or alias.get("destination") != job["destination"]
+                or alias["repository"] != job["repository"]
+            ):
+                raise ValueError("Cannot verify the superseded repair's GitHub PR")
+        return list(closed.values())
+
+    def _retry_reviewed(self, ref, verified_prs):
         """Reserve a fresh attempt after local review. Never reuse a worktree or branch."""
         refresh_selection(self.config)
         with self._locked_job(ref) as job:
-            if job["status"] in {"pr_open", "merged"}:
-                raise ValueError(
-                    "Review the existing PR on GitHub. Open or merged repairs cannot be retried."
-                )
-            if job["status"] == "closed":
-                prior = job
-            elif job["status"] == "interrupted":
-                if (
-                    job.get("interrupted_phase") not in {"preparing", "coding", "validating"}
-                    or job.get("commit_sha")
-                    or job.get("pr_url")
-                ):
-                    raise ValueError("Publication cannot be ruled out. Inspect the branch and PRs on GitHub.")
-                prior = self.get(job["prior_pr"]) if job.get("prior_pr") else None
-            else:
-                raise ValueError("Select an interrupted or closed job from opswatch repairs")
-            if (prior or job.get("prior_pr")) and (
-                not prior or prior != verified_pr or prior["status"] != "closed"
-            ):
-                raise ValueError("Cannot verify the prior GitHub PR is still closed and unmerged")
+            if self._retry_prs(job, reviewing=True) != verified_prs:
+                raise ValueError("Cannot verify the prior GitHub PRs are still closed and unmerged")
             reason = self._execution_skip_reason(job)
             if reason:
                 raise ValueError(reason)
             item = self.store.incident(job["incident"])
             if item["status"] != "open" or item["kind"] in {"monitoring", "security"}:
                 raise ValueError("Review the current incident. It is no longer eligible for repair.")
-            for row in self.store.db.execute(
-                "SELECT * FROM repair_jobs WHERE incident=?", (job["incident"],)
-            ):
-                other = self.decode(row)
-                if other["id"] == job["id"] or not _same_incident(other.get("evidence", {}), item):
-                    continue
-                if other == prior:
-                    continue
-                if other["status"] in {"blocked", "cancelled", "superseded"} and not other.get("pr_url"):
-                    continue
-                if (
-                    other["status"] == "interrupted"
-                    and other.get("retried_by")
-                    and row["id"] < int(job["id"][3:])
-                ):
-                    continue
-                raise ValueError(f"Review {other['id']} before requesting another repair")
             repo = next(r for r in self.config.repair.repositories if r.id == job["repository"])
             config = self._execution_config()
             if config is None or repo not in config.repair.repositories or not config.repair.enabled:
@@ -579,9 +611,13 @@ class Repairs:
                 config,
                 time.time(),
                 retry_of=job["id"],
-                prior_pr=prior["id"] if prior else None,
+                prior_pr=verified_prs[-1]["id"] if verified_prs else None,
             )
-            self._update(job, job["status"], retried_by=retry["id"])
+            # Linking a retry changes neither the outcome nor its notification receipt.
+            self.store.db.execute(
+                "UPDATE repair_jobs SET payload=json_set(payload,'$.retried_by',?) WHERE id=?",
+                (retry["id"], int(job["id"][3:])),
+            )
             return retry
 
     def claim(self):
@@ -646,10 +682,11 @@ class Repairs:
             return "Original incident is missing or its reference was reused"
         if reason := missing_failure_evidence(current):
             return reason
-        if job.get("prior_pr"):
-            prior = self.get(job["prior_pr"])
-            if not prior or prior["status"] != "closed" or prior["destination"] != job["destination"]:
-                return "Prior PR no longer confirmed closed"
+        if job.get("retry_of") or job.get("prior_pr"):
+            try:
+                self._retry_prs(job)
+            except ValueError as error:
+                return str(error)
         if job.get("retry_of") and (
             current["status"] != "open" or current["kind"] in {"monitoring", "security"}
         ):
@@ -678,7 +715,7 @@ class Repairs:
             self._update(job, "cancelled", summary=f"{label} cancelled: {reason}")
         return False
 
-    def checkpoint(self, job, *, publish: dict | None = None, pushed=False) -> bool:
+    def checkpoint(self, job, *, publish: dict | None = None, pushed=False, verified_prs=None) -> bool:
         """Check durable job state and eligibility before starting the next phase."""
         with self._locked_job(job["id"]) as old:
             if old["status"] == "cancel_requested":
@@ -689,6 +726,9 @@ class Repairs:
                 return False
             if old["status"] not in allowed or not self._check_eligibility(old, pushed=pushed):
                 return False
+            if (publish is not None or pushed) and (old.get("retry_of") or job.get("retry_of")):
+                if self._retry_prs(old) != verified_prs:
+                    raise ValueError("Repair history changed during GitHub verification")
             if old["status"] in {"queued", "preparing"}:
                 job["evidence"] = old["evidence"]
             if publish is not None:
@@ -836,18 +876,20 @@ class RepairWorker:
             return
         return status
 
-    async def _verify_closed(self, ref):
-        prior = self.jobs.get(ref)
-        if not prior or prior["status"] != "closed" or await self._remote_pr_status(prior) != "closed":
-            raise ValueError("Cannot verify the prior GitHub PR is still closed and unmerged")
-        return prior
+    async def _verify_closed(self, job, *, reviewing=False):
+        if not reviewing and not job.get("retry_of"):
+            return None
+        prs = self.jobs._retry_prs(job, reviewing=reviewing)
+        for prior in prs:
+            if await self._remote_pr_status(prior) != "closed":
+                raise ValueError("Cannot verify the prior GitHub PR is still closed and unmerged")
+        return prs
 
     async def retry_reviewed(self, ref):
         job = self.jobs.get(ref)
         if not job:
             raise ValueError("Repair job not found")
-        prior = job["id"] if job["status"] == "closed" else job.get("prior_pr")
-        return self.jobs._retry_reviewed(ref, await self._verify_closed(prior) if prior else None)
+        return self.jobs._retry_reviewed(ref, await self._verify_closed(job, reviewing=True))
 
     async def notify_pending(self, bot):
         for job in self.jobs.pending_notifications()[:20]:
@@ -934,9 +976,8 @@ class RepairWorker:
             "checks": [shlex.join(argv) for argv in repo.checks],
             "commit_sha": commit,
         }
-        if job.get("prior_pr"):
-            await self._verify_closed(job["prior_pr"])
-        if not self.jobs.checkpoint(job, publish=publication):
+        verified_prs = await self._verify_closed(job)
+        if not self.jobs.checkpoint(job, publish=publication, verified_prs=verified_prs):
             return
         await command(
             [*GITHUB_GIT, "push", "--no-follow-tags", remote, f"{commit}:refs/heads/{job['branch']}"],
@@ -951,9 +992,8 @@ class RepairWorker:
             "Review the diff and the local repair record before merging. "
             "Confirm recovery separately after deployment.\n"
         )
-        if job.get("prior_pr"):
-            await self._verify_closed(job["prior_pr"])
-        if not self.jobs.checkpoint(job, pushed=True):
+        verified_prs = await self._verify_closed(job)
+        if not self.jobs.checkpoint(job, pushed=True, verified_prs=verified_prs):
             return
         url = (
             await command(

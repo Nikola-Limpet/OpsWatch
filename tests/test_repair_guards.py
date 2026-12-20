@@ -59,7 +59,7 @@ def worker(tmp_path):
     store.close()
 
 
-async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None):
+async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None, view_pr=None):
     calls = []
 
     async def command(argv, **kwargs):
@@ -68,6 +68,8 @@ async def run_job(worker, monkeypatch, job, during=None, change=None, observe=No
             observe(argv, kwargs)
         if during in argv:
             change()
+        if view_pr and argv[:3] == ["gh", "pr", "view"]:
+            return await view_pr(argv, **kwargs)
         if argv[:3] == ["gh", "repo", "view"]:
             return json.dumps({"nameWithOwner": argv[3], "viewerPermission": "WRITE"})
         if argv[0] == "codex":
@@ -84,7 +86,8 @@ async def run_job(worker, monkeypatch, job, during=None, change=None, observe=No
         if "diff" in argv and "--name-only" in argv and "--cached" in argv:
             return "app.py\0"
         if argv[:3] == ["gh", "pr", "create"]:
-            return f"https://github.com/{argv[argv.index('--repo') + 1]}/pull/1"
+            number = int(job["id"][3:]) if view_pr else 1
+            return f"https://github.com/{argv[argv.index('--repo') + 1]}/pull/{number}"
         return ""
 
     monkeypatch.setattr("opswatch.repairs.run", command)
@@ -854,3 +857,122 @@ async def test_closed_retry_rechecks_before_each_publication_step(worker, saved_
             "never": "pr_open",
         }[reopen]
     )
+
+
+@pytest.fixture
+async def closed_chain(worker, saved_pr, monkeypatch):
+    first, response, _ = saved_pr
+    await worker.reconcile_pr()
+    retry = await worker.retry_reviewed(first)
+    second = retry["id"]
+    remote = {first: response.copy()}
+    reads = []
+
+    async def view(argv, **kwargs):
+        assert argv[:3] == ["gh", "pr", "view"]
+        ref = next(ref for ref, pr in remote.items() if pr["url"] == argv[3])
+        reads.append(ref)
+        return json.dumps(remote[ref])
+
+    published, _ = await run_job(worker, monkeypatch, worker.jobs.claim(), view_pr=view)
+    assert published["status"] == "pr_open"
+    remote[second] = dict(response, url=published["pr_url"], headRefName=retry["branch"])
+    with pytest.raises(ValueError, match="Open or merged"):
+        await worker.retry_reviewed(second)
+    with pytest.raises(ValueError, match=second):
+        await worker.retry_reviewed(first)
+    monkeypatch.setattr("opswatch.repairs.run", view)
+    await worker.reconcile_pr()
+    assert worker.jobs.get(second)["status"] == "closed"
+    assert worker.jobs.get(first)["retried_by"] == second
+    assert worker.jobs.enqueue_automatic() == []
+    assert worker.jobs.enqueue("OW-0001", "owner")["id"] == second
+    reads.clear()
+    return first, second, remote, reads, view
+
+
+@pytest.mark.parametrize("reopen", ["request", "before_push", "after_push", "never", "unreadable"])
+async def test_latest_closed_retry_revalidates_entire_chain(worker, monkeypatch, closed_chain, reopen):
+    first, second, remote, reads, view = closed_chain
+    if reopen in {"request", "unreadable"}:
+        remote[first]["state"] = "OPEN" if reopen == "request" else "UNKNOWN"
+        with pytest.raises(ValueError, match="closed and unmerged"):
+            await worker.retry_reviewed(second)
+        assert len(worker.jobs.list()) == 2
+        return
+    retry = await worker.retry_reviewed(second)
+    assert retry["retry_of"] == retry["prior_pr"] == second
+    assert reads == [first, second]
+
+    def observe(argv, kwargs):
+        if (reopen == "before_push" and "commit-tree" in argv) or (reopen == "after_push" and "push" in argv):
+            remote[first]["state"] = "OPEN"
+
+    result, commands = await run_job(worker, monkeypatch, worker.jobs.claim(), observe=observe, view_pr=view)
+    assert any("push" in cmd for cmd in commands) == (reopen != "before_push")
+    assert any("create" in cmd for cmd in commands) == (reopen == "never")
+    if reopen == "never":
+        assert reads == [first, second] * 3
+        assert result["status"] == "pr_open"
+    else:
+        assert result["status"] == ("interrupted" if reopen == "after_push" else "blocked")
+
+
+@pytest.mark.parametrize("bad_link", ["retry_of", "retried_by", "prior_pr", "destination"])
+async def test_invalid_chain_refused_before_remote_reads(worker, closed_chain, bad_link):
+    first, second, _, reads, _ = closed_chain
+    if bad_link == "retried_by":
+        worker.jobs.update(first, "closed", retried_by=first)
+    else:
+        worker.jobs.update(second, "closed", **{bad_link: second})
+    with pytest.raises(ValueError, match="history"):
+        await worker.retry_reviewed(second)
+    assert reads == []
+    assert len(worker.jobs.list()) == 2
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_review_link_does_not_change_prior_notification(worker, saved_pr, delivered):
+    first, _, _ = saved_pr
+    await worker.reconcile_pr()
+    sent = []
+
+    class Bot:
+        async def send(self, message, markup):
+            sent.append(message)
+
+    if delivered:
+        await worker.notify_pending(Bot())
+    before = worker.jobs.get(first)
+    await worker.retry_reviewed(first)
+    after = worker.jobs.get(first)
+    assert (after["updated"], after["notified"]) == (before["updated"], before["notified"])
+    await worker.notify_pending(Bot())
+    assert sum(first in message for message in sent) == 1
+
+
+async def test_chain_change_during_last_remote_read_prevents_push(worker, monkeypatch, closed_chain):
+    first, second, _, _, view = closed_chain
+    await worker.retry_reviewed(second)
+
+    async def changed(argv, **kwargs):
+        result = await view(argv, **kwargs)
+        if argv[3] == worker.jobs.get(second)["pr_url"]:
+            worker.jobs.update(first, "closed", pr_url="https://github.com/owner/web/pull/900")
+        return result
+
+    result, commands = await run_job(worker, monkeypatch, worker.jobs.claim(), view_pr=changed)
+    assert result["status"] == "blocked"
+    assert not any("push" in cmd or "create" in cmd for cmd in commands)
+
+
+async def test_interrupted_retry_retains_every_predecessor(worker, closed_chain):
+    first, second, _, reads, _ = closed_chain
+    retry = await worker.retry_reviewed(second)
+    worker.jobs.claim()
+    worker.jobs.recover_interrupted()
+    reads.clear()
+    reviewed = await worker.retry_reviewed(retry["id"])
+    assert reviewed["retry_of"] == retry["id"]
+    assert reviewed["prior_pr"] == second
+    assert reads == [first, second]

@@ -11,6 +11,7 @@ import {
   QueriesPage,
   OverviewPage,
   RepairsPage,
+  ReviewsPage,
 } from './pages';
 import { ReviewFindings } from './review-findings';
 import { choose } from '../../test/select';
@@ -676,6 +677,7 @@ describe('Local code reviews', () => {
 
   it('surfaces one actionable row per open PR with its latest findings and incident link', async () => {
     const data = snapshotFixture();
+    data.review_repositories = repositories;
     data.repairs = [
       { ...repair, pr_url: 'https://github.com/Example/Store/pull/27/' },
     ];
@@ -703,9 +705,9 @@ describe('Local code reviews', () => {
       },
     ];
     expect(healthFor(data, false)).toMatchObject({ review: 1, blocked: 0 });
-    mount(<RepairsPage />, data);
-    const filter = screen.getByLabelText('Filter agent work');
-    await choose(filter, 'Pull requests to review');
+    mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    await choose(filter, 'Needs attention');
     expect(screen.getAllByRole('article')).toHaveLength(1);
     expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
     expect(
@@ -714,10 +716,78 @@ describe('Local code reviews', () => {
     expect(
       screen.getByRole('link', { name: /Inspect incident/ }),
     ).toHaveAttribute('href', '/incidents?ref=OW-0001');
-    expect(screen.getByRole('link', { name: 'Review PR' })).toBeVisible();
-    await choose(filter, 'Local PR reviews');
+    expect(screen.getByRole('link', { name: 'View PR' })).toBeVisible();
+    await choose(filter, 'All reviews');
     expect(screen.getAllByRole('article')).toHaveLength(2);
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
+  });
+
+  it.each([
+    ['partial', true],
+    ['partial', undefined],
+    ['passed', true],
+  ] as const)(
+    'requires manual inspection for %s reviews with coverage_limited=%s',
+    async (status, coverageLimited) => {
+      const data = snapshotFixture();
+      const clear = {
+        round: 1,
+        verdict: 'pass' as const,
+        summary: 'No issues found in the supplied diff.',
+        findings: [],
+      };
+      data.review_repositories = repositories;
+      data.pr_reviews = [
+        {
+          ...request,
+          automatic: true,
+          status,
+          coverage_limited: coverageLimited,
+          comment_status: 'posted',
+          comment_url: request.pr_url + '#pullrequestreview-45',
+          reviews: [
+            { ...clear, role: 'bugs' },
+            { ...clear, role: 'quality' },
+          ],
+        },
+      ];
+      mount(<ReviewsPage />, data);
+      const filter = screen.getByLabelText('Filter agent reviews');
+      await choose(filter, 'Needs attention');
+      const row = within(screen.getByRole('article'));
+      expect(row.getByText('Partial review')).toHaveAttribute(
+        'data-status',
+        'warning',
+      );
+      expect(row.getByText(/Check the hidden changes manually/)).toHaveTextContent(
+        /Sensitive lines or files, binary data, or generated code/,
+      );
+      expect(row.getAllByText('No findings in visible changes')).toHaveLength(2);
+      expect(row.queryByText(/passed/i)).toBeNull();
+      expect(row.getByRole('link', { name: 'View GitHub review' })).toBeVisible();
+      await choose(filter, 'Passed');
+      expect(screen.queryByRole('article')).toBeNull();
+    },
+  );
+
+  it.each([
+    ['changes_requested', 'Changes requested'],
+    ['blocked', 'Review blocked'],
+  ] as const)('keeps %s visible alongside the coverage warning', (status, label) => {
+    const data = snapshotFixture();
+    data.pr_reviews = [
+      {
+        ...request,
+        status,
+        coverage_limited: true,
+        reviews: [finding],
+      },
+    ];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getAllByText(label)[0]).toBeVisible();
+    expect(row.getByText(/Check the hidden changes manually/)).toBeVisible();
+    expect(row.getByText('app.ts:37 · handle <empty>')).toBeVisible();
   });
 
   it('keeps duplicate redacted findings visible and preserves other rows when reordered', () => {
@@ -748,11 +818,11 @@ describe('Local code reviews', () => {
         { ...request, status: 'changes_requested', reviews: [finding] },
       ];
       expect(healthFor(data, false)).toMatchObject({ review: 0, blocked: 0 });
-      mount(<RepairsPage />, data);
-      const filter = screen.getByLabelText('Filter agent work');
-      await choose(filter, 'Pull requests to review');
+      mount(<ReviewsPage />, data);
+      const filter = screen.getByLabelText('Filter agent reviews');
+      await choose(filter, 'Needs attention');
       expect(screen.queryByRole('article')).toBeNull();
-      await choose(filter, 'Local PR reviews');
+      await choose(filter, 'All reviews');
       expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
       expect(screen.getByText(`Local PR review · PR ${status}`)).toBeVisible();
     },
@@ -777,7 +847,7 @@ describe('Local code reviews', () => {
         pr_url: 'https://github.com/example/store/pull/28',
       },
     ];
-    mount(<RepairsPage />, data);
+    mount(<ReviewsPage />, data);
     expect(
       screen.getByText(/new non-draft PRs every 2 minutes/),
     ).toHaveTextContent(
@@ -788,12 +858,221 @@ describe('Local code reviews', () => {
     ).toHaveTextContent('example/store #27');
   });
 
+  it('shows account-wide discovery and links a posted review to its exact PR', () => {
+    const data = snapshotFixture();
+    const repository = 'gh-23452';
+    data.review_repositories = [{ id: repository, github: 'example/other' }];
+    data.auto_reviews = {
+      ...automatic,
+      account: 'example',
+      post_comments: true,
+      last_scan: {
+        checked: 12,
+        failed: 0,
+        queued: 1,
+        finished_at: data.generated_at,
+        limit_reached: false,
+      },
+    };
+    const url = 'https://github.com/example/other/pull/27';
+    const comment = url + '#pullrequestreview-123';
+    data.pr_reviews = [{
+      ...request,
+      repository,
+      pr_url: url,
+      automatic: true,
+      status: 'passed',
+      comment_status: 'posted',
+      comment_url: comment,
+    }];
+    mount(<ReviewsPage />, data);
+    expect(screen.getByText(/owned by @example/)).toHaveTextContent(
+      'including those outside OpsWatch',
+    );
+    expect(screen.getByText(/Manual reviews stay local/)).toBeVisible();
+    expect(screen.getByText(/12 repositories checked/)).toBeVisible();
+    expect(screen.getByText('Comment posted on GitHub')).toBeVisible();
+    const link = screen.getByRole('link', { name: 'View GitHub review' });
+    expect(link).toHaveAttribute('href', comment);
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute('href', url);
+  });
+
+  it('distinguishes a failed inventory from an empty GitHub account', () => {
+    const data = snapshotFixture();
+    data.auto_reviews = {
+      ...automatic,
+      account: 'example',
+      post_comments: true,
+      last_scan: {
+        checked: 0,
+        failed: 40,
+        queued: 0,
+        finished_at: data.generated_at,
+        limit_reached: false,
+      },
+    };
+    mount(<ReviewsPage />, data);
+    expect(
+      screen.getByRole('status', { name: 'Automatic PR reviews' }),
+    ).toHaveTextContent('The GitHub account scan failed for @example.');
+    expect(screen.queryByText(/40 repositories/)).toBeNull();
+    expect(screen.queryByText(/0 repositories checked/)).toBeNull();
+  });
+
+  it('keeps the account backlog visible while the shared budget is exhausted', () => {
+    const data = snapshotFixture();
+    data.auto_reviews = {
+      ...automatic,
+      account: 'example',
+      post_comments: true,
+      last_scan: {
+        checked: 12,
+        failed: 0,
+        queued: 0,
+        waiting: 5,
+        finished_at: data.generated_at,
+        limit_reached: true,
+      },
+    };
+    mount(<ReviewsPage />, data);
+    expect(screen.getByText(/5 PRs waiting for a review slot/)).toBeVisible();
+    expect(screen.getByText(/paused at the shared limit of 4 per 24 hours/)).toBeVisible();
+  });
+
+  it.each([
+    ['https://github.com/example/other/pull/27', '#pullrequestreview-321'],
+    [request.pr_url, '/files#pullrequestreview-123'],
+    [request.pr_url, '#issuecomment-456'],
+  ])('rejects mismatched PR or review links for %s%s', (pr, suffix) => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.pr_reviews = [{
+      ...request,
+      automatic: true,
+      pr_url: pr,
+      status: 'passed',
+      comment_status: 'posted',
+      comment_url: pr + suffix,
+    }];
+    mount(<ReviewsPage />, data);
+    expect(screen.queryByRole('link', { name: 'View GitHub review' })).toBeNull();
+    if (pr !== request.pr_url)
+      expect(screen.queryByRole('link', { name: 'View PR' })).toBeNull();
+  });
+
+  it.each([
+    ['pending', 'Active', '1 active · 0 need attention', 'posted'],
+    ['failed', 'Needs attention', '0 active · 1 need attention', 'skipped'],
+  ] as const)(
+    'tracks a %s GitHub delivery after a later manual pass until it resolves',
+    async (delivery, filterName, counts, resolved) => {
+      const data = snapshotFixture();
+      const earlier = {
+        ...request,
+        automatic: true,
+        status: 'changes_requested' as const,
+        comment_status: delivery,
+        reviews: [finding],
+        updated: 60,
+      };
+      const latest = { ...request, id: 'PR-0002', status: 'passed' as const };
+      data.pr_reviews = [earlier, latest];
+      const { client } = mount(<ReviewsPage />, data);
+      expect(screen.getByText(/Review worker online/)).toHaveTextContent(counts);
+      const filter = screen.getByLabelText('Filter agent reviews');
+      await choose(filter, filterName);
+      const row = within(screen.getByRole('article'));
+      expect(row.getByText('PR-0001')).toBeVisible();
+      expect(row.getByText(`GitHub comment ${delivery}`)).toBeVisible();
+      expect(row.queryByText('Changes requested')).toBeNull();
+      expect(row.queryByText('Missing empty-list guard.')).toBeNull();
+      client.setQueryData(['snapshot'], {
+        ...data,
+        pr_reviews: [{ ...earlier, comment_status: resolved }, latest],
+      });
+      await waitFor(() => expect(screen.queryByRole('article')).toBeNull());
+      expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+        '0 active · 0 need attention',
+      );
+      await choose(filter, 'Earlier reviews');
+      expect(screen.getByText('Missing empty-list guard.')).toBeVisible();
+    },
+  );
+
+  it('keeps a failed delivery separate when the newer verdict has aged out', async () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [
+      {
+        ...request,
+        automatic: true,
+        superseded: true,
+        status: 'changes_requested',
+        comment_status: 'failed',
+        reviews: [finding],
+      },
+    ];
+    mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    await choose(filter, 'Needs attention');
+    expect(screen.getByText('GitHub comment failed')).toBeVisible();
+    expect(screen.queryByText('Missing empty-list guard.')).toBeNull();
+    await choose(filter, 'Earlier reviews');
+    expect(screen.getByText('Missing empty-list guard.')).toBeVisible();
+  });
+
+  it('counts omitted GitHub delivery failures even with no visible review rows', async () => {
+    const data = snapshotFixture();
+    data.review_failed_deliveries = 3;
+    mount(<ReviewsPage />, data);
+    expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+      '0 active · 3 need attention',
+    );
+    expect(screen.getByText(/3 total · 3 outside the available history/)).toBeVisible();
+    expect(screen.queryByText('No reviews yet')).toBeNull();
+    await choose(screen.getByLabelText('Filter agent reviews'), 'Needs attention');
+    expect(screen.queryByText('No matching reviews')).toBeNull();
+    expect(screen.queryByRole('article')).toBeNull();
+  });
+
+  it('shows failed deliveries for each attempt even if a newer review is pending', async () => {
+    const data = snapshotFixture();
+    data.auto_reviews = { ...automatic, account: 'example', post_comments: true };
+    data.review_worker = { status: 'stale' };
+    data.pr_reviews = [
+      { ...request, automatic: true, status: 'passed', comment_status: 'failed', updated: 60 },
+      { ...request, automatic: true, status: 'passed', comment_status: 'pending', id: 'PR-0002' },
+      {
+        ...request,
+        id: 'PR-0003',
+        number: 28,
+        pr_url: 'https://github.com/example/store/pull/28',
+        automatic: true,
+        status: 'passed',
+        comment_status: 'failed',
+      },
+    ];
+    mount(<ReviewsPage />, data);
+    expect(screen.getByText(/Automatic reviews will resume/)).toBeVisible();
+    expect(screen.getByText(/owned by @example/)).toBeVisible();
+    expect(screen.getByLabelText('Repository')).toBeDisabled();
+    const filter = screen.getByLabelText('Filter agent reviews');
+    await choose(filter, 'Active');
+    expect(screen.getByText('GitHub comment pending')).toBeVisible();
+    await choose(filter, 'Needs attention');
+    expect(screen.getAllByText('GitHub comment failed')).toHaveLength(2);
+    expect(screen.getByText('PR-0001')).toBeVisible();
+    expect(screen.getByText('PR-0003')).toBeVisible();
+    await choose(filter, 'Earlier reviews');
+    expect(screen.getByText('GitHub comment failed').closest('article')).toHaveTextContent('PR-0001');
+  });
+
   it('keeps manual review available when only the monitor is online', async () => {
     const data = snapshotFixture();
     data.review_repositories = repositories;
     data.auto_reviews = automatic;
     data.repair_worker = { status: 'stale' };
-    mount(<RepairsPage />, data);
+    mount(<ReviewsPage />, data);
     expect(screen.getByText(/Automatic reviews will resume/)).toBeVisible();
     expect(screen.queryByText(/new non-draft PRs every/)).toBeNull();
     await choose(screen.getByLabelText('Repository'), 'example/store');
@@ -820,7 +1099,7 @@ describe('Local code reviews', () => {
           limit_reached: limitReached,
         },
       };
-      mount(<RepairsPage />, data);
+      mount(<ReviewsPage />, data);
       const form = within(
         screen.getByRole('form', { name: 'Review a pull request' }),
       );
@@ -835,7 +1114,7 @@ describe('Local code reviews', () => {
     const data = snapshotFixture();
     data.review_repositories = repositories;
     data.auto_reviews = { ...automatic, enabled: false };
-    mount(<RepairsPage />, data);
+    mount(<ReviewsPage />, data);
     expect(screen.queryByText(/new non-draft PRs every/)).toBeNull();
     expect(screen.getByRole('button', { name: 'Queue review' })).toBeVisible();
   });
@@ -847,7 +1126,7 @@ describe('Local code reviews', () => {
       data.monitor.status = 'stale';
       data.repair_worker = { status };
       data.review_repositories = repositories;
-      mount(<RepairsPage />, data);
+      mount(<ReviewsPage />, data);
       await choose(screen.getByLabelText('Repository'), 'example/store');
       await userEvent.type(screen.getByLabelText('PR number'), '27');
       const button = screen.getByRole('button', { name: 'Queue review' });
@@ -874,16 +1153,18 @@ describe('Local code reviews', () => {
     vi.stubGlobal('fetch', fetch);
     document.head.innerHTML =
       '<meta name="opswatch-csrf" content="review-token" />';
-    mount(<RepairsPage />, data);
+    const { unmount } = mount(<RepairsPage />, data);
     expect(screen.queryByText('Code review')).toBeNull();
-    await user.click(
-      screen.getByRole('button', { name: 'Use in local review' }),
-    );
+    expect(screen.queryByLabelText('PR number')).toBeNull();
+    expect(
+      screen.getByRole('link', { name: 'Open in Agent reviews' }),
+    ).toHaveAttribute('href', '/reviews?repository=store&number=27');
+    unmount();
+    mount(<ReviewsPage initialRepository="store" initialNumber={27} />, data);
     expect(screen.getByLabelText('Repository')).toHaveTextContent(
       'example/store',
     );
     expect(screen.getByLabelText('PR number')).toHaveValue('27');
-    expect(screen.getByLabelText('PR number')).toHaveFocus();
     expect(fetch).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Queue review' }));
     expect(await screen.findByText('Review PR-0001 is queued.')).toBeVisible();
@@ -917,7 +1198,7 @@ describe('Local code reviews', () => {
       ),
     );
     vi.stubGlobal('fetch', fetch);
-    mount(<RepairsPage />, data);
+    mount(<ReviewsPage />, data);
     await choose(screen.getByLabelText('Repository'), 'example/store', user);
     const input = screen.getByLabelText('PR number');
     const button = screen.getByRole('button', { name: 'Queue review' });
@@ -954,12 +1235,12 @@ describe('Local code reviews', () => {
     ];
     expect(healthFor(data, false)).toMatchObject({
       active: 0,
-      review: 1,
+      review: 0,
       blocked: 0,
     });
-    mount(<RepairsPage />, data);
+    mount(<ReviewsPage />, data);
     expect(screen.getByText('PR changed during review.')).toBeVisible();
-    await choose(screen.getByLabelText('Filter agent work'), 'Pull requests to review');
+    await choose(screen.getByLabelText('Filter agent reviews'), 'Needs attention');
     expect(screen.queryByText('PR changed during review.')).toBeNull();
     expect(screen.getByText('fb4386a8')).toBeVisible();
     expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();

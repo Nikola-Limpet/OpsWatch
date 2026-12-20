@@ -174,11 +174,13 @@ async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_his
         "context": {"monitor": worker},
         "sessions": [{"id": str(uuid4()), "title": "Saved result"}],
     }
-    store.sync({"snapshot": {**SNAPSHOT, "studio": studio, "repair_worker": worker}})
+    store.sync({"snapshot": {**SNAPSHOT, "studio": studio, "repair_worker": worker, "review_worker": worker}})
+    assert (await http.get("/reviews")).status_code == 200
     store.now += 61
     snapshot = (await http.get("/api/snapshot")).json()
     state = (await http.get("/api/studio")).json()
     assert snapshot["repair_worker"]["status"] == "stale"
+    assert snapshot["review_worker"]["status"] == "stale"
     assert snapshot["studio"] == state
     assert state["worker"] == {**worker, "status": "stale", "queued": 2}
     assert state["context"]["monitor"]["status"] == "stale"
@@ -280,6 +282,8 @@ async def test_store_failures_do_not_expose_database_details(client):
         {**SNAPSHOT, "review_repositories": [{"id": "../web", "github": "owner/web"}]},
         {**SNAPSHOT, "review_repositories": [{"id": "web", "github": "https://other.example"}]},
         {**SNAPSHOT, "pr_reviews": ["bad"]},
+        {**SNAPSHOT, "review_failed_deliveries": -1},
+        {**SNAPSHOT, "review_failed_deliveries": True},
         {**SNAPSHOT, "summary": {"total": "invalid"}},
         {**SNAPSHOT, "monitor": {"status": []}},
         {**SNAPSHOT, "bad\x00key": "value"},

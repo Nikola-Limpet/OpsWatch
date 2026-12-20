@@ -88,7 +88,8 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 name: json.loads(value)
                 for name, value in db.execute(
                     "SELECT name, value FROM state WHERE name IN "
-                    "('heartbeat', 'repair_heartbeat', 'studio_heartbeat', 'last_external_heartbeat', "
+                    "('heartbeat', 'repair_heartbeat', 'review_heartbeat', 'auto_review_since', "
+                    "'studio_heartbeat', 'last_external_heartbeat', "
                     "'telegram_unavailable', 'monitor_restart_required')"
                 )
             }
@@ -142,6 +143,7 @@ def health_report(config: Config) -> dict:
     problems.extend(_coverage_problems(targets, checks, now))
     for key, enabled, limit in (
         ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
+        ("review_heartbeat", bool(state.get("auto_review_since")), REPAIR_TIMEOUT),
         ("last_external_heartbeat", config.heartbeat_url_env, MONITOR_TIMEOUT),
     ):
         if enabled and not recent(state.get(key), now, limit):

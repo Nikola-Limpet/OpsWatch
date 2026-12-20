@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Incident, Investigation, Repair, Snapshot } from "../../types";
+import type { Incident, Investigation, PullRequestReview, Repair, Snapshot } from "../../types";
 import type { Problem } from "./model";
 import { pipeline } from "./pipeline";
 
@@ -29,6 +29,15 @@ const investigation = (id: number, status: string, updated = 20): Investigation 
   status,
   summary: "Likely cause",
   updated,
+});
+const review = (number: number, values: Partial<PullRequestReview> = {}): PullRequestReview => ({
+  id: `PR-000${number}`,
+  repository: "gh-42",
+  number,
+  pr_url: `https://github.com/example/site/pull/${number}`,
+  status: "changes_requested",
+  updated: 30,
+  ...values,
 });
 const run = (values: Partial<Snapshot>, problems: Problem[] = []) =>
   pipeline(
@@ -99,6 +108,142 @@ describe("workflow pipeline", () => {
         repairs: [repair(1, "pr_open", { pr_url: "https://github.com/a/b/pull/1" })],
       }),
     ).toEqual([["OW-1", "review", "Pull request ready"]]);
+  });
+
+  it("routes standalone PR decisions and comment failures to Agent reviews", () => {
+    const result = run({
+      review_repositories: [{ id: "gh-42", github: "example/site" }],
+      pr_reviews: [
+        review(1),
+        review(2, { status: "blocked", error: "Could not load diff." }),
+        review(3, { status: "passed", comment_status: "failed" }),
+        review(4, { status: "reviewing" }),
+        review(5, { status: "passed", comment_status: "pending" }),
+        review(6, { status: "passed", comment_status: "posted" }),
+      ],
+    });
+    expect(result.running).toMatchObject({ fix: 0, review: 2 });
+    expect(result.tasks.map(({ title, state, href }) => [title, state, href])).toEqual([
+      ["example/site #1", "Agents suggest changes", "/reviews"],
+      ["example/site #2", "Review did not finish", "/reviews"],
+      ["example/site #3", "GitHub comment failed", "/reviews"],
+    ]);
+    expect(result.tasks[1].detail).toBe("Could not load diff.");
+  });
+
+  it.each(["closed", "merged", "pr_open"])(
+    "tracks delivery separately from earlier findings on a %s repair PR",
+    (status) => {
+      const earlier = review(1, {
+        automatic: true, comment_status: "failed", updated: 60,
+      });
+      const latest = review(1, { id: "PR-0002", status: "passed" });
+      const repairs = [repair(1, status, { pr_url: earlier.pr_url })];
+      const result = run({ repairs, pr_reviews: [latest, earlier] });
+      expect(result.tasks.filter((task) => task.id === earlier.id)).toMatchObject([
+        { state: "GitHub comment failed", href: "/reviews", action: "Check delivery" },
+      ]);
+      expect(result.tasks.some((task) => task.state === "Pull request ready"))
+        .toBe(status === "pr_open");
+      const resolved = run({
+        repairs,
+        pr_reviews: [latest, { ...earlier, comment_status: "posted" }],
+      });
+      expect(resolved.tasks.some((task) => task.id === earlier.id)).toBe(false);
+    },
+  );
+
+  it.each(["pending", "failed"] as const)(
+    "keeps a passed repair PR ready while delivery is %s",
+    (comment_status) => {
+      const job = review(1, { status: "passed", automatic: true, comment_status });
+      const result = run({
+        incidents: [incident(1)],
+        repairs: [repair(1, "pr_open", { pr_url: job.pr_url })],
+        pr_reviews: [job],
+      });
+      expect(result.tasks.find((task) => task.ref === "OW-1")).toMatchObject({
+        state: "Pull request ready", href: job.pr_url,
+      });
+      expect(result.running.review).toBe(comment_status === "pending" ? 1 : 0);
+      const deliveries = result.tasks.filter((task) => task.state === "GitHub comment failed");
+      expect(deliveries).toHaveLength(comment_status === "failed" ? 1 : 0);
+    },
+  );
+
+  it.each([true, undefined])(
+    "uses the server's current head before a higher job ID (superseded=%s)",
+    (superseded) => {
+      const current = review(1, { superseded: false });
+      const later = review(1, { id: "PR-0002", status: "passed", superseded });
+      for (const pr_reviews of [[current, later], [later, current]]) {
+        expect(run({ pr_reviews }).tasks).toMatchObject([
+          { id: current.id, state: "Agents suggest changes" },
+        ]);
+      }
+    },
+  );
+
+  it("keeps only delivery work when newer review attempts are outside the snapshot", () => {
+    const result = run({
+      pr_reviews: [
+        review(1, { superseded: true, comment_status: "pending" }),
+        review(2, { superseded: true, comment_status: "failed" }),
+        review(3, { superseded: true, comment_status: "posted" }),
+        review(4, { superseded: true, status: "reviewing" }),
+      ],
+    });
+    expect(result.running.review).toBe(1);
+    expect(result.tasks).toMatchObject([{ id: "PR-0002", state: "GitHub comment failed" }]);
+  });
+
+  it("requires a manual check instead of suggesting a merge for a partially reviewed fix", () => {
+    const partial = review(1, { status: "partial", coverage_limited: true });
+    const result = run({
+      incidents: [incident(1)],
+      repairs: [repair(1, "pr_open", { pr_url: partial.pr_url })],
+      pr_reviews: [partial, review(2, { coverage_limited: true })],
+    });
+    expect(result.running.review).toBe(0);
+    expect(result.tasks).toHaveLength(2);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "review", state: "Partial review", ref: "OW-1", href: "/reviews",
+      detail: "Check the hidden changes manually before you merge.",
+    });
+    expect(result.tasks[1]).toMatchObject({
+      state: "Agents suggest changes",
+      detail: "Read the findings and check the hidden changes manually.",
+    });
+  });
+
+  it("shows one decision for a repair PR with active or superseded findings", () => {
+    const pr = "https://github.com/Example/Site/pull/1/";
+    const linked = {
+      incidents: [incident(1, { severity: "critical" })],
+      repairs: [repair(1, "pr_open", { pr_url: pr })],
+    };
+    const result = run({ ...linked, pr_reviews: [review(1)] });
+    expect(result.tasks).toHaveLength(1);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "review", ref: "OW-1", critical: true, href: "/reviews",
+    });
+    const active = run({
+      ...linked,
+      pr_reviews: [review(1, { status: "reviewing" })],
+    });
+    expect(active.running.review).toBe(1);
+    expect(active.tasks).toHaveLength(0);
+    const completed = run({
+      ...linked,
+      pr_reviews: [review(1, { updated: 99 }), review(1, { id: "PR-0002", status: "passed" })],
+    });
+    expect(completed.tasks).toHaveLength(1);
+    expect(completed.tasks[0]).toMatchObject({ state: "Pull request ready", href: pr });
+    const settled = run({
+      repairs: [repair(1, "merged", { pr_url: pr })],
+      pr_reviews: [review(1)],
+    });
+    expect(settled).toMatchObject({ tasks: [], settled: 1 });
   });
 
   it("groups one provider outage into a single task and never offers an agent for it", () => {

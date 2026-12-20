@@ -143,6 +143,13 @@ def incident_record(row, config: Config) -> dict:
     return sanitize(item)
 
 
+def _worker_status(heartbeat, now):
+    status = "stale" if heartbeat else "not_started"
+    if recent(heartbeat, now, REPAIR_TIMEOUT):
+        status = "running"
+    return {"status": status, "last_cycle": heartbeat}
+
+
 def snapshot(config: Config) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
@@ -164,7 +171,8 @@ def snapshot(config: Config) -> dict:
                 key: json.loads(value)
                 for key, value in db.execute(
                     "SELECT name,value FROM state WHERE name IN "
-                    "('heartbeat','repair_heartbeat','monitor_restart_required','telegram_unavailable')"
+                    "('heartbeat','repair_heartbeat','review_heartbeat',"
+                    "'monitor_restart_required','telegram_unavailable')"
                 )
             }
             heartbeat = state.get("heartbeat")
@@ -365,16 +373,8 @@ def snapshot(config: Config) -> dict:
             "last_cycle": heartbeat,
             "restart_required": bool(state.get("monitor_restart_required")),
         },
-        "repair_worker": {
-            "status": (
-                "running"
-                if recent(worker_heartbeat, now, REPAIR_TIMEOUT)
-                else "stale"
-                if worker_heartbeat
-                else "not_started"
-            ),
-            "last_cycle": worker_heartbeat,
-        },
+        "repair_worker": _worker_status(worker_heartbeat, now),
+        "review_worker": _worker_status(state.get("review_heartbeat"), now),
         "summary": summary,
         "services": services,
         "projects": groups,

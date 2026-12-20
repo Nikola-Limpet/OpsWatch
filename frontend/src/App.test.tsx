@@ -82,6 +82,112 @@ describe('React dashboard routing and freshness', () => {
     expect(screen.getByText(/No query samples recorded/)).toBeVisible();
     expect(router.state.location.pathname).toBe('/queries');
   });
+  it('keeps PR requests, navigation counts and worker status separate from agent work', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const data = snapshotFixture();
+    data.review_repositories = [{ id: 'store', github: 'example/store' }];
+    data.pr_reviews = [
+      {
+        id: 'PR-0007',
+        repository: 'store',
+        number: 7,
+        status: 'reviewing',
+        pr_url: 'https://github.com/example/store/pull/7',
+        updated: 10,
+      },
+    ];
+    data.review_worker = { status: 'running' };
+    data.repair_worker = { status: 'stale' };
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/agents'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole('heading', { level: 1, name: 'Agent work' });
+    const work = screen.getByRole('link', { name: 'Agent work' });
+    const reviews = screen.getByRole('link', { name: 'Agent reviews' });
+    expect(work.parentElement).toHaveTextContent(/^Agent work$/);
+    expect(reviews.parentElement).toHaveTextContent(/^Agent reviews1$/);
+    expect(screen.queryByText('PR-0007')).toBeNull();
+    expect(screen.queryByLabelText('PR number')).toBeNull();
+    await userEvent.click(reviews);
+    await screen.findByRole('heading', { level: 1, name: 'Agent reviews' });
+    expect(router.state.location.pathname).toBe('/reviews');
+    expect(reviews).toHaveAttribute('aria-current', 'page');
+    expect(work).not.toHaveAttribute('aria-current');
+    expect(screen.getByText('PR-0007')).toBeVisible();
+    expect(screen.getByText(/Review worker online/)).toBeVisible();
+    expect(screen.queryByText(/Repair worker/)).toBeNull();
+    await act(() => router.navigate({
+      to: '/reviews',
+      search: { repository: 'store', number: 7 },
+    }));
+    expect(screen.getByLabelText('PR number')).toHaveValue('7');
+    expect(screen.getByLabelText('Repository')).toHaveTextContent('example/store');
+    expect(screen.getByRole('button', { name: 'Queue review' })).toBeDisabled();
+  });
+  it('counts outstanding comment deliveries even after a newer manual pass', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const data = snapshotFixture();
+    const review = {
+      repository: 'store',
+      number: 8,
+      status: 'changes_requested' as const,
+      automatic: true,
+      pr_url: 'https://github.com/example/store/pull/8',
+      updated: 20,
+    };
+    const latest = {
+      ...review, id: 'PR-0003', automatic: false, status: 'passed' as const,
+    };
+    data.pr_reviews = [
+      latest,
+      { ...review, id: 'PR-0002', comment_status: 'pending' },
+      { ...review, id: 'PR-0001', comment_status: 'failed' },
+    ];
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/reviews'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    const reviews = await screen.findByRole('link', { name: 'Agent reviews' });
+    expect(reviews.parentElement).toHaveTextContent(/^Agent reviews2$/);
+    await act(async () => {
+      client.setQueryData(['snapshot'], { ...data, review_failed_deliveries: 4 });
+    });
+    await waitFor(() =>
+      expect(reviews.parentElement).toHaveTextContent(/^Agent reviews5$/),
+    );
+    expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+      '1 active · 4 need attention',
+    );
+    expect(screen.getByText(/4 total · 3 outside the available history/)).toBeVisible();
+    await act(async () => {
+      client.setQueryData(['snapshot'], {
+        ...data,
+        pr_reviews: [
+          latest,
+          { ...review, id: 'PR-0002', comment_status: 'posted', updated: 50 },
+          { ...review, id: 'PR-0001', comment_status: 'skipped', updated: 60 },
+        ],
+      });
+    });
+    await waitFor(() =>
+      expect(reviews.parentElement).toHaveTextContent(/^Agent reviews$/),
+    );
+  });
   it('retains the last snapshot while reporting refresh failure and disabling changes', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },

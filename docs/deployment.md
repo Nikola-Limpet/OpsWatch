@@ -1,6 +1,8 @@
 # Private dashboard deployment
 
-OpsWatch has two execution environments. The local monitor and repair worker own operational credentials and actions. Vercel runs only the dashboard relay. Deploying the web app does not move the monitor or repair worker into a serverless function.
+The monitor, repair worker and PR review worker run locally. Vercel runs the private
+dashboard relay. Keep GitHub and Codex credentials on the worker machine. A dashboard
+deployment alone cannot start a worker or enable GitHub comments.
 
 ## Vercel configuration
 
@@ -64,11 +66,8 @@ after 60 seconds without a fresh publication. New control requests are rejected 
 bridge is offline. The bridge may shorten history for transport. Current checks, open
 incidents and active jobs take priority. If these cannot fit, the previous snapshot goes stale.
 
-Back up SQLite using its backup API, retain the prior runtime and check for active jobs before
-restarting workers. Upgrade the local monitor, repair worker and bridge together. Verify fresh
-heartbeats, then deploy the matching dashboard. Check the [recovery guide](workflows.md) if
-the local and cloud views disagree. The bridge publishes Studio
-summaries, processes validated Studio actions, and runs the durable local agent job processor.
+The bridge publishes Studio summaries, processes validated Studio actions, and runs the
+durable local agent job processor.
 Rerun the idempotent relay initialization command above when upgrading; it adds indexes for the
 active queue and temporary read results. Completed Studio history pages expire from the relay and
 local transport receipts ten minutes after their request deadline. Conversations, reports, and
@@ -78,12 +77,40 @@ queued job evidence, preference revisions, and feedback remain in local SQLite. 
 and report details are fetched through bounded read actions. Queued inference continues independently
 of the browser and is not limited by the serverless request duration.
 
+## Upgrade the local workers
+
+Back up SQLite with its backup API, retain the previous runtime and let active jobs finish.
+Point the local services at the same updated release, configuration and data directory.
+When upgrading from a release that handled PRs inside `opswatch-repairs`, **restart the
+updated repair worker before starting the review worker**. Otherwise two processes can
+consume the same PR queue.
+
+For the first upgrade from the combined Linux service, run these commands from the updated
+checkout. The installer records the current executable, config path and search path. Make
+sure the service user has access to the signed-in `gh` and `codex` CLIs.
+
+```sh
+uv run opswatch install-review-service
+systemctl --user daemon-reload
+systemctl --user restart opswatch-repairs
+systemctl --user enable --now opswatch-reviews
+```
+
+For later upgrades, restart the existing review service after updating its executable.
+Restart the updated monitor, local dashboard and bridge. Verify fresh worker heartbeats
+and check `uv run opswatch auto-reviews status` before deploying the matching dashboard.
+The previous mapped setting persists. [Account coverage and GitHub comments](workflows.md#choose-automatic-review-coverage)
+require explicit activation on the local machine. Account coverage includes private repository
+names and review findings in protected snapshots. Keep relay access restricted.
+
 ## Verify a deployment
 
 1. Confirm Vercel reports the deployment as Ready.
 2. Sign in to the protected dashboard and check that recorded health and worker status are current.
-3. Inspect incident evidence, project groups, and Agent work without starting a repair.
-4. Check local bridge logs if readings remain stale:
+3. Inspect incident evidence, project groups and **Agent work** without starting a repair.
+4. In **Agent reviews** (`/reviews`), check the review worker, scan scope and comment setting.
+   Compare with the local dashboard and [recovery guide](workflows.md#when-work-stops-moving).
+5. Check local bridge logs if readings remain stale:
 
 ```sh
 systemctl --user status opswatch-cloud-bridge

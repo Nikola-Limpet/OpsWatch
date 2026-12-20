@@ -478,7 +478,11 @@ def test_snapshot_compaction_preserves_open_incidents_and_active_repairs(monkeyp
         "repairs": [{"id": f"RF-{n:04d}", "status": "cancelled", "summary": "x" * 180} for n in range(30)]
         + [{"id": "RF-9999", "status": "coding", "summary": "Active"}],
         "pr_reviews": [{"id": f"PR-{n:04d}", "status": "passed", "summary": "x" * 180} for n in range(30)]
-        + [{"id": "PR-9999", "status": "reviewing"}, {"id": "PR-9998", "status": "queued"}],
+        + [
+            {"id": "PR-9999", "status": "reviewing"},
+            {"id": "PR-9998", "status": "queued"},
+            {"id": "PR-9997", "status": "partial", "comment_status": "pending"},
+        ],
         "queries": [],
     }
     monkeypatch.setattr(cloud_bridge, "snapshot", lambda config: snapshot)
@@ -487,8 +491,26 @@ def test_snapshot_compaction_preserves_open_incidents_and_active_repairs(monkeyp
     assert result is not None
     assert any(i["ref"] == "OW-9999" for i in result["incidents"])
     assert any(j["id"] == "RF-9999" for j in result["repairs"])
-    assert {"PR-9999", "PR-9998"} <= {job["id"] for job in result["pr_reviews"]}
+    assert {"PR-9999", "PR-9998", "PR-9997"} <= {job["id"] for job in result["pr_reviews"]}
     assert len(snapshot["incidents"]) == 31
+
+
+def test_compaction_retains_pending_comments_and_total_failure_count(monkeypatch):
+    from opswatch import cloud_bridge
+
+    pending = {"id": "PR-9900", "status": "passed", "comment_status": "pending"}
+    failed = {"status": "passed", "comment_status": "failed", "summary": "x" * 180}
+    snapshot = {
+        "pr_reviews": [dict(failed, id=f"PR-{n:04d}") for n in range(80)] + [pending],
+        "review_failed_deliveries": 80,
+    }
+    monkeypatch.setattr(cloud_bridge, "snapshot", lambda config: snapshot)
+    monkeypatch.setattr(cloud_bridge, "REQUEST_LIMIT", 4000)
+    result = cloud_bridge.relay_snapshot(None)
+    assert result["review_failed_deliveries"] == 80
+    assert pending in result["pr_reviews"]
+    assert len(result["pr_reviews"]) < 80
+    assert len(snapshot["pr_reviews"]) == 81
 
 
 def bridge(config, store, client):

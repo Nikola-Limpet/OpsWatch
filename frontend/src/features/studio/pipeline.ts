@@ -1,9 +1,9 @@
 import { jobPresentation } from "../../components";
-import type { Incident, Snapshot } from "../../types";
+import type { Incident, PullRequestReview, Snapshot } from "../../types";
 import { groupsFor } from "../monitoring/incidents";
 import { investigationActive } from "../monitoring/incident-agent";
-import { originalEvidence } from "../monitoring/repair-outcome";
-import { agentWork, repairBlocked, workActive } from "../monitoring/work-status";
+import { originalEvidence, trustedPullRequest } from "../monitoring/repair-outcome";
+import { agentWork, repairBlocked, reviewWork, workActive } from "../monitoring/work-status";
 import type { Problem } from "./model";
 
 /** Where work can be, in the order it moves. */
@@ -33,8 +33,8 @@ export const stages = [
     id: "review",
     label: "Review",
     purpose:
-      "You read the draft pull request and merge it. Nothing merges or deploys by itself.",
-    link: { label: "Agent work", href: "/agents" },
+      "Read agent findings and check draft pull requests. You decide what to merge and deploy.",
+    link: { label: "Agent reviews", href: "/reviews" },
   },
   {
     id: "confirm",
@@ -98,30 +98,93 @@ export function byUrgency(a: Task, b: Task) {
   );
 }
 
+function reviewDecision(job: PullRequestReview, deliveryOnly: boolean) {
+  if (!deliveryOnly && job.status === "partial")
+    return {
+      state: "Partial review",
+      action: "Inspect review",
+      detail: "Check the hidden changes manually before you merge.",
+    };
+  if (!deliveryOnly && job.status === "changes_requested")
+    return {
+      state: "Agents suggest changes",
+      action: "Read findings",
+      detail: job.coverage_limited
+        ? "Read the findings and check the hidden changes manually."
+        : "Read the findings before you merge.",
+    };
+  if (job.comment_status === "failed")
+    return {
+      state: "GitHub comment failed",
+      action: "Check delivery",
+      detail: `GitHub did not confirm delivery of review ${job.id}.`,
+    };
+  return {
+    state: "Review did not finish",
+    action: "Inspect review",
+    detail: job.error || "Check why the review stopped.",
+  };
+}
+
+function reviewTasks(data: Snapshot, criticalRefs: Set<string>) {
+  const tasks: Task[] = [];
+  const inReview = new Set<string>();
+  let running = 0;
+  const repositories = new Map(
+    data.review_repositories?.map(({ id, github }) => [id, github]),
+  );
+  for (const entry of reviewWork(data)) {
+    const { job, active, attention, deliveryOnly } = entry;
+    const linked = deliveryOnly ? undefined : entry.linked;
+    if (active) running += 1;
+    // Don't ask the owner to merge a fix while its PR is being reviewed,
+    // or show a second decision when the agents have findings for that PR.
+    if (linked && (active || attention)) inReview.add(linked.id);
+    if (!attention) continue;
+    const repository = repositories.get(job.repository) ?? job.repository;
+    tasks.push({
+      id: job.id,
+      stage: "review",
+      title: `${repository} #${job.number}`,
+      ...reviewDecision(job, deliveryOnly),
+      critical: !!linked && criticalRefs.has(linked.incident),
+      service: linked?.service,
+      ref: linked?.incident,
+      updated: job.updated,
+      href: "/reviews",
+    });
+  }
+  return { tasks, inReview, running };
+}
+
 /**
  * Place each open incident in exactly one stage, from recorded state only.
- * Agent statuses come from `agentWork`, which also feeds the navigation counts.
+ * Use the same work and review queues as the dashboard navigation.
  */
 export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
-  const tasks: Task[] = [];
+  const open = data.incidents.filter((item) => item.status === "open");
+  const criticalRefs = new Set(
+    open.filter((item) => item.severity === "critical").map((item) => item.ref),
+  );
+  const reviews = reviewTasks(data, criticalRefs);
+  const tasks = reviews.tasks;
   const running: Pipeline["running"] = {
     detect: 0,
     investigate: 0,
     fix: 0,
-    review: 0,
+    review: reviews.running,
     confirm: 0,
     learn: 0,
   };
   let settled = 0;
   let stopped = 0;
-  const open = data.incidents.filter((item) => item.status === "open");
   const openRefs = new Set(open.map((item) => item.ref));
   const serviceName = (target?: string) =>
     data.services.find((service) => service.id === target)?.name;
   const work = agentWork(data);
   const repairs = new Map(
     work.flatMap(({ job, current }) =>
-      current && !("number" in job) && !("session_id" in job)
+      current && !("session_id" in job)
         ? [[job.incident, job] as const]
         : [],
     ),
@@ -130,37 +193,19 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
   // Pull requests need a decision even after their incident goes quiet.
   for (const { job, active, review, blocked } of work) {
     if ("session_id" in job) continue;
-    if ("number" in job) {
-      if (active) running.review += 1;
-      if (review || blocked)
-        tasks.push({
-          id: job.id,
-          stage: "review",
-          title: `${job.repository} #${job.number}`,
-          state: review ? "Reviewers asked for changes" : "Review did not finish",
-          detail: job.error || "Read the findings before you merge.",
-          critical: false,
-          updated: job.updated,
-          href: "/agents",
-          action: "Read findings",
-        });
-      continue;
-    }
     if (active) running.fix += 1;
-    if (review)
+    if (review && !reviews.inReview.has(job.id))
       tasks.push({
         id: job.id,
         stage: "review",
         title: job.title || job.incident,
         state: "Pull request ready",
         detail: job.summary || "Read the diff and the checks, then merge it.",
-        critical: open.some(
-          (item) => item.ref === job.incident && item.severity === "critical",
-        ),
+        critical: criticalRefs.has(job.incident),
         updated: job.updated,
         service: job.service,
         ref: job.incident,
-        href: job.pr_url || "/agents",
+        href: trustedPullRequest(job) ?? "/agents",
         action: "Review PR",
       });
     if (!openRefs.has(job.incident)) {

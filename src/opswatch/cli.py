@@ -48,6 +48,7 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("check", help="Collect once without sending messages or changing firewalls")
     commands.add_parser("run", help="Run continuous monitoring and the configured Telegram mode")
     commands.add_parser("repair-worker", help="Process queued repairs under the configured policy")
+    commands.add_parser("review-worker", help="Process independent pull request reviews")
     commands.add_parser("studio-worker", help="Process persistent agent chats, reports, and improvement jobs")
     commands.add_parser("cloud-bridge", help="Synchronize the private cloud dashboard from this computer")
     commands.add_parser(
@@ -63,6 +64,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("reviews", help="List recent PR reviews and findings")
     automatic = commands.add_parser("auto-reviews", help="Control local discovery of new GitHub PRs")
     automatic.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
+    automatic.add_argument("--account", help="Include repositories owned by this signed-in GitHub account")
+    automatic.add_argument("--post-comments", action="store_true", help="Publish automatic reviews on GitHub")
     retry = commands.add_parser(
         "retry-repair", help="Retry an eligible interrupted, blocked, cancelled or closed unmerged repair"
     )
@@ -76,6 +79,7 @@ def parser() -> argparse.ArgumentParser:
     cancel_repair = commands.add_parser("cancel-repair", help="Request cancellation before publication")
     cancel_repair.add_argument("id", metavar="RF-0001", help="Repair reference from opswatch repairs")
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
+    commands.add_parser("install-review-service", help="Install the dedicated PR review worker")
     commands.add_parser("status", help="Show the most recent recorded status")
     health = commands.add_parser("health", help="Check monitor coverage and delivery without collecting")
     health.add_argument("--json", action="store_true", help="Print a machine-readable health report")
@@ -107,6 +111,11 @@ def write_private(path: Path, content: str):
 
 
 async def execute(args, config: Config, store: Store):
+    if args.command == "review-worker":
+        from .review_worker import serve
+
+        await serve(config, store)
+        return
     if args.command == "studio-worker":
         import signal
 
@@ -168,6 +177,14 @@ WantedBy=default.target
         if args.command == "review-pr":
             result = PullRequests(config, store).enqueue(args.repo, args.number)
         elif args.command == "auto-reviews":
+            if args.post_comments and not args.account:
+                raise ValueError("Choose the signed-in GitHub account before enabling comments")
+            if args.account:
+                from .account_reviews import enable_account
+
+                if args.action != "on":
+                    raise ValueError("Use auto-reviews on with --account")
+                await enable_account(PullRequests(config, store), args.account, args.post_comments)
             result = PullRequests(config, store).configure_automatic(args.action)
         else:
             result = review_snapshot(config, store.db)["pr_reviews"]
@@ -188,10 +205,11 @@ WantedBy=default.target
         else:
             jobs = Repairs(config, store).list()
             print("\n\n".join(repair_message(j) for j in jobs) or "No repair jobs.")
-    elif args.command == "install-repair-service":
+    elif args.command in {"install-repair-service", "install-review-service"}:
+        role = "review" if args.command == "install-review-service" else "repair"
         cfg = Path(args.config).resolve()
         binary = Path(sys.executable).parent / "opswatch"
-        unit = Path.home() / ".config/systemd/user/opswatch-repairs.service"
+        unit = Path.home() / f".config/systemd/user/opswatch-{role}s.service"
         if unit.exists():
             raise ValueError(f"service already exists: {unit}")
 
@@ -201,13 +219,13 @@ WantedBy=default.target
         write_private(
             unit,
             f"""[Unit]
-Description=Opswatch manual repair worker
+Description=OpsWatch {role} worker
 After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory={str(cfg.parent).replace("%", "%%")}
-ExecStart={quote(binary)} --config {quote(cfg)} repair-worker
+ExecStart={quote(binary)} --config {quote(cfg)} {role}-worker
 Environment=PATH={Path(sys.executable).parent}:{os.environ.get("PATH", "/usr/bin:/bin")}
 Restart=on-failure
 RestartSec=10

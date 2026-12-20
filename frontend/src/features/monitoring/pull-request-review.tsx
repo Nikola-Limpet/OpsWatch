@@ -9,18 +9,18 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { GitPullRequest } from 'lucide-react';
-import { useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { useState } from 'react';
 import { action } from '../../api';
 import { Mascot, workPose } from '../../brand';
-import { age, Badge } from '../../components';
+import { age, Badge, External } from '../../components';
 import type { PullRequestReview, Repair, Snapshot } from '../../types';
-import { PullRequestLink, trustedPullRequest } from './repair-outcome';
+import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
-import { workActive } from './work-status';
+import { automaticReviewWarnings, workActive } from './work-status';
 
 type ReviewTarget = { repository: string; number: number };
 
-export function reviewTarget(job: Repair, data: Snapshot): ReviewTarget | null {
+export function reviewTarget(job: Repair, data: Snapshot): string | null {
   if (job.status !== 'pr_open') return null;
   const url = trustedPullRequest(job);
   if (!url) return null;
@@ -29,11 +29,9 @@ export function reviewTarget(job: Repair, data: Snapshot): ReviewTarget | null {
     (item) => item.github.toLowerCase() === `${owner}/${name}`.toLowerCase(),
   );
   return repo && number.length <= 9
-    ? { repository: repo.id, number: Number(number) }
+    ? `/reviews?${new URLSearchParams({ repository: repo.id, number })}`
     : null;
 }
-
-export type ReviewFormHandle = { prefill(target: ReviewTarget): void };
 
 function AutomaticReviewStatus({
   settings,
@@ -43,26 +41,8 @@ function AutomaticReviewStatus({
   readonly online: boolean;
 }) {
   if (!settings?.enabled) return null;
-  if (!online)
-    return (
-      <p className="warning">
-        Automatic reviews will resume when the repair worker reconnects.
-      </p>
-    );
-
-  const scan = settings.last_scan;
   const limit = `${settings.max_per_day} per 24 hours`;
-  const warnings = [];
-  if (scan?.failed) {
-    const noun = scan.failed === 1 ? 'repository' : 'repositories';
-    warnings.push(
-      `The automatic PR scan failed for ${scan.failed} ${noun}. Check GitHub access. The worker will retry.`,
-    );
-  }
-  if (scan?.limit_reached)
-    warnings.push(
-      `Automatic reviews paused at the shared limit of ${limit}. Eligible PRs will be checked again when a slot opens.`,
-    );
+  const warnings = automaticReviewWarnings(settings, online);
   if (warnings.length)
     return (
       <output className="warning" aria-label="Automatic PR reviews">
@@ -92,7 +72,7 @@ function ReviewNotice({
   if (!fresh)
     return (
       <p className="warning">
-        Refresh after the monitor or repair worker reconnects to queue a review.
+        Refresh after the monitor or review worker reconnects to queue a review.
       </p>
     );
   if (duplicate)
@@ -111,17 +91,20 @@ export function ReviewForm({
   data,
   fresh,
   onQueued,
-  ref,
+  online,
+  initialRepository,
+  initialNumber,
 }: {
   readonly data: Snapshot;
   readonly fresh: boolean;
   readonly onQueued: () => void;
-  readonly ref: Ref<ReviewFormHandle>;
+  readonly online: boolean;
+  readonly initialRepository?: string;
+  readonly initialNumber?: number;
 }) {
   const client = useQueryClient();
-  const [repository, setRepository] = useState('');
-  const [number, setNumber] = useState('');
-  const input = useRef<HTMLInputElement>(null);
+  const [repository, setRepository] = useState(initialRepository ?? '');
+  const [number, setNumber] = useState(String(initialNumber ?? ''));
   const mutationKey = ['pr-review'];
   const pending = useIsMutating({ mutationKey }) > 0;
   const queue = useMutation({
@@ -147,17 +130,7 @@ export function ReviewForm({
     },
   });
 
-  useImperativeHandle(ref, () => ({
-    prefill(target) {
-      setRepository(target.repository);
-      setNumber(String(target.number));
-      if (!pending) queue.reset();
-      input.current?.focus();
-    },
-  }));
-
   const repositories = data.review_repositories ?? [];
-  if (!repositories.length) return null;
   const selected = repositories.some((repo) => repo.id === repository)
     ? repository
     : '';
@@ -183,7 +156,7 @@ export function ReviewForm({
         <h3>Review a pull request</h3>
         <p className="muted">
           Two local agents check an open PR’s diff for bugs and code quality.
-          They leave GitHub unchanged.
+          Manual reviews stay local. These results won’t be posted on GitHub.
         </p>
       </div>
       <div className="pr-review-fields">
@@ -192,7 +165,12 @@ export function ReviewForm({
           <SelectMenu
             id="review-repository"
             value={selected}
-            placeholder="Choose a repository"
+            disabled={!repositories.length}
+            placeholder={
+              repositories.length
+                ? 'Choose a repository'
+                : 'No repositories available'
+            }
             onValueChange={(value) => {
               setRepository(value);
               if (!pending) queue.reset();
@@ -207,7 +185,7 @@ export function ReviewForm({
           <FieldLabel htmlFor="review-number">PR number</FieldLabel>
           <Input
             id="review-number"
-            ref={input}
+            disabled={!repositories.length}
             required
             inputMode="numeric"
             aria-invalid={Boolean(number && !valid) || undefined}
@@ -223,10 +201,7 @@ export function ReviewForm({
           {pending ? 'Queueing…' : 'Queue review'}
         </Button>
       </div>
-      <AutomaticReviewStatus
-        settings={data.auto_reviews}
-        online={fresh && data.repair_worker?.status === 'running'}
-      />
+      <AutomaticReviewStatus settings={data.auto_reviews} online={online} />
       {queue.error ? (
         <p role="alert" className="error">
           {queue.error.message}
@@ -245,6 +220,7 @@ const labels = {
   queued: 'Queued',
   reviewing: 'Reviewing code',
   passed: 'Reviews passed',
+  partial: 'Partial review',
   changes_requested: 'Changes requested',
   blocked: 'Review blocked',
   interrupted: 'Interrupted',
@@ -255,71 +231,145 @@ function reviewTone(job: PullRequestReview) {
   return workActive(job) ? 'unknown' : 'warning';
 }
 
-export function PullRequestReviewRow({
+const commentLabels = {
+  pending: 'GitHub comment pending',
+  posted: 'Comment posted on GitHub',
+  failed: 'GitHub comment failed',
+  skipped: 'GitHub comment skipped',
+};
+
+function reviewLinks(job: PullRequestReview, github?: string) {
+  const pr = trustedPullRequest(job)?.replace(/\/$/, '');
+  if (
+    !github ||
+    pr?.toLowerCase() !==
+      `https://github.com/${github}/pull/${job.number}`.toLowerCase()
+  )
+    return {};
+  if (job.comment_status !== 'posted' || !job.comment_url) return { pr };
+  const anchor = job.comment_url.slice(pr.length);
+  if (
+    job.comment_url.slice(0, pr.length).toLowerCase() !== pr.toLowerCase() ||
+    !/^#pullrequestreview-[1-9]\d*$/.test(anchor)
+  )
+    return { pr };
+  return { pr, comment: job.comment_url };
+}
+
+function ReviewMetadata({
   job,
-  current,
-  data,
-  linked,
-  showRepairActions,
+  deliveryOnly,
 }: {
   readonly job: PullRequestReview;
-  readonly current: boolean;
-  readonly data: Snapshot;
-  readonly linked?: Repair;
-  readonly showRepairActions: boolean;
+  readonly deliveryOnly: boolean;
 }) {
-  const github = data.review_repositories?.find(
-    (repo) => repo.id === job.repository,
-  )?.github;
   return (
-    <article className="agent-row">
-      <div className="agent-row-heading">
-        <div className="agent-identity">
-          <Mascot pose={workPose(job.status)} size={44} />
-          <div>
-            <span className="agent-service">
-              {current ? 'Local PR review' : 'Earlier PR review'}
-              {linked?.status === 'merged' ? ' · PR merged' : null}
-              {linked?.status === 'closed' ? ' · PR closed' : null}
-            </span>
-            <h3>
-              {github || job.repository} #{job.number}
-            </h3>
-          </div>
-        </div>
-        <Badge status={reviewTone(job)} label={labels[job.status]} />
-      </div>
-      <div className="agent-row-meta">
-        <span className="mono">{job.id}</span>
-        {job.automatic ? <span>Queued automatically</span> : null}
-        {job.head_sha ? (
-          <span>
-            Commit{' '}
-            <Hint label={job.head_sha}>
-              <code>{job.head_sha.slice(0, 8)}</code>
-            </Hint>
+    <div className="agent-row-meta">
+      <span className="mono">{job.id}</span>
+      <span>
+        {job.automatic ? 'Queued automatically' : 'Manual review · Local only'}
+      </span>
+      {!deliveryOnly && job.comment_status ? (
+        <span
+          className={job.comment_status === 'failed' ? 'warning' : undefined}
+        >
+          {commentLabels[job.comment_status]}
+        </span>
+      ) : null}
+      {job.head_sha ? (
+        <span>
+          Commit{' '}
+          <Hint label={job.head_sha}>
+            <code>{job.head_sha.slice(0, 8)}</code>
+          </Hint>
+        </span>
+      ) : null}
+      <span>Updated {age(job.updated)}</span>
+    </div>
+  );
+}
+
+function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
+  const limited = job.status === 'partial' || job.coverage_limited;
+  return (
+    <>
+      {limited ? (
+        <p className="agent-summary">
+          <span className="warning">
+            Partial review. Sensitive lines or files, binary data, or generated
+            code were omitted. Check the hidden changes manually.
           </span>
-        ) : null}
-        <span>Updated {age(job.updated)}</span>
-      </div>
+        </p>
+      ) : null}
       {job.error ? (
         <p className="agent-summary">
           <span className="warning">{job.error}</span>
         </p>
       ) : null}
       <ReviewFindings
+        limited={limited}
         reviews={job.reviews}
         reviewing={job.status === 'reviewing'}
       />
+    </>
+  );
+}
+
+export function PullRequestReviewRow({
+  job,
+  current,
+  deliveryOnly,
+  data,
+  linked,
+}: {
+  readonly job: PullRequestReview;
+  readonly current: boolean;
+  readonly deliveryOnly: boolean;
+  readonly data: Snapshot;
+  readonly linked?: Repair;
+}) {
+  const github = data.review_repositories?.find(
+    (repo) => repo.id === job.repository,
+  )?.github;
+  const { pr, comment } = reviewLinks(job, github);
+  const delivery = deliveryOnly ? job.comment_status : null;
+  const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
+  return (
+    <article className="agent-row">
+      <div className="agent-row-heading">
+        <div className="agent-identity">
+          <Mascot pose={workPose(delivery || job.status)} size={44} />
+          <div>
+            <span className="agent-service">
+              {current ? 'Local PR review' : 'Earlier PR review'}
+              {linked?.status === 'merged' ? ' · PR merged' : null}
+              {linked?.status === 'closed' ? ' · PR closed' : null}
+            </span>
+            <h3 className="wrap-anywhere">
+              {github || job.repository} #{job.number}
+            </h3>
+          </div>
+        </div>
+        {delivery ? (
+          <Badge status={deliveryTone} label={commentLabels[delivery]} />
+        ) : (
+          <Badge status={reviewTone(job)} label={labels[job.status]} />
+        )}
+      </div>
+      <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
+      {!delivery ? <ReviewDetails job={job} /> : null}
       <div className="agent-actions">
-        {showRepairActions && linked ? (
+        {linked ? (
           <Button asChild variant="outline">
             <a href={`/incidents?ref=${encodeURIComponent(linked.incident)}`}>
               Inspect incident {linked.incident}
             </a>
           </Button>
         ) : null}
-        <PullRequestLink job={showRepairActions && linked ? linked : job} />
+        <External href={comment} primary>
+          View GitHub review
+        </External>
+        <External href={pr}>View PR</External>
       </div>
     </article>
   );

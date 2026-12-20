@@ -13,6 +13,7 @@ from opswatch.auto_reviews import discovery, scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs
+from opswatch.review_comment import _body
 from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -216,6 +217,44 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
     assert "private-value" not in str(result)
 
 
+@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
+async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
+    workspace, commands, verdict
+):
+    config, store, jobs = workspace
+    commands.metadata["isDraft"] = False
+    commands.diff = DIFF + '+token = "sensitive-input"\n'
+    commands.results[1] = {
+        "verdict": verdict,
+        "summary": "cart.py:1 ghp_sensitiveoutput",
+        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
+    }
+    since = jobs.configure_automatic("on")["enabled_since"]
+    scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
+    store.set("review_account", scope)
+    repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
+    jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
+    await jobs.execute(jobs.claim())
+    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    assert len(commands.prompts) == 2
+    for prompt in commands.prompts:
+        assert "sensitive-input" not in prompt
+        assert "partial review" in prompt
+        assert "+total = price + count" in prompt
+    assert result["coverage_limited"]
+    assert "sensitiveoutput" not in store.db.execute("SELECT reviews FROM pr_reviews").fetchone()[0]
+    if verdict == "blocked":
+        assert result["status"] == "blocked"
+        assert result["comment_status"] == "skipped"
+        return
+    assert result["status"] == ("partial" if verdict == "pass" else "changes_requested")
+    assert result["comment_status"] == "pending"
+    comment = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "Partial review" in comment
+    assert "sensitive-input" not in comment
+    assert "sensitiveoutput" not in comment
+
+
 @pytest.mark.parametrize("change", [{"headRefOid": "c" * 40}, {"baseRefOid": "d" * 40}, {"state": "CLOSED"}])
 async def test_changed_pr_cannot_inherit_passing_reviews(workspace, commands, change):
     commands.after_review = change
@@ -263,6 +302,7 @@ async def test_an_incomplete_or_redacted_patch_cannot_pass(workspace, commands, 
     result = await run_review(workspace)
     assert result["status"] == "blocked"
     assert not commands.prompts
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
     assert "fallback_value" not in str(result)
 
 
@@ -547,3 +587,14 @@ def test_existing_review_queue_migrates_without_losing_manual_jobs(workspace):
     after = PullRequests(config, store).claim()
     assert after["id"] == before["id"]
     assert after["auto_since"] is None
+
+
+def test_changed_mapping_does_not_reuse_old_base_or_its_reservation(workspace):
+    config, _, jobs = workspace
+    config.repair.max_reviews_per_day = 1
+    old = jobs.enqueue("web", 17)
+    config.repair.repositories[0].base = "next"
+    new = jobs.enqueue("web", 17)
+    assert new["id"] != old["id"]
+    assert jobs.claim()["base"] == "next"
+    assert jobs.claim() is None

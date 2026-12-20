@@ -1,4 +1,4 @@
-"""Durable, read-only review requests for GitHub PRs in monitored repositories."""
+"""Durable GitHub PR reviews with an optional, revision-pinned comment outbox."""
 
 from __future__ import annotations
 
@@ -9,6 +9,15 @@ import time
 
 import yaml
 
+from .account_reviews import (
+    ACCOUNT,
+    AUTO_SINCE,
+    BEGIN_IMMEDIATE,
+    SCAN,
+    account_targets,
+    read_state,
+    withdraw_publication,
+)
 from .config import Config
 from .process import run
 from .redact import sanitize
@@ -16,8 +25,8 @@ from .repairs import DailyLimitReached, _github_environment, repair_environment
 from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store
 
-AUTO_SINCE = "auto_review_since"
 SCAN_INTERVAL = 120
+MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
 
 
 class _DraftPull(ValueError):
@@ -32,35 +41,37 @@ def _repositories(config):
 
 
 def _public(row):
+    reports = json.loads(row["reviews"])
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
-            "repository": row["repository"],
+            "repository": row["mapped_repository"]
+            if "mapped_repository" in row.keys()
+            else row["repository"],
             "number": row["number"],
+            "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
+            "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
             "status": row["status"],
+            "superseded": "latest_id" in row.keys() and row["id"] != row["latest_id"],
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": json.loads(row["reviews"]),
+            "reviews": reports,
+            "coverage_limited": any(r.get("coverage_limited") for r in reports),
             "error": row["error"],
         }
     )
 
 
 def auto_status(config, db):
-    state = {}
-    if db is not None:
-        state = {
-            key: json.loads(value)
-            for key, value in db.execute(
-                "SELECT name,value FROM state WHERE name IN (?,?)", (AUTO_SINCE, "auto_review_scan")
-            )
-        }
-    since = state.get(AUTO_SINCE)
-    scan = state.get("auto_review_scan") or {}
+    since = read_state(db, AUTO_SINCE)
+    scan = read_state(db, SCAN) or {}
+    scope = read_state(db, ACCOUNT) or {}
     return {
-        "enabled": config.repair.enabled and since is not None,
+        "enabled": bool(scope or config.repair.enabled) and since is not None,
+        "account": scope.get("account"),
+        "post_comments": since is not None and scope.get("post_comments", False),
         "enabled_since": since,
         "interval_seconds": SCAN_INTERVAL,
         "max_per_day": config.repair.max_reviews_per_day,
@@ -68,29 +79,60 @@ def auto_status(config, db):
     }
 
 
+def _visible_reviews(db, repos, scope):
+    if db is None:
+        return [], 0
+    columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
+    if not columns:
+        return [], 0
+
+    # Read older databases without migrating them from the dashboard process.
+    delivery = "r.comment_status" if "comment_status" in columns else "NULL"
+    revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
+    mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
+    heads = read_state(db, "review_heads", {}) if scope else {}
+    # Rank against the observed commit before limiting history. A force push
+    # can make an earlier verdict current again without another Codex call.
+    rows = db.execute(
+        f"""WITH mapped(repository,github,base) AS (
+              SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+              FROM json_each(?)
+            ), visible AS (
+              SELECT r.id, r.github, r.number, r.status, coalesce(m.repository,r.github) AS mapped_repository,
+                     {delivery} AS delivery, {revision} AS revision,
+                     json_extract(?, '$."' || lower(r.github) || '#' || r.number || '"[0]') AS observed
+              FROM pr_reviews r LEFT JOIN mapped m
+              ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
+                  (m.repository=r.repository AND m.base=r.base))
+              WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
+            ), ranked AS (
+              SELECT *, max(id) OVER pr AS newest_id,
+                     max(id) FILTER (WHERE observed IS NULL OR revision=observed
+                        OR (revision IS NULL AND status!='interrupted')) OVER pr AS latest_id
+              FROM visible WINDOW pr AS (PARTITION BY github COLLATE NOCASE, number)
+            ), selected AS (
+              SELECT * FROM ranked WHERE status IN ('queued','reviewing') OR delivery='pending'
+                OR id IN (SELECT id FROM ranked WHERE delivery='failed' ORDER BY id DESC LIMIT 20)
+                OR id IN (SELECT id FROM ranked ORDER BY id DESC LIMIT 20)
+                OR id IN (SELECT id FROM ranked WHERE id=latest_id AND id!=newest_id
+                          AND revision=observed ORDER BY newest_id DESC LIMIT 20)
+            )
+            SELECT r.*, s.mapped_repository, s.latest_id,
+                   (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
+            FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
+        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
+    ).fetchall()
+    return [_public(row) for row in rows], rows[0]["failures"] if rows else 0
+
+
 def review_snapshot(config, db):
-    repos = _repositories(config)
-    jobs = []
-    if (
-        repos
-        and db is not None
-        and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_reviews'").fetchone()
-    ):
-        # Keep active work even when many newer jobs have finished. Exclude historical
-        # mappings before selecting the newest results.
-        mapped = ",".join("(?,?,?)" for _ in repos)
-        params = [value for r in repos.values() for value in (r.id, r.github, r.base)]
-        rows = db.execute(
-            f"WITH mapped(repository,github,base) AS (VALUES {mapped}), "
-            "visible AS (SELECT r.* FROM pr_reviews r JOIN mapped USING(repository,github,base)) "
-            "SELECT * FROM visible WHERE status IN ('queued','reviewing') "
-            "OR id IN (SELECT id FROM visible ORDER BY id DESC LIMIT 20) ORDER BY id DESC",
-            params,
-        )
-        jobs = [_public(row) for row in rows]
+    scope = read_state(db, ACCOUNT)
+    repos = account_targets(scope) if scope else _repositories(config)
+    jobs, failures = _visible_reviews(db, repos, scope)
     return {
         "auto_reviews": auto_status(config, db),
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],
+        "review_failed_deliveries": failures,
         "pr_reviews": jobs,
     }
 
@@ -99,14 +141,30 @@ class PullRequests:
     def __init__(self, config: Config, store: Store):
         self.config, self.store, self.db = config, store, store.db
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(BEGIN_IMMEDIATE)
             self.db.execute("""CREATE TABLE IF NOT EXISTS pr_reviews (
                 id INTEGER PRIMARY KEY, repository TEXT NOT NULL, github TEXT NOT NULL,
                 base TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
                 created REAL NOT NULL, updated REAL NOT NULL, head_sha TEXT,
                 reviews TEXT NOT NULL DEFAULT '[]', error TEXT, auto_since REAL)""")
-            if "auto_since" not in {row[1] for row in self.db.execute("PRAGMA table_info(pr_reviews)")}:
-                self.db.execute("ALTER TABLE pr_reviews ADD COLUMN auto_since REAL")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(pr_reviews)")}
+            additions = {
+                "auto_since": "REAL",
+                "expected_head": "TEXT",
+                "base_sha": "TEXT",
+                "started": "REAL",
+                "publish": "INTEGER DEFAULT 0",
+                "comment_status": "TEXT",
+                "comment_url": "TEXT",
+                "comment_attempts": "INTEGER DEFAULT 0",
+                "comment_retry_at": "REAL DEFAULT 0",
+            }
+            for name, kind in additions.items():
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE pr_reviews ADD COLUMN {name} {kind}")
+            if "started" not in columns:
+                # Older workers recorded the reviewed head just before launching Codex.
+                self.db.execute("UPDATE pr_reviews SET started=updated WHERE head_sha IS NOT NULL")
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
             )
@@ -131,13 +189,18 @@ class PullRequests:
 
     def _destination(self, repository):
         current = self._settings()
+        if scope := self.store.get(ACCOUNT):
+            owned = account_targets(scope).get(repository)
+            if not owned:
+                raise ValueError("Choose a repository owned by the configured account")
+            return owned, min(current.repair.max_reviews_per_day, self.config.repair.max_reviews_per_day)
         repo = _repositories(current).get(repository)
         if not repo or not self.config.repair.enabled or repo not in self.config.repair.repositories:
             raise ValueError("Choose a repository mapped to an enabled service")
         return repo, min(current.repair.max_reviews_per_day, self.config.repair.max_reviews_per_day)
 
     def configure_automatic(self, action):
-        if action == "on" and not self.destinations():
+        if action == "on" and not self.store.get(ACCOUNT) and not self.destinations():
             raise ValueError("Automatic reviews require an enabled service with a mapped repository")
         if action == "on":
             with self.db as db:
@@ -147,7 +210,15 @@ class PullRequests:
                 )
         elif action == "off":
             with self.db as db:
-                db.execute("DELETE FROM state WHERE name=?", (AUTO_SINCE,))
+                db.execute(BEGIN_IMMEDIATE)
+                if self.store.get(ACCOUNT):
+                    db.execute(
+                        "UPDATE pr_reviews SET status='interrupted',updated=?,error=? "
+                        "WHERE status IN ('queued','reviewing') AND auto_since IS NULL AND base=''",
+                        (time.time(), MANUAL_WITHDRAWN),
+                    )
+                db.execute("DELETE FROM state WHERE name IN (?,?,?)", (AUTO_SINCE, ACCOUNT, "review_heads"))
+                withdraw_publication(db)
                 db.execute(
                     "UPDATE pr_reviews SET status='interrupted',updated=?,error=? "
                     "WHERE status='queued' AND auto_since IS NOT NULL",
@@ -163,39 +234,72 @@ class PullRequests:
             )
         }
 
-    def enqueue(self, repository, number, *, auto_since=None):
+    def recorded(self, github, number, head):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+                "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
+                "AND (status!='interrupted' OR started IS NOT NULL))) "
+                "LIMIT 1",
+                (github, number, head, head),
+            ).fetchone()
+            is not None
+        )
+
+    def _reserve_existing(self, values, since, head):
+        repository, github, base, number = values
+        if since is not None and (self.store.get(AUTO_SINCE) != since or self.recorded(github, number, head)):
+            return True, None
+        if since is None and base:
+            # A changed mapping cannot authorize an older queued target.
+            self.db.execute(
+                "UPDATE pr_reviews SET status='interrupted',updated=?,error='Review base changed.' "
+                "WHERE repository=? AND github=? COLLATE NOCASE AND number=? AND base!=? AND status='queued'",
+                (time.time(), repository, github, number, base),
+            )
+        # Account manual requests accept any base and only learn their
+        # commit when the worker reads the PR. Keep their results local.
+        existing = self.db.execute(
+            "SELECT * FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+            "AND (?='' OR base=? OR (base='' AND repository=?)) "
+            "AND status IN ('queued','reviewing') ORDER BY id DESC LIMIT 1",
+            (github, number, base, base, repository),
+        ).fetchone()
+        if not existing:
+            return False, None
+        # Discovery reconciles queued heads under the inventory lock. Revisit
+        # a new push on the next scan if another job is already executing.
+        return True, _public(existing) if head is None else None
+
+    def enqueue(self, repository, number, *, auto_since=None, expected_head=None, base=None, approval=None):
         if not isinstance(repository, str) or type(number) is not int or not 1 <= number <= 999999999:
             raise ValueError("Choose a repository and a valid pull request number")
-        repo, limit = self._destination(repository)
         now = time.time()
         with self.db as db:
-            db.execute("BEGIN IMMEDIATE")
-            values = (repo.id, repo.github, repo.base, number)
-            # A manual review, including one that just completed, also counts as discovery.
-            if auto_since is not None and (
-                self.store.get(AUTO_SINCE) != auto_since
-                or db.execute(
-                    "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? LIMIT 1",
-                    (repo.github, number),
-                ).fetchone()
-            ):
-                return None
-            existing = db.execute(
-                "SELECT * FROM pr_reviews WHERE repository=? AND github=? AND base=? AND number=? "
-                "AND status IN ('queued','reviewing')",
-                values,
-            ).fetchone()
-            if existing:
-                return _public(existing)
-            if (
-                db.execute("SELECT count(*) FROM pr_reviews WHERE created>?", (now - 86400,)).fetchone()[0]
-                >= limit
-            ):
+            db.execute(BEGIN_IMMEDIATE)
+            repo, limit = self._destination(repository)
+            publish = bool(
+                auto_since is not None
+                and approval
+                and approval["post_comments"]
+                and approval == self.store.get(ACCOUNT)
+            )
+            values = (repo.id, repo.github, repo.base or base or "", number)
+            handled, request = self._reserve_existing(values, auto_since, expected_head)
+            if handled:
+                return request
+            # An outstanding reservation survives downtime. Once the reviewers start,
+            # their rolling window is measured from that instant, even after a crash.
+            used = db.execute(
+                "SELECT count(*) FROM pr_reviews WHERE started>? OR status IN ('queued','reviewing')",
+                (now - 86400,),
+            ).fetchone()[0]
+            if used >= limit:
                 raise DailyLimitReached("Daily PR review limit reached")
             row = db.execute(
-                "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated,auto_since) "
-                "VALUES(?,?,?,?,'queued',?,?,?) RETURNING *",
-                (*values, now, now, auto_since),
+                "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated,auto_since,"
+                "expected_head,publish) VALUES(?,?,?,?,'queued',?,?,?,?,?) RETURNING *",
+                (*values, now, now, auto_since, expected_head, int(publish)),
             ).fetchone()
             return _public(row)
 
@@ -205,8 +309,9 @@ class PullRequests:
             row = db.execute(
                 "UPDATE pr_reviews SET status='reviewing',updated=?,error=NULL WHERE id=("
                 "SELECT id FROM pr_reviews WHERE status='queued' AND (error IS NULL OR updated<=?) "
+                "AND (SELECT count(*) FROM pr_reviews WHERE started>?)<? "
                 "ORDER BY id LIMIT 1) RETURNING *",
-                (now, now - SCAN_INTERVAL),
+                (now, now - SCAN_INTERVAL, now - 86400, self.config.repair.max_reviews_per_day),
             ).fetchone()
             return dict(row) | {"id": f"PR-{row['id']:04d}"} if row else None
 
@@ -228,11 +333,30 @@ class PullRequests:
             )
 
     def _check_request(self, job):
-        repo, _ = self._destination(job["repository"])
-        if (repo.github, repo.base) != (job["github"], job["base"]):
+        repo, limit = self._destination(job["repository"])
+        if repo.github != job["github"] or (repo.base and repo.base != job["base"]):
             raise ValueError("PR destination changed. Request a new review.")
         if job["auto_since"] is not None and job["auto_since"] != self.store.get(AUTO_SINCE):
             raise ValueError("Automatic reviews were disabled.")
+        return limit
+
+    def _start(self, job, identity, revision):
+        with self.db as db:
+            db.execute(BEGIN_IMMEDIATE)
+            limit = self._check_request(job)
+            now = time.time()
+            if (
+                db.execute("SELECT count(*) FROM pr_reviews WHERE started>?", (now - 86400,)).fetchone()[0]
+                >= limit
+            ):
+                raise DailyLimitReached("Waiting for a review slot.")
+            claimed = db.execute(
+                "UPDATE pr_reviews SET head_sha=?,base_sha=?,started=? "
+                "WHERE id=? AND status='reviewing' AND started IS NULL",
+                (revision[1], revision[0], now, identity),
+            ).rowcount
+            if not claimed:
+                raise ValueError("This review request is no longer active.")
 
     async def _revision(self, job, args, env):
         self._check_request(job)
@@ -243,7 +367,8 @@ class PullRequests:
             not isinstance(info, dict)
             or info.get("state") != "OPEN"
             or str(info.get("url")).casefold() != expected.casefold()
-            or info.get("baseRefName") != job["base"]
+            or not info.get("baseRefName")
+            or (job["base"] and info["baseRefName"] != job["base"])
             or type(info.get("changedFiles")) is not int
             or info["changedFiles"] < 1
             or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
@@ -251,7 +376,9 @@ class PullRequests:
             raise ValueError("Expected an open PR targeting the configured base branch")
         if job["auto_since"] is not None and info.get("isDraft") is not False:
             raise _DraftPull("Automatic reviews require a PR ready for review.")
-        return info["baseRefOid"], info["headRefOid"], info["changedFiles"]
+        if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
+            raise ValueError("A new push superseded this revision.")
+        return info["baseRefOid"], info["headRefOid"], info["changedFiles"], info["baseRefName"]
 
     async def _fetch_patch(self, job, args, env):
         revision = await self._revision(job, args, env)
@@ -271,12 +398,16 @@ class PullRequests:
         try:
             revision, patch = await self._fetch_patch(job, args, env)
             model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
-            self._check_request(job)
-            with self.db as db:
-                db.execute("UPDATE pr_reviews SET head_sha=? WHERE id=?", (revision[1], identity))
-            started = True
+
+            def begin_review():
+                nonlocal started
+                self._start(job, identity, revision)
+                started = True
+
+            # Published reviews never include private workspace preferences or incident context.
+            context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
             results = await review_patch(
-                self.config, model, patch, {"preferences": review_preferences(self.db)}, runner=run
+                self.config, model, patch, context, runner=run, before_start=begin_review, allow_partial=True
             )
             if await self._revision(job, args, env) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
@@ -291,12 +422,15 @@ class PullRequests:
         finally:
             with self.db as db:
                 db.execute(
-                    "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=? "
+                    "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
+                    "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
                     "WHERE id=? AND status='reviewing'",
-                    (status, time.time(), json.dumps(reviews), error, identity),
+                    (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
                 )
 
     def _failure(self, job, started, exc):
+        if isinstance(exc, DailyLimitReached):
+            return "queued", str(exc)
         # Only retry GitHub reads, never repeat a paid reviewer invocation.
         retry = not started and self._automatic_active(job)
         if isinstance(exc, _DraftPull) and retry:
@@ -309,3 +443,9 @@ class PullRequests:
 
     def _automatic_active(self, job):
         return job["auto_since"] is not None and job["auto_since"] == self.store.get(AUTO_SINCE)
+
+
+def _delivery(job, status):
+    if not job["publish"] or status == "queued":
+        return None
+    return "pending" if status in {"passed", "partial", "changes_requested"} else "skipped"

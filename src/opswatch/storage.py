@@ -205,15 +205,19 @@ class Store:
                         ),
                     )
                     number, due = cursor.lastrowid, True
-                if due or config.telegram.notifications == "important":
-                    notification = self.incident(str(number))
-                    notification["event"] = "opened" if not row else "reminder"
-                    return notification
+                return self._failure_notification(number, row, due, config)
         if item.healthy is True and row:
             return self._record_recovery(
                 item, row, evidence, now, successes >= config.recoveries_before_alert
             )
         return None
+
+    def _failure_notification(self, number, row, due, config):
+        if not due and config.telegram.notifications != "important":
+            return None
+        notification = self.incident(str(number))
+        notification["event"] = "reminder" if row else "opened"
+        return notification
 
     def _repeat_failure(self, item, config, row, evidence, now) -> bool:
         escalate = item.severity == "critical" and row["severity"] != "critical"

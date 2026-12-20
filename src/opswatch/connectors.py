@@ -874,8 +874,7 @@ def _parse_file_lines(content: bytes) -> tuple[list[dict], bool]:
         return [], True
 
 
-def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool]:
-    limit = 512 * 1024
+def _read_file_bytes(path: Path, saved: dict, limit: int):
     with path.open("rb") as stream:
         stat = os.fstat(stream.fileno())
         offset = saved.get("offset", max(0, stat.st_size - limit // 2))
@@ -883,7 +882,12 @@ def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool
         if rotated:
             offset = 0
         stream.seek(offset)
-        data = stream.read(limit)
+        return stat, offset, rotated, stream.read(limit)
+
+
+def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool]:
+    limit = 512 * 1024
+    stat, offset, rotated, data = _read_file_bytes(path, saved, limit)
     generation = saved.get("generation", 0) + int(rotated)
     position = f"{stat.st_ino}:{generation}:{offset}"
     end = data.rfind(b"\n") + 1

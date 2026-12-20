@@ -192,14 +192,13 @@ class Store:
                     )
                     number = row["id"]
                 else:
-                    number, due = self._next_incident_id(), True
-                    self.db.execute(
+                    cursor = self.db.execute(
                         """INSERT INTO incidents
                         (id,target,key,kind,severity,title,evidence,action,next_step,status,
                          opened,updated,notified)
                         VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?)""",
                         (
-                            number,
+                            self._next_incident_id(),
                             item.target,
                             item.key,
                             item.kind,
@@ -213,6 +212,7 @@ class Store:
                             now,
                         ),
                     )
+                    number, due = cursor.lastrowid, True
                 if due or config.telegram.notifications == "important":
                     notification = self.incident(str(number))
                     notification["event"] = "opened" if not row else "reminder"

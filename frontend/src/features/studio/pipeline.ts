@@ -99,10 +99,17 @@ export function byUrgency(a: Task, b: Task) {
 }
 
 function reviewDecision(job: PullRequestReview) {
+  if (job.status === "partial")
+    return {
+      state: "Partial review",
+      detail: "Check the hidden changes manually before you merge.",
+    };
   if (job.status === "changes_requested")
     return {
       state: "Agents suggest changes",
-      detail: "Read the findings before you merge.",
+      detail: job.coverage_limited
+        ? "Read the findings and check the hidden changes manually."
+        : "Read the findings before you merge.",
     };
   if (job.comment_status === "failed")
     return {
@@ -139,7 +146,7 @@ function reviewTasks(data: Snapshot, criticalRefs: Set<string>) {
       ref: linked?.incident,
       updated: job.updated,
       href: "/reviews",
-      action: "Read findings",
+      action: job.status === "partial" ? "Inspect review" : "Read findings",
     });
   }
   return { tasks, inReview, running };

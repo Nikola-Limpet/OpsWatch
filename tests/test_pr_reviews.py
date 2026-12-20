@@ -13,6 +13,7 @@ from opswatch.auto_reviews import discovery, scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs
+from opswatch.review_comment import _body
 from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -214,6 +215,41 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
     assert len(result["reviews"]) == 2
     assert "cart.py:1" in str(result["reviews"])
     assert "private-value" not in str(result)
+
+
+@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
+async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
+    workspace, commands, verdict
+):
+    config, store, jobs = workspace
+    commands.metadata["isDraft"] = False
+    commands.diff = DIFF + '+token = "sensitive-input"\n'
+    commands.results[1] = {
+        "verdict": verdict,
+        "summary": "cart.py:1 ghp_sensitiveoutput",
+        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
+    }
+    since = jobs.configure_automatic("on")["enabled_since"]
+    jobs.enqueue("web", 17, auto_since=since, expected_head=HEAD, publish=True)
+    await jobs.execute(jobs.claim())
+    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    assert len(commands.prompts) == 2
+    for prompt in commands.prompts:
+        assert "sensitive-input" not in prompt
+        assert "partial review" in prompt
+        assert "+total = price + count" in prompt
+    assert result["coverage_limited"]
+    assert "sensitiveoutput" not in store.db.execute("SELECT reviews FROM pr_reviews").fetchone()[0]
+    if verdict == "blocked":
+        assert result["status"] == "blocked"
+        assert result["comment_status"] == "skipped"
+        return
+    assert result["status"] == ("partial" if verdict == "pass" else "changes_requested")
+    assert result["comment_status"] == "pending"
+    comment = _body(HEAD, result["reviews"])
+    assert "Partial review" in comment
+    assert "sensitive-input" not in comment
+    assert "sensitiveoutput" not in comment
 
 
 @pytest.mark.parametrize("change", [{"headRefOid": "c" * 40}, {"baseRefOid": "d" * 40}, {"state": "CLOSED"}])

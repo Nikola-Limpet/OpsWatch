@@ -195,16 +195,16 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
           ) : null}
         </header>
         {!fresh ? (
-          <p className="warning workflow-notice" role="status">
+          <output className="block warning workflow-notice">
             The monitor is not confirmed online. This is the last recorded state,
             so newer failures may be missing.
-          </p>
+          </output>
         ) : null}
         {showWarnings ? (
-          <p className="warning workflow-notice" role="status">
+          <output className="block warning workflow-notice">
             {warnings.join(" ")}{" "}
             {!stage ? <a href="/reviews">Check Agent reviews</a> : null}
-          </p>
+          </output>
         ) : null}
         {tasks.length ? (
           <ul className="workflow-tasks" data-stage={stage?.id}>

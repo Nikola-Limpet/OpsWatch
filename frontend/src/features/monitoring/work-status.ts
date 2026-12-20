@@ -137,8 +137,15 @@ function laterReview(job: PullRequestReview, previous: PullRequestReview) {
   );
 }
 
+// A favorable verdict on the visible portion cannot clear the entire PR.
+function withCoverage(job: PullRequestReview): PullRequestReview {
+  return job.coverage_limited && job.status === 'passed'
+    ? { ...job, status: 'partial' }
+    : job;
+}
+
 export function reviewWork(data: Snapshot) {
-  const reviews = data.pr_reviews ?? [];
+  const reviews = (data.pr_reviews ?? []).map(withCoverage);
   const linkedRepairs = linkedPullRequests(data);
   const latest = new Map<string, PullRequestReview>();
   for (const job of reviews) {
@@ -155,7 +162,9 @@ export function reviewWork(data: Snapshot) {
     const attention =
       open &&
       (job.comment_status === 'failed' ||
-        ['changes_requested', 'blocked', 'interrupted'].includes(job.status));
+        ['partial', 'changes_requested', 'blocked', 'interrupted'].includes(
+          job.status,
+        ));
     return {
       job,
       current,

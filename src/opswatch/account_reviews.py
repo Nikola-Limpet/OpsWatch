@@ -89,19 +89,19 @@ async def enable_account(requests, account, post_comments, *, baseline=None):
         )
 
 
+def _pending_since(pull, old, since, now):
+    if not old:
+        return pull.created if pull.created >= since else None
+    return old[1] if old[0] == pull.head else now
+
+
 def _eligible(repos, previous, since, now):
     """Keep the current open heads and their original place in the backlog."""
     observed, candidates = {}, []
     for github, pulls in repos.items():
         for pull in pulls:
             key = _key(github, pull.number)
-            old = previous.get(key)
-            if old and old[0] == pull.head:
-                queued_at = old[1]
-            elif old:
-                queued_at = now
-            else:
-                queued_at = pull.created if pull.created >= since else None
+            queued_at = _pending_since(pull, previous.get(key), since, now)
             observed[key] = [pull.head, queued_at]
             if queued_at is not None and not pull.draft:
                 candidates.append((queued_at, github, pull))

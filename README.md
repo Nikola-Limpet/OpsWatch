@@ -228,7 +228,9 @@ systemctl --user enable --now opswatch-reviews
 Manual requests never post to GitHub. To review new PRs and new pushes to open PRs across
 your own repositories, replace `YOUR_LOGIN` with the signed-in GitHub username. Include
 `--post-comments` only if you want one GitHub comment with both reviewers' findings.
-Account mode includes accessible private repositories and sends eligible diffs to Codex.
+Account mode includes accessible private repositories. The local filter hides detected
+secrets before sending code to Codex. When only part of a PR can be reviewed, the dashboard
+and GitHub comment flag it for manual inspection. A fully hidden diff stays local.
 
 ```sh
 uv run opswatch auto-reviews on --account YOUR_LOGIN --post-comments

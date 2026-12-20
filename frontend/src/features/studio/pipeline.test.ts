@@ -131,6 +131,25 @@ describe("workflow pipeline", () => {
     expect(result.tasks[1].detail).toBe("Could not load diff.");
   });
 
+  it("requires a manual check instead of suggesting a merge for a partially reviewed fix", () => {
+    const partial = review(1, { status: "partial", coverage_limited: true });
+    const result = run({
+      incidents: [incident(1)],
+      repairs: [repair(1, "pr_open", { pr_url: partial.pr_url })],
+      pr_reviews: [partial, review(2, { coverage_limited: true })],
+    });
+    expect(result.running.review).toBe(0);
+    expect(result.tasks).toHaveLength(2);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "review", state: "Partial review", ref: "OW-1", href: "/reviews",
+      detail: "Check the hidden changes manually before you merge.",
+    });
+    expect(result.tasks[1]).toMatchObject({
+      state: "Agents suggest changes",
+      detail: "Read the findings and check the hidden changes manually.",
+    });
+  });
+
   it("shows one decision for a repair PR with active or superseded findings", () => {
     const pr = "https://github.com/Example/Site/pull/1/";
     const linked = {

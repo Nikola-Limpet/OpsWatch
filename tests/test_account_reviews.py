@@ -283,8 +283,10 @@ async def test_worker_through_to_github_delivery(account, reviewer, monkeypatch,
         assert row["comment_status"] == "skipped"
     else:
         assert len(posts) == 1
-        assert posts[0]["commit_id"] == NEW and posts[0]["event"] == "COMMENT"
-        assert "Bug review" in posts[0]["body"] and "Code quality" in posts[0]["body"]
+        assert posts[0]["commit_id"] == NEW
+        assert posts[0]["event"] == "COMMENT"
+        assert "Bug review" in posts[0]["body"]
+        assert "Code quality" in posts[0]["body"]
         assert row["comment_url"] == LINK
 
 

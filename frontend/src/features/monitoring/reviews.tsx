@@ -14,16 +14,40 @@ const filters = [
   { value: 'history', label: 'Earlier reviews' },
 ];
 
+function LastScan({
+  settings,
+}: {
+  readonly settings: NonNullable<Snapshot['auto_reviews']>;
+}) {
+  const scan = settings.last_scan;
+  if (!scan) return null;
+  if (settings.account && scan.failed)
+    return (
+      <p>
+        Last scan {age(scan.finished_at)}
+        <span className="warning"> · Account scan failed</span>
+      </p>
+    );
+  const waiting = settings.account && scan.limit_reached ? scan.waiting : null;
+  const noun = waiting === 1 ? 'PR' : 'PRs';
+  return (
+    <p>
+      Last scan {age(scan.finished_at)} · {scan.checked}{' '}
+      {scan.checked === 1 ? 'repository' : 'repositories'} checked ·{' '}
+      {scan.queued} queued
+      {waiting != null
+        ? ` · ${waiting} ${noun} waiting for a review slot`
+        : null}
+    </p>
+  );
+}
+
 function ReviewScope({
   settings,
 }: {
   readonly settings: Snapshot['auto_reviews'];
 }) {
   if (!settings?.enabled) return null;
-  const scan = settings.last_scan;
-  const failed = settings.account && scan?.failed;
-  const waiting = settings.account && scan?.limit_reached ? scan.waiting : null;
-  const noun = waiting === 1 ? 'PR' : 'PRs';
   return (
     <>
       {settings.account ? (
@@ -36,24 +60,7 @@ function ReviewScope({
             : 'Automatic reviews stay local.'}
         </p>
       ) : null}
-      {scan ? (
-        <p>
-          Last scan {age(scan.finished_at)}
-          {failed ? (
-            <span className="warning"> · Account scan failed</span>
-          ) : (
-            <>
-              {' '}
-              · {scan.checked}{' '}
-              {scan.checked === 1 ? 'repository' : 'repositories'} checked ·{' '}
-              {scan.queued} queued
-            </>
-          )}
-          {waiting != null
-            ? ` · ${waiting} ${noun} waiting for a review slot`
-            : null}
-        </p>
-      ) : null}
+      <LastScan settings={settings} />
     </>
   );
 }

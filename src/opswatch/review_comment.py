@@ -9,8 +9,8 @@ from collections.abc import Callable
 from pydantic import ValidationError
 
 from .process import run
-from .redact import redact_text
 from .repairs import _github_environment, repair_environment
+from .review_safety import safe_report_text
 from .reviewers import Review
 
 _LABELS = {"bugs": "Bug review", "quality": "Code quality"}
@@ -28,7 +28,7 @@ class StaleReview(ValueError):
 def _line(text: str) -> str:
     # Treat model text as data. Keep it on one line inside a literal span so it
     # cannot emit Markdown, HTML, bot commands, or a second delivery marker.
-    clean = _SENSITIVE.sub("[redacted]", redact_text(text, 700))
+    clean = _SENSITIVE.sub("[redacted]", safe_report_text(text, 700))
     plain = " ".join(clean.split()).replace("`", "'").replace("@", "[at]").replace("<!--", "[comment]")
     return "`" + "".join(c for c in plain if c.isprintable()) + "`"
 
@@ -37,20 +37,39 @@ def _marker(head: str) -> str:
     return f"<!-- opswatch:pr-review:{head} -->"
 
 
+def _checked_review(record: dict) -> Review:
+    try:
+        result = Review.model_validate({key: record.get(key) for key in Review.model_fields})
+    except ValidationError:
+        raise ValueError("Incomplete review results") from None
+    if result.verdict == "blocked":
+        raise ValueError("Blocked reviews stay local")
+    return result
+
+
 def _body(head: str, reviews: list[dict]) -> str:
     by_role = {r["role"]: r for r in reviews if isinstance(r, dict) and isinstance(r.get("role"), str)}
     if len(reviews) != len(_LABELS) or by_role.keys() != _LABELS.keys():
         raise ValueError("Both agent verdicts are required")
+    coverage = [record.get("coverage_limited", False) for record in reviews]
+    if not all(isinstance(flag, bool) for flag in coverage) or coverage[0] != coverage[1]:
+        raise ValueError("Both reviewers must agree on review coverage")
+    limited = coverage[0]
     lines = [f"## OpsWatch review · `{head[:12]}`"]
+    if limited:
+        lines.extend(
+            (
+                "",
+                "> **Partial review**",
+                "> Some changes were omitted by the privacy, file type or size filters. "
+                "Please inspect those changes manually.",
+            )
+        )
     for role, label in _LABELS.items():
-        record = by_role[role]
-        try:
-            result = Review.model_validate({key: record.get(key) for key in Review.model_fields})
-        except ValidationError:
-            raise ValueError("Incomplete review results") from None
-        if result.verdict == "blocked":
-            raise ValueError("Blocked reviews stay local")
+        result = _checked_review(by_role[role])
         verdict = "No findings" if result.verdict == "pass" else "Changes suggested"
+        if limited:
+            verdict += " in reviewed code"
         lines.extend(("", f"### {label} · {verdict}", "", _line(result.summary)))
         if result.findings:
             lines.append("")

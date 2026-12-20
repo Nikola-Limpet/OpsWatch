@@ -220,6 +220,7 @@ const labels = {
   queued: 'Queued',
   reviewing: 'Reviewing code',
   passed: 'Reviews passed',
+  partial: 'Partial review',
   changes_requested: 'Changes requested',
   blocked: 'Review blocked',
   interrupted: 'Interrupted',
@@ -270,6 +271,7 @@ export function PullRequestReviewRow({
     (repo) => repo.id === job.repository,
   )?.github;
   const { pr, comment } = reviewLinks(job, github);
+  const limited = job.status === 'partial' || job.coverage_limited;
   return (
     <article className="agent-row">
       <div className="agent-row-heading">
@@ -312,12 +314,21 @@ export function PullRequestReviewRow({
         ) : null}
         <span>Updated {age(job.updated)}</span>
       </div>
+      {limited ? (
+        <p className="agent-summary">
+          <span className="warning">
+            Partial review. Sensitive lines or files, binary data, or generated
+            code were omitted. Check the hidden changes manually.
+          </span>
+        </p>
+      ) : null}
       {job.error ? (
         <p className="agent-summary">
           <span className="warning">{job.error}</span>
         </p>
       ) : null}
       <ReviewFindings
+        limited={limited}
         reviews={job.reviews}
         reviewing={job.status === 'reviewing'}
       />

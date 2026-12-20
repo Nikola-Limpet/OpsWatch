@@ -83,6 +83,7 @@ export function workPose(status: string): MascotPose {
     case 'pr_open':
       return 'success';
     case 'failed':
+    case 'partial':
     case 'changes_requested':
     case 'blocked':
     case 'interrupted':

@@ -81,10 +81,44 @@ async def test_reviews_are_one_commit_pinned_comment_under_the_authenticated_acc
     assert data["event"] == "COMMENT"
     body = data["body"]
     assert body.endswith(MARKER)
+    assert "Partial review" not in body
     assert "Bug review · Changes suggested" in body
     assert "Code quality · No findings" in body
     assert BUGS["findings"][0] in body
     assert QUALITY["summary"] in body
+
+
+async def test_partial_review_discloses_omissions_and_limits_both_verdicts(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    reviews = [dict(record, coverage_limited=True) for record in (QUALITY, BUGS)]
+    assert await publish(results=reviews) == URL
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert body.index("> **Partial review**") < body.index("### Bug review")
+    assert "Please inspect those changes manually" in body
+    assert "Bug review · Changes suggested in reviewed code" in body
+    assert "Code quality · No findings in reviewed code" in body
+    assert BUGS["findings"][0] in body
+    assert body.endswith(MARKER)
+
+
+async def test_explicit_full_coverage_matches_legacy_records(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    assert await publish(results=[dict(BUGS, coverage_limited=False), QUALITY]) == URL
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert "Partial review" not in body
+    assert "in reviewed code" not in body
+
+
+async def test_sensitive_summaries_and_findings_are_scrubbed_before_truncation(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    secret = "glpat-exampletoken"
+    bugs = dict(BUGS, summary="Hidden " + "x" * 700 + secret, findings=[f"cart.py:7 contains {secret}"])
+    assert await publish(results=[bugs, dict(QUALITY, summary=f"Hidden {secret}")]) == URL
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert "Hidden" not in body
+    assert secret not in body
+    assert body.count("[redacted]") == 3
+    assert "`cart.py:7 [redacted]`" in body
 
 
 async def test_private_fields_paths_mentions_and_commands_are_not_forwarded(github):
@@ -125,6 +159,13 @@ async def test_invalid_destination_is_rejected_before_network_access(github, des
         [BUGS, BUGS],
         [BUGS, {}],
         [BUGS, dict(QUALITY, verdict="blocked")],
+        [dict(BUGS, coverage_limited=True), dict(QUALITY, coverage_limited=True, verdict="blocked")],
+        [dict(BUGS, coverage_limited=True), QUALITY],
+        [dict(BUGS, coverage_limited=False), dict(QUALITY, coverage_limited=True)],
+        [dict(BUGS, coverage_limited=1), dict(QUALITY, coverage_limited=True)],
+        [BUGS, dict(QUALITY, coverage_limited=0)],
+        [dict(BUGS, coverage_limited="false"), dict(QUALITY, coverage_limited="false")],
+        [dict(BUGS, coverage_limited=None), dict(QUALITY, coverage_limited=None)],
         [BUGS, dict(QUALITY, verdict="approve")],
         [BUGS, dict(QUALITY, findings=["inconsistent"])],
     ],

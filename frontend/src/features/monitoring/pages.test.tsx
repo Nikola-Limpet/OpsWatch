@@ -722,6 +722,74 @@ describe('Local code reviews', () => {
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
   });
 
+  it.each([
+    ['partial', true],
+    ['partial', undefined],
+    ['passed', true],
+  ] as const)(
+    'requires manual inspection for %s reviews with coverage_limited=%s',
+    async (status, coverageLimited) => {
+      const data = snapshotFixture();
+      const clear = {
+        round: 1,
+        verdict: 'pass' as const,
+        summary: 'No issues found in the supplied diff.',
+        findings: [],
+      };
+      data.review_repositories = repositories;
+      data.pr_reviews = [
+        {
+          ...request,
+          automatic: true,
+          status,
+          coverage_limited: coverageLimited,
+          comment_status: 'posted',
+          comment_url: request.pr_url + '#pullrequestreview-45',
+          reviews: [
+            { ...clear, role: 'bugs' },
+            { ...clear, role: 'quality' },
+          ],
+        },
+      ];
+      mount(<ReviewsPage />, data);
+      const filter = screen.getByLabelText('Filter agent reviews');
+      await choose(filter, 'Needs attention');
+      const row = within(screen.getByRole('article'));
+      expect(row.getByText('Partial review')).toHaveAttribute(
+        'data-status',
+        'warning',
+      );
+      expect(row.getByText(/Check the hidden changes manually/)).toHaveTextContent(
+        /Sensitive lines or files, binary data, or generated code/,
+      );
+      expect(row.getAllByText('No findings in visible changes')).toHaveLength(2);
+      expect(row.queryByText(/passed/i)).toBeNull();
+      expect(row.getByRole('link', { name: 'View GitHub review' })).toBeVisible();
+      await choose(filter, 'Passed');
+      expect(screen.queryByRole('article')).toBeNull();
+    },
+  );
+
+  it.each([
+    ['changes_requested', 'Changes requested'],
+    ['blocked', 'Review blocked'],
+  ] as const)('keeps %s visible alongside the coverage warning', (status, label) => {
+    const data = snapshotFixture();
+    data.pr_reviews = [
+      {
+        ...request,
+        status,
+        coverage_limited: true,
+        reviews: [finding],
+      },
+    ];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getAllByText(label)[0]).toBeVisible();
+    expect(row.getByText(/Check the hidden changes manually/)).toBeVisible();
+    expect(row.getByText('app.ts:37 · handle <empty>')).toBeVisible();
+  });
+
   it('keeps duplicate redacted findings visible and preserves other rows when reordered', () => {
     const redacted = 'cart.ts:12 · [redacted]';
     const distinct = 'cart.ts:18 · handle a missing price';

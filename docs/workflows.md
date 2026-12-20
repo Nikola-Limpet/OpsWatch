@@ -50,9 +50,16 @@ They use the configured repair model, or the selected agent model when no repair
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
 
-Both workers require a readable text diff no larger than 128 KiB. Binary changes or content
-that would be masked by the secret filter require manual inspection. Reviewers only see
-the supplied changes and context. Verify behavior outside that scope separately.
+The worker filters diffs locally before invoking either reviewer. It hides lines with
+detected secrets or email addresses and omits credential files, files with ambiguous
+multiline values, private keys, binary data or unreadable text. For large PRs it selects
+whole file diffs within a 128 KiB budget, prioritizing source code. The filter cannot
+recognize every possible secret. Keep credentials out of source control.
+
+**Partial review** means some changes still need manual inspection. The dashboard and
+GitHub comment label these reviews even when the agents found no issues in the visible
+code. If no reviewable changes remain, the worker skips both Codex calls and the comment.
+Incident repair publication always requires complete review coverage.
 OpsWatch loads its [bundled skills](../src/opswatch/skills/) directly. For interactive
 Codex use, copy each skill folder into `$CODEX_HOME/skills` or `~/.codex/skills`.
 
@@ -118,7 +125,9 @@ With `--post-comments`, completed automatic account reviews appear under your si
 GitHub account. One review uses GitHub's **Comment** action with **Bug review** and
 **Code quality** sections. It never approves, formally requests changes or merges.
 Everyone who can read the PR can see the posted findings. Published reviews omit saved
-Workflow preferences and incident context. Blocked or incomplete reviews stay in OpsWatch.
+Workflow preferences and incident context. The worker filters generated summaries and
+findings again before saving or posting. If either agent fails or returns a blocked verdict,
+the review stays in OpsWatch.
 
 Before posting, the worker checks the destination, account, open and ready state, base branch,
 both commit IDs and local authorization. If delivery is uncertain, it looks for the existing

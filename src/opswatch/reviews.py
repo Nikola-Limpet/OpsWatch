@@ -18,6 +18,7 @@ from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store
 
 SCAN_INTERVAL = 120
+BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
 
 
 class _DraftPull(ValueError):
@@ -32,6 +33,7 @@ def _repositories(config):
 
 
 def _public(row):
+    reports = json.loads(row["reviews"])
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -46,7 +48,8 @@ def _public(row):
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": json.loads(row["reviews"]),
+            "reviews": reports,
+            "coverage_limited": any(r.get("coverage_limited") for r in reports),
             "error": row["error"],
         }
     )
@@ -103,7 +106,7 @@ class PullRequests:
     def __init__(self, config: Config, store: Store):
         self.config, self.store, self.db = config, store, store.db
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(BEGIN_IMMEDIATE)
             self.db.execute("""CREATE TABLE IF NOT EXISTS pr_reviews (
                 id INTEGER PRIMARY KEY, repository TEXT NOT NULL, github TEXT NOT NULL,
                 base TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
@@ -224,7 +227,7 @@ class PullRequests:
         repo, limit = self._destination(repository)
         now = time.time()
         with self.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute(BEGIN_IMMEDIATE)
             values = (repo.id, repo.github, repo.base or base or "", number)
             handled, request = self._reserve_existing(values, auto_since, expected_head, publish)
             if handled:
@@ -283,7 +286,7 @@ class PullRequests:
 
     def _start(self, job, identity, revision):
         with self.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute(BEGIN_IMMEDIATE)
             limit = self._check_request(job)
             now = time.time()
             if (
@@ -345,7 +348,7 @@ class PullRequests:
             # Published reviews never include private workspace preferences or incident context.
             context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
             results = await review_patch(
-                self.config, model, patch, context, runner=run, before_start=begin_review
+                self.config, model, patch, context, runner=run, before_start=begin_review, allow_partial=True
             )
             if await self._revision(job, args, env) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
@@ -386,4 +389,4 @@ class PullRequests:
 def _delivery(job, status):
     if not job["publish"] or status == "queued":
         return None
-    return "pending" if status in {"passed", "changes_requested"} else "skipped"
+    return "pending" if status in {"passed", "partial", "changes_requested"} else "skipped"

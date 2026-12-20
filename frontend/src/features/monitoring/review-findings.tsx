@@ -3,9 +3,13 @@ import { Badge } from '../../components';
 import type { CodeReview } from '../../types';
 
 const verdicts = {
-  pass: 'Passed',
-  changes_requested: 'Changes requested',
-  blocked: 'Blocked',
+  pass: { status: 'healthy', label: 'Passed' },
+  changes_requested: { status: 'warning', label: 'Changes requested' },
+  blocked: { status: 'warning', label: 'Blocked' },
+};
+const visibleOnly = {
+  status: 'unknown',
+  label: 'No findings in visible changes',
 };
 
 function findingItems(findings: readonly string[]) {
@@ -18,7 +22,13 @@ function findingItems(findings: readonly string[]) {
   });
 }
 
-function Findings({ reviews }: { readonly reviews: readonly CodeReview[] }) {
+function Findings({
+  reviews,
+  limited,
+}: {
+  readonly reviews: readonly CodeReview[];
+  readonly limited: boolean;
+}) {
   return (
     <div className="review-findings">
       {reviews.map((review) => (
@@ -28,8 +38,9 @@ function Findings({ reviews }: { readonly reviews: readonly CodeReview[] }) {
               {review.role === 'bugs' ? 'Bug review' : 'Code quality'}
             </strong>
             <Badge
-              status={review.verdict === 'pass' ? 'healthy' : 'warning'}
-              label={verdicts[review.verdict]}
+              {...(limited && review.verdict === 'pass'
+                ? visibleOnly
+                : verdicts[review.verdict])}
             />
           </div>
           <p>{review.summary}</p>
@@ -45,10 +56,12 @@ function Findings({ reviews }: { readonly reviews: readonly CodeReview[] }) {
 export function ReviewFindings({
   reviews = [],
   reviewing,
+  limited = false,
   round,
 }: {
   readonly reviews?: readonly CodeReview[];
   readonly reviewing: boolean;
+  readonly limited?: boolean;
   readonly round?: number;
 }) {
   if (!reviews.length && !reviewing) return null;
@@ -66,10 +79,10 @@ export function ReviewFindings({
           {reviewing ? ` · ${latest.length} of 2 reviews recorded` : null}
         </p>
       ) : null}
-      {latest.length ? <Findings reviews={latest} /> : null}
+      {latest.length ? <Findings reviews={latest} limited={limited} /> : null}
       {earlier.length ? (
         <Disclosure label="View first review round">
-          <Findings reviews={earlier} />
+          <Findings reviews={earlier} limited={limited} />
         </Disclosure>
       ) : null}
     </section>

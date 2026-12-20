@@ -8,6 +8,7 @@ while you confirm the target, account, environment and alert destination.
 
 ```sh
 uv run opswatch doctor
+uv run opswatch safety
 uv run opswatch status
 uv run opswatch incidents
 uv run opswatch incident OW-0001
@@ -21,6 +22,25 @@ targets and updates local records. Allow the continuous monitor to confirm the n
 For an alert when the host goes offline, set `heartbeat_url_env` to the **name** of a
 private environment variable holding an independent heartbeat URL. Configure a
 missed-ping alert at the receiver and test it in a separate workspace.
+
+## Review unattended settings
+
+Run `uv run opswatch safety --json` for the configured repair, ingestion and firewall
+modes plus any findings. The command reads local settings and file metadata without
+opening the database or contacting providers. Keep the report private because it can
+include target IDs. Exit 0 means these checks found nothing to review, 1 means there
+are findings, and 2 means local settings could not be inspected.
+
+- On Unix, review group and other permissions on the configuration, environment file,
+  data directory and SQLite files. Use owner-only access for a private installation.
+- Keep signing secrets separate per active event source. Restrict a network listener
+  to trusted clients and use [TLS](https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html)
+  for remote probes with private headers. Keep credentials out of probe URLs.
+- Before live blocking, verify the allowlist, webhook credentials and the procedure for
+  removing permanent bans. An intentional configuration can still warrant review.
+
+The command cannot verify external firewall rules, effective permissions from ACLs,
+provider credentials or whether a system has been compromised.
 
 ## Choose the next action
 

@@ -150,9 +150,11 @@ they are not replaced with simulated answers. The engine uses the configured Her
 Diagnoses and Studio jobs start with a limited environment. Codex uses its saved CLI login
 or `CODEX_API_KEY` and starts in an empty temporary directory. See the
 [Codex authentication guide](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
-Hermes uses its dedicated profile and the selected provider's credentials. For custom
-OpenAI-compatible endpoints it receives `OPENAI_BASE_URL` and `OPENAI_API_KEY`. Configure
-other provider-specific settings in the [Hermes profile](https://hermesagent.com/docs/user-guide/configuration).
+Hermes uses its saved provider login or the selected provider's supported environment
+variables. For custom OpenAI-compatible endpoints it receives `OPENAI_BASE_URL` and
+`OPENAI_API_KEY`. OpsWatch rewrites its dedicated Hermes profile's `config.yaml` on
+each run. Keep your settings outside that generated file. The full list of forwarded
+variables is in [investigation_environment](src/opswatch/agent.py).
 Arbitrary environment variables, including proxy settings, are no longer inherited.
 
 Keep model credentials separate from monitoring credentials. When a variable is also

@@ -57,7 +57,7 @@ def review_status(reviews: list[dict]) -> str:
     return "blocked"
 
 
-async def review_patch(config, model, patch, context, *, runner, round_number=1):
+async def review_patch(config, model, patch, context, *, runner, round_number=1, before_start=None):
     if not patch.startswith("diff --git ") or len(patch.encode()) > MAX_PATCH_BYTES:
         raise ValueError("Review requires a nonempty unified diff of at most 128 KiB")
     if (
@@ -145,6 +145,9 @@ async def review_patch(config, model, patch, context, *, runner, round_number=1)
             "findings": [redact_text(text, 600) for text in result.findings],
         }
 
+    # Charge the standalone review budget only after all local diff checks pass.
+    if before_start is not None:
+        before_start()
     async with asyncio.TaskGroup() as group:
         bugs = group.create_task(review("bugs"))
         quality = group.create_task(review("quality"))

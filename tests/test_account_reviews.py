@@ -78,12 +78,15 @@ def reviewer(monkeypatch):
         )
 
     monkeypatch.setattr("opswatch.reviews.run", read)
-    review = AsyncMock(
-        return_value=[
+
+    async def perform(*args, before_start, **kwargs):
+        before_start()
+        return [
             dict(role=role, round=1, verdict="pass", summary="Reviewed", findings=[])
             for role in ("bugs", "quality")
         ]
-    )
+
+    review = AsyncMock(side_effect=perform)
     monkeypatch.setattr("opswatch.reviews.review_patch", review)
     return review
 

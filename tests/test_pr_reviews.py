@@ -263,6 +263,7 @@ async def test_an_incomplete_or_redacted_patch_cannot_pass(workspace, commands, 
     result = await run_review(workspace)
     assert result["status"] == "blocked"
     assert not commands.prompts
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
     assert "fallback_value" not in str(result)
 
 

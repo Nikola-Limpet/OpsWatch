@@ -336,11 +336,17 @@ class PullRequests:
         try:
             revision, patch = await self._fetch_patch(job, args, env)
             model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
-            self._start(job, identity, revision)
-            started = True
+
+            def begin_review():
+                nonlocal started
+                self._start(job, identity, revision)
+                started = True
+
             # Published reviews never include private workspace preferences or incident context.
             context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
-            results = await review_patch(self.config, model, patch, context, runner=run)
+            results = await review_patch(
+                self.config, model, patch, context, runner=run, before_start=begin_review
+            )
             if await self._revision(job, args, env) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
             reviews, status = results, review_status(results)

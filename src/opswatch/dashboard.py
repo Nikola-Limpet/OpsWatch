@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 from .config import Config
 from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
-from .health import REPAIR_TIMEOUT, monitor_status, periodic, recent, recent_sample
+from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent, recent_sample
 from .redact import sanitize
 from .repairs import Repairs
 from .selection import projects, refresh_selection, set_selection
@@ -178,7 +178,7 @@ def snapshot(config: Config) -> dict:
     for target in targets.values():
         observations = []
         for row in checks:
-            if row["target"] == target.id:
+            if row["target"] == target.id and applicable(target, row["key"]):
                 check = dict(row)
                 check["evidence"] = json.loads(check["evidence"])
                 check["stale"] = not live or not recent_sample(check["checked"], now, target.interval_seconds)

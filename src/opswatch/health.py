@@ -24,11 +24,32 @@ def recent_sample(checked: float | None, now: float, interval: int) -> bool:
 
 
 def periodic(check: dict) -> bool:
-    # A file cursor advances only when there is another complete line to read.
-    return (
-        check["kind"] not in {"application error", "security", "query performance"}
-        and check["key"] != "file-cursor"
+    # Earlier monitors only advanced the file cursor on complete lines.
+    # An idle, successful cursor can be old. Incomplete reads still matter.
+    return check["kind"] not in {"application error", "security", "query performance"} and not (
+        check["key"] == "file-cursor" and check["healthy"] == 1
     )
+
+
+def applicable(target: Target, key: str) -> bool:
+    """Exclude checks retired by a configuration change, retaining incident history."""
+    if key.startswith("unit:"):
+        return target.kind == "server" and key[5:] in target.units
+    if key.startswith("docker:"):
+        return target.kind == "server" and key[7:] in target.containers
+    if key in {"http", "http-probe", "http-latency"}:
+        return target.kind in {"http", "railway", "vercel"} and bool(target.url)
+    return {
+        "runtime-logs": target.kind in {"railway", "vercel"} and target.logs,
+        "http-logs": target.kind == "railway" and target.logs,
+        "log-coverage": target.kind == "server" and target.logs and bool(target.units),
+        "file-cursor": target.kind == "logfile",
+        "health-url": target.kind == "vercel",
+        "query-statistics": target.kind == "postgres",
+        "database": target.kind == "postgres",
+        "issue-coverage": target.kind == "sentry",
+        "deployment": target.kind in {"railway", "vercel"},
+    }.get(key, True)
 
 
 def monitor_status(heartbeat: float | None, now: float) -> str:
@@ -37,15 +58,21 @@ def monitor_status(heartbeat: float | None, now: float) -> str:
     return "running" if recent(heartbeat, now, MONITOR_TIMEOUT) else "stale"
 
 
-def _coverage_keys(target: Target):
+def _coverage_keys(target: Target, checks: dict):
     yield "collector"
     yield "processing"
-    if target.kind == "sentry":
-        yield "issue-coverage"
-    if target.logs and target.kind in {"railway", "vercel"}:
-        yield "runtime-logs"
-        if target.kind == "railway":
-            yield "http-logs"
+    for key in ("issue-coverage", "runtime-logs", "http-logs"):
+        if applicable(target, key):
+            yield key
+    # These are conditional on the collector version, connection or endpoint.
+    # A failed connection is an application outage. A challenge hides the result.
+    for key in ("http-probe", "health-url", "query-statistics", "log-coverage", "file-cursor"):
+        if not applicable(target, key) or (target.id, key) not in checks:
+            continue
+        healthy, _ = checks[target.id, key]
+        if (key == "http-probe" and healthy is None) or (key == "file-cursor" and healthy == 1):
+            continue
+        yield key
 
 
 def _read_health_data(config: Config) -> tuple[dict, dict, int]:
@@ -81,7 +108,7 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int]:
 def _coverage_problems(targets: list[Target], checks: dict, now: float) -> list[dict]:
     problems = []
     for target in targets:
-        for key in _coverage_keys(target):
+        for key in _coverage_keys(target, checks):
             healthy, checked = checks.get((target.id, key), (None, None))
             if checked is None:
                 status = "missing"

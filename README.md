@@ -111,8 +111,10 @@ while OpsWatch is correctly reporting the outage.
 
 The monitor needs a completed loop within three minutes. A one-time `opswatch check` does
 not refresh this heartbeat. Collection and processing results expire after three target
-intervals plus 30 seconds. The command also checks configured Railway, Vercel and Sentry
-log or issue coverage, the repair worker when enabled (60 seconds), and Telegram alerts
+intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
+coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
+Vercel health URLs, unavailable query statistics, the repair worker when enabled
+(60 seconds), and Telegram alerts
 that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
 

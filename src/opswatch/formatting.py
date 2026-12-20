@@ -9,7 +9,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from .config import Config
-from .health import monitor_status, periodic, recent_sample
+from .health import applicable, monitor_status, periodic, recent_sample
 from .redact import redact_text
 
 
@@ -234,7 +234,7 @@ def status_message(
     lines.append("One-time check" if one_shot else f"Monitor · {monitor.replace('_', ' ')}")
     enabled = [t for t in config.targets if t.enabled]
     for target in enabled:
-        rows = groups.get(target.id, [])
+        rows = [r for r in groups.get(target.id, []) if applicable(target, r["key"])]
         state = _target_status(rows, now, target.interval_seconds, one_shot or monitor == "running")
         lines.append(f"<b>{state}</b> · {html.escape(target.name)}")
     if not enabled:

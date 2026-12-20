@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 
 from .agent import Agent
-from .config import Config, secret
+from .config import Config
 from .connectors import Collector
 from .health import MONITOR_TIMEOUT, recent
 from .redact import redact_text
@@ -178,6 +178,8 @@ class Service:
             await self.telegram.deliver()
 
     async def external_heartbeat(self):
+        from .config import secret
+
         if not self.config.heartbeat_url_env:
             return
         now = time.time()

@@ -201,3 +201,46 @@ def test_health_cli_exit_codes_and_json(workspace, tmp_path):
     (tmp_path / "invalid").mkdir()
     (tmp_path / "invalid" / "opswatch.sqlite3").write_text("private-value")
     assert run() == (2, "unavailable")
+
+
+@pytest.mark.parametrize(
+    "settings,key,healthy,expected",
+    [
+        ({"kind": "http", "url": "https://example.com"}, "http-probe", False, "failed"),
+        ({"kind": "vercel", "project": "api", "logs": False}, "health-url", False, "failed"),
+        ({"kind": "postgres", "dsn_env": "DB"}, "query-statistics", False, "failed"),
+        (
+            {"kind": "server", "ssh_host": "host", "units": ["app"], "logs": True},
+            "log-coverage",
+            False,
+            "failed",
+        ),
+        ({"kind": "logfile", "log_path": "app.jsonl"}, "file-cursor", None, "unknown"),
+    ],
+)
+def test_recorded_visibility_failures_are_reported(workspace, settings, key, healthy, expected):
+    config, store = workspace
+    config.targets = [Target(id="api", name="API", **settings)]
+    store.observe(Observation("api", key, "monitoring", healthy, "Private detail"), config)
+    assert health_report(config)["problems"] == [{"target": "api", "check": key, "status": expected}]
+    assert snapshot(config)["services"][0]["status"] == ("warning" if healthy is False else "unknown")
+    assert "OK" not in status_message(store.checks(), config, store.get("heartbeat"))
+
+
+def test_http_transport_error_is_not_mistaken_for_a_blocked_probe(workspace):
+    config, store = workspace
+    store.observe(Observation("api", "http", "availability", False, "Offline"), config)
+    store.observe(Observation("api", "http-probe", "monitoring", None, "No response"), config)
+    assert health_report(config)["status"] == "ok"
+    assert snapshot(config)["services"][0]["status"] == "warning"
+
+
+def test_retired_periodic_checks_do_not_make_current_coverage_stale(workspace):
+    config, store = workspace
+    config.targets = [Target(id="api", name="API", kind="railway", service="app", project="p", logs=False)]
+    for key in ("runtime-logs", "http-logs", "http-probe", "http-latency", "unit:old", "docker:old"):
+        store.observe(Observation("api", key, "monitoring", True, "Old"), config, now=time.time() - 1000)
+    assert health_report(config)["status"] == "ok"
+    assert snapshot(config)["services"][0]["status"] == "healthy"
+    assert "OK" in status_message(store.checks(), config, store.get("heartbeat"))
+    assert len(store.checks()) == 8

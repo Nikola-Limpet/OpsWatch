@@ -11,9 +11,11 @@ import shlex
 import signal
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
+import yaml
 
 from .agent import Agent
 from .config import Config
@@ -93,6 +95,8 @@ def validate_paths(paths: list[str]):
 class Repairs:
     def __init__(self, config: Config, store: Store):
         self.config, self.store = config, store
+        self._saved_revision = None
+        self._saved_config = config
         store.db.execute("""CREATE TABLE IF NOT EXISTS repair_jobs (
             id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
             status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
@@ -121,15 +125,17 @@ class Repairs:
             for r in self.store.db.execute("SELECT * FROM repair_jobs ORDER BY id DESC LIMIT 20")
         ]
 
-    def automatic_skip_reason(self, item, now=None, repository=None) -> str | None:
-        refresh_selection(self.config)
-        settings = self.config.repair
+    def automatic_skip_reason(self, item, now=None, repository=None, *, config=None) -> str | None:
+        config = config or self._execution_config()
+        if config is None:
+            return "Cannot verify saved repair settings"
+        settings = config.repair
         now = time.time() if now is None else now
-        if not settings.enabled or not settings.auto_fix:
+        if not all(policy.enabled and policy.auto_fix for policy in (self.config.repair, settings)):
             return "Automatic repairs are disabled"
         if not item or item["status"] != "open":
             return "Incident has recovered or is no longer available"
-        target = next((t for t in self.config.targets if t.id == item["target"] and t.enabled), None)
+        target = next((t for t in config.targets if t.id == item["target"] and t.enabled), None)
         if not target or not target.repair_repo or (repository and target.repair_repo != repository):
             return "Service is disabled or its repair repository mapping changed"
         evidence = item["evidence"]
@@ -156,12 +162,16 @@ class Repairs:
         refresh_selection(self.config)
         if not settings.enabled or not settings.auto_fix:
             return []
+        config = self._execution_config()
+        if config is None:
+            return []
         now = time.time() if now is None else now
-        targets = {t.id: t for t in self.config.targets if t.enabled and t.repair_repo}
+        repositories = {r.id for r in settings.repositories if r in config.repair.repositories}
+        targets = {t.id: t for t in self.config.targets if t.enabled and t.repair_repo in repositories}
         queued = []
         for item in self.store.incidents(200):
             target = targets.get(item["target"])
-            if not target or self.automatic_skip_reason(item, now):
+            if not target or self.automatic_skip_reason(item, now, target.repair_repo, config=config):
                 continue
             if self.store.db.execute(
                 "SELECT 1 FROM repair_jobs WHERE incident=? "
@@ -196,15 +206,26 @@ class Repairs:
             )
         ]
 
+    @contextmanager
+    def _locked_job(self, ref):
+        # Serialize cancellation and phase changes across worker and operator connections.
+        with self.store.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = self.get(ref)
+            if not job:
+                raise ValueError("Repair job not found")
+            yield job
+
     def update(self, ref: str, status: str, **values):
-        old = self.get(ref)
-        if not old:
-            raise ValueError("Repair job not found")
-        if old["status"] == "cancel_requested" and status not in {
-            "cancel_requested",
-            "cancelled",
-            "interrupted",
-        }:
+        with self._locked_job(ref) as old:
+            self._update(old, status, **values)
+
+    def _update(self, old, status, **values):
+        if old["status"] == "cancel_requested" and status in {"blocked", "interrupted"}:
+            status, values = "cancelled", {"summary": "Cancelled by operator"}
+        if old["status"] == "cancelled" or (
+            old["status"] == "cancel_requested" and status not in {"cancel_requested", "cancelled"}
+        ):
             raise asyncio.CancelledError
         fields = {
             k: v
@@ -212,11 +233,10 @@ class Repairs:
             if k not in {"id", "incident", "repository", "status", "created", "updated", "notified"}
         }
         fields.update(sanitize(values))
-        with self.store.db:
-            self.store.db.execute(
-                "UPDATE repair_jobs SET status=?,updated=?,payload=? WHERE id=?",
-                (status, time.time(), json.dumps(fields), int(ref[3:])),
-            )
+        self.store.db.execute(
+            "UPDATE repair_jobs SET status=?,updated=?,payload=? WHERE id=?",
+            (status, time.time(), json.dumps(fields), int(old["id"][3:])),
+        )
 
     def enqueue(self, incident_id: str, user: str, repository: str | None = None):
         refresh_selection(self.config)
@@ -226,12 +246,14 @@ class Repairs:
         if not item:
             raise ValueError("Use /fix OW-0001 with an incident ID from /incidents")
         target = next((t for t in self.config.targets if t.id == item["target"] and t.enabled), None)
+        uses_mapping = not repository
         repository = repository or (target.repair_repo if target else None)
         if not target or not repository:
             raise ValueError(
                 "No repair repository is mapped to this target. Use /repos, then /fix OW-0001 REPOSITORY_ID."
             )
-        if repository not in {r.id for r in self.config.repair.repositories}:
+        repo = next((r for r in self.config.repair.repositories if r.id == repository), None)
+        if not repo:
             raise ValueError("Unknown repair repository. Use /repos.")
         if item["kind"] in {"monitoring", "security"}:
             raise ValueError("This monitoring/security incident needs configuration review; use /diagnose")
@@ -253,6 +275,8 @@ class Repairs:
             now = time.time()
             payload = {
                 "requested_by": user,
+                "uses_mapping": uses_mapping,
+                "destination": [repo.github, repo.base],
                 "evidence": item,
                 "branch": f"opswatch/{item['ref'].lower()}-{uuid.uuid4().hex[:8]}",
             }
@@ -276,24 +300,9 @@ class Repairs:
                 "SELECT * FROM repair_jobs WHERE status='queued' ORDER BY id LIMIT 1"
             ).fetchone():
                 job = self.decode(row)
-                if job.get("requested_by") == "automatic":
-                    current = self.store.incident(job["incident"])
-                    reason = self.automatic_skip_reason(current, repository=job["repository"])
-                    payload = json.loads(row["payload"])
-                    if reason:
-                        payload["summary"] = f"Automatic repair cancelled: {reason}"
-                        db.execute(
-                            "UPDATE repair_jobs SET status='cancelled',updated=?,payload=? WHERE id=?",
-                            (time.time(), json.dumps(payload), row["id"]),
-                        )
-                        continue
-                    payload["evidence"] = current
-                    db.execute(
-                        "UPDATE repair_jobs SET payload=? WHERE id=?", (json.dumps(payload), row["id"])
-                    )
-                db.execute(
-                    "UPDATE repair_jobs SET status='preparing',updated=? WHERE id=?", (time.time(), row["id"])
-                )
+                if not self._check_eligibility(job):
+                    continue
+                self._update(job, "preparing")
                 break
             db.commit()
             return self.get(f"RF-{row['id']:04d}") if row else None
@@ -302,16 +311,85 @@ class Repairs:
             raise
 
     def cancel(self, ref: str):
-        job = self.get(ref)
-        if not job:
-            raise ValueError("Repair job not found")
-        if job["status"] == "publishing":
-            raise ValueError("Publishing has started; wait for its PR link before closing it")
-        if job["status"] == "queued":
-            self.update(ref, "cancelled", summary="Cancelled before execution")
-        elif job["status"] in RUNNING:
-            self.update(ref, "cancel_requested")
-        return self.get(ref)
+        with self._locked_job(ref) as job:
+            if job["status"] == "publishing":
+                raise ValueError("Publishing has started; wait for its PR link before closing it")
+            if job["status"] == "queued":
+                self._update(job, "cancelled", summary="Cancelled before execution")
+            elif job["status"] in RUNNING:
+                self._update(job, "cancel_requested")
+            return self.get(ref)
+
+    def _execution_config(self) -> Config | None:
+        # Selection refresh only reloads monitoring flags. Check saved policy and
+        # mappings separately, without adopting new commands or loading the environment.
+        path = self.config._source_path
+        if not path:
+            return self.config
+        try:
+            stat = path.stat()
+            revision = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if revision != self._saved_revision:
+                self._saved_config = Config.model_validate(yaml.safe_load(path.read_text()) or {})
+                self._saved_revision = revision
+            return self._saved_config
+        except (OSError, ValueError, yaml.YAMLError):
+            return None
+
+    def _execution_skip_reason(self, job) -> str | None:
+        config = self._execution_config()
+        if config is None:
+            return "Cannot verify saved repair settings"
+        repo = next((r for r in self.config.repair.repositories if r.id == job["repository"]), None)
+        if (
+            not repo
+            or repo not in config.repair.repositories
+            or ("destination" in job and job["destination"] != [repo.github, repo.base])
+        ):
+            return "Repair repository settings changed"
+        if job.get("requested_by") == "automatic":
+            current = self.store.incident(job["incident"])
+            reason = self.automatic_skip_reason(current, repository=job["repository"], config=config)
+            if not reason and job["status"] in {"queued", "preparing"}:
+                job["evidence"] = current
+            return reason
+        if not self.config.repair.enabled or not config.repair.enabled:
+            return "Repairs are disabled"
+        target = next((t for t in config.targets if t.id == job["evidence"]["target"] and t.enabled), None)
+        if not target or (job.get("uses_mapping") and target.repair_repo != job["repository"]):
+            return "Service is disabled or its repair repository mapping changed"
+        return None
+
+    def _check_eligibility(self, job, *, pushed=False) -> bool:
+        reason = self._execution_skip_reason(job)
+        if not reason:
+            return True
+        if pushed:
+            summary = f"Branch {job['branch']} pushed, no PR created: {reason}"
+            self._update(job, "interrupted", summary=summary)
+        else:
+            label = "Automatic repair" if job.get("requested_by") == "automatic" else "Repair"
+            self._update(job, "cancelled", summary=f"{label} cancelled: {reason}")
+        return False
+
+    def checkpoint(self, job, *, publish: dict | None = None, pushed=False) -> bool:
+        """Check durable job state and eligibility before starting the next phase."""
+        with self._locked_job(job["id"]) as old:
+            if old["status"] == "cancel_requested":
+                self._update(old, "cancelled", summary="Cancelled by operator")
+                return False
+            allowed = {"publishing"} if pushed else {"queued", "preparing", "coding", "validating"}
+            if publish is not None and old["status"] != "validating":
+                return False
+            if old["status"] not in allowed or not self._check_eligibility(old, pushed=pushed):
+                return False
+            if old["status"] in {"queued", "preparing"}:
+                job["evidence"] = old["evidence"]
+            if publish is not None:
+                # Do not allow an incident update or cancellation between the final
+                # eligibility check and committing to publication.
+                self._update(old, "publishing", **publish)
+            return True
 
     def recover_interrupted(self):
         for row in self.store.db.execute("SELECT * FROM repair_jobs").fetchall():
@@ -359,7 +437,7 @@ class RepairWorker:
     async def execute(self, job: dict):
         ref = job["id"]
         try:
-            if not self.automatic_current(job):
+            if not self.jobs.checkpoint(job):
                 return
             await self.build(job)
         except asyncio.CancelledError:
@@ -370,17 +448,6 @@ class RepairWorker:
             state = "interrupted" if self.jobs.get(ref)["status"] == "publishing" else "blocked"
             self.jobs.update(ref, state, error=redact_text(str(error) or type(error).__name__, 1800))
 
-    def automatic_current(self, job) -> bool:
-        if job.get("requested_by") != "automatic":
-            return True
-        current = self.store.incident(job["incident"])
-        reason = self.jobs.automatic_skip_reason(current, repository=job["repository"])
-        if reason:
-            self.jobs.update(job["id"], "cancelled", summary=f"Automatic repair cancelled: {reason}")
-            return False
-        job["evidence"] = current
-        return True
-
     async def build(self, job: dict):
         repo = next(r for r in self.config.repair.repositories if r.id == job["repository"])
         root = Path(self.config.data_dir) / "repairs" / job["id"]
@@ -390,6 +457,13 @@ class RepairWorker:
 
         async def command(argv, timeout=120, cwd=None):
             return await run(argv, env=env, timeout=timeout, cwd=str(cwd or root))
+
+        async def run_steps(commands):
+            for argv in commands:
+                if not self.jobs.checkpoint(job):
+                    return False
+                await command(argv, self.config.repair.check_timeout_seconds, tree)
+            return self.jobs.checkpoint(job)
 
         info = json.loads(
             await command(["gh", "repo", "view", repo.github, "--json", "nameWithOwner,viewerPermission"])
@@ -418,6 +492,8 @@ class RepairWorker:
             ],
             300,
         )
+        if not self.jobs.checkpoint(job):
+            return
         await command(
             ["git", "--git-dir", str(gitdir), "worktree", "add", "-b", job["branch"], str(tree), repo.base]
         )
@@ -425,9 +501,7 @@ class RepairWorker:
         await command(["git", "config", "credential.helper", "!gh auth git-credential"], cwd=tree)
         base = (await command(["git", "rev-parse", "HEAD"], cwd=tree)).strip()
         self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=base)
-        for argv in repo.setup:
-            await command(argv, self.config.repair.check_timeout_seconds, tree)
-        if not self.automatic_current(job):
+        if not await run_steps(repo.setup):
             return
         report, schema = root / "report.json", root / "schema.json"
         schema.write_text(
@@ -499,6 +573,8 @@ class RepairWorker:
             cwd=str(tree),
             stdin=prompt,
         )
+        if not self.jobs.checkpoint(job):
+            return
         result = json.loads(report.read_text())
         if result.get("outcome") != "fixed":
             self.jobs.update(
@@ -517,8 +593,8 @@ class RepairWorker:
             return
         validate_paths(paths)
         await command(["git", "diff", "--cached", "--check", base], cwd=tree)
-        for argv in repo.checks:
-            await command(argv, self.config.repair.check_timeout_seconds, tree)
+        if not await run_steps(repo.checks):
+            return
         # Checks must not silently change the patch that was reviewed and staged.
         if (await command(["git", "diff", "--name-only"], cwd=tree)).strip():
             raise ValueError("Validation modified tracked files; review and rerun the repair")
@@ -526,9 +602,9 @@ class RepairWorker:
         await command(
             ["git", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", title], cwd=tree
         )
-        self.jobs.update(
-            job["id"], "publishing", changed_files=paths, checks=[shlex.join(argv) for argv in repo.checks]
-        )
+        publication = {"changed_files": paths, "checks": [shlex.join(argv) for argv in repo.checks]}
+        if not self.jobs.checkpoint(job, publish=publication):
+            return
         await command(["git", "push", remote, f"HEAD:refs/heads/{job['branch']}"], 180, tree)
         body = root / "pr-body.md"
         body.write_text(
@@ -538,6 +614,8 @@ class RepairWorker:
             + "".join(f"- `{shlex.join(argv)}`\n" for argv in repo.checks)
             + "\nPrepared by Opswatch from recorded monitoring evidence. Review before merging.\n"
         )
+        if not self.jobs.checkpoint(job, pushed=True):
+            return
         url = (
             await command(
                 [

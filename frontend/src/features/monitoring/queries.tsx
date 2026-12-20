@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button';
+import { Disclosure } from '@/components/disclosure';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
 import { Badge, Empty, number, timestamp } from '../../components';
@@ -87,17 +88,20 @@ export function QueriesPage() {
             <span>Recorded {timestamp(query.checked, data.timezone)}</span>
             {queryIncident(query, incidents)}
           </div>
-          <details>
-            <summary>
-              View SQL · {query.name} ·{' '}
-              {String(query.evidence.query || 'No SQL').slice(0, 60)}
-            </summary>
+          <Disclosure
+            label={
+              <span>
+                View SQL · {query.name} ·{' '}
+                {String(query.evidence.query || 'No SQL').slice(0, 60)}
+              </span>
+            }
+          >
             <pre>
               {typeof query.evidence.query === 'string'
                 ? query.evidence.query
                 : 'No SQL text recorded.'}
             </pre>
-          </details>
+          </Disclosure>
         </article>
       ))}
       {!data.queries.length && !data.history_limited ? (

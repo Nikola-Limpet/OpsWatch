@@ -13,6 +13,8 @@ import {
   RepairsPage,
 } from './pages';
 import { ReviewFindings } from './review-findings';
+import { choose } from '../../test/select';
+import { TooltipProvider } from '@/components/ui/tooltip';
 
 function mount(page: React.ReactNode, data = snapshotFixture()) {
   const client = new QueryClient({
@@ -24,7 +26,9 @@ function mount(page: React.ReactNode, data = snapshotFixture()) {
   client.setQueryData(['snapshot'], data);
   return {
     ...render(
-      <QueryClientProvider client={client}>{page}</QueryClientProvider>,
+      <QueryClientProvider client={client}>
+        <TooltipProvider>{page}</TooltipProvider>
+      </QueryClientProvider>,
     ),
     client,
   };
@@ -111,14 +115,8 @@ describe('React project monitoring workspace', () => {
       screen.getByRole('searchbox', { name: 'Search projects or services' }),
       'Store',
     );
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Filter by provider' }),
-      'Railway',
-    );
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Filter by health' }),
-      'attention',
-    );
+    await choose(screen.getByRole('combobox', { name: 'Filter by provider' }), 'Railway', user);
+    await choose(screen.getByRole('combobox', { name: 'Filter by health' }), 'Needs attention', user);
     expect(
       screen.getByRole('button', { name: 'Configure Store API' }),
     ).toBeVisible();
@@ -281,10 +279,7 @@ describe('incident evidence and recorded queries', () => {
     };
     mount(<IncidentsPage />, data);
     await user.click(screen.getByRole('radio', { name: 'History' }));
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Filter incident status' }),
-      'resolved',
-    );
+    await choose(screen.getByRole('combobox', { name: 'Filter incident status' }), 'Recovered or quiet', user);
     const detail = screen.getByRole('complementary', {
       name: 'Selected incident',
     });
@@ -413,7 +408,7 @@ describe('incident evidence and recorded queries', () => {
       screen.getByRole('progressbar', {
         name: 'Store API response in milliseconds',
       }),
-    ).toHaveAttribute('value', '890');
+    ).toHaveAttribute('aria-valuetext', expect.stringMatching(/^890 /));
     expect(
       screen.getByText(/Each bar shows one recorded sample/),
     ).toBeVisible();
@@ -421,6 +416,15 @@ describe('incident evidence and recorded queries', () => {
       screen.getByRole('button', { name: 'View Store API evidence' }),
     );
     expect(screen.getByRole('dialog', { name: 'Store API' })).toBeVisible();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'View Store API evidence' }),
+      ).toHaveFocus(),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'View Store API evidence' }),
+    );
     expect(
       screen.getByRole('link', { name: /OW-0001 Slow API response/ }),
     ).toHaveAttribute('href', '/incidents?ref=OW-0001');
@@ -442,20 +446,14 @@ describe('incident evidence and recorded queries', () => {
       },
     ];
     mount(<RepairsPage />, data);
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Filter agent work' }),
-      'review',
-    );
+    await choose(screen.getByRole('combobox', { name: 'Filter agent work' }), 'Pull requests to review', user);
     expect(
       screen.getByRole('link', { name: 'Review PR' }),
     ).toHaveAttribute('href', 'https://github.com/example/store/pull/9');
     expect(
       screen.getByRole('link', { name: 'Inspect incident' }),
     ).toHaveAttribute('href', '/incidents?ref=OW-0009');
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Filter agent work' }),
-      'active',
-    );
+    await choose(screen.getByRole('combobox', { name: 'Filter agent work' }), 'Active', user);
     expect(
       screen.queryByRole('link', { name: 'Review PR' }),
     ).not.toBeInTheDocument();
@@ -492,9 +490,9 @@ describe('incident evidence and recorded queries', () => {
     }];
     mount(<RepairsPage />, data);
     expect(screen.getByText('PR merged')).toBeVisible();
-    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'completed');
+    await choose(screen.getByLabelText('Filter agent work'), 'Finished attempts', user);
     expect(screen.getByText('RF-0009')).toBeVisible();
-    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'review');
+    await choose(screen.getByLabelText('Filter agent work'), 'Pull requests to review', user);
     expect(screen.queryByText('RF-0009')).not.toBeInTheDocument();
   });
 
@@ -510,7 +508,7 @@ describe('incident evidence and recorded queries', () => {
     expect(screen.getByText('Covered by PR')).toBeVisible();
     expect(screen.getByText(/Covered by RF-0009/)).toBeVisible();
     expect(screen.getByRole('link', { name: 'Review PR' })).toHaveAttribute('href', data.repairs[0].pr_url);
-    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'blocked');
+    await choose(screen.getByLabelText('Filter agent work'), 'Blocked or interrupted', user);
     expect(screen.queryByText('RF-0006')).not.toBeInTheDocument();
   });
 
@@ -630,11 +628,11 @@ describe('repair lifecycle', () => {
     expect(healthFor(data, false)).toMatchObject({ active: 1, blocked: 0, review: 0 });
     mount(<RepairsPage />, data);
     const filter = screen.getByLabelText('Filter agent work');
-    await user.selectOptions(filter, 'active');
+    await choose(filter, 'Active', user);
     expect(screen.getByText('Stopping fix')).toBeVisible();
-    await user.selectOptions(filter, 'blocked');
+    await choose(filter, 'Blocked or interrupted', user);
     expect(screen.getByText('No matching agent work')).toBeVisible();
-    await user.selectOptions(filter, 'completed');
+    await choose(filter, 'Finished attempts', user);
     expect(screen.getByText('Retried as RF-0013.')).toBeVisible();
     expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
   });
@@ -644,7 +642,7 @@ describe('repair lifecycle', () => {
     data.incidents[0].status = 'resolved';
     data.repairs = [{ ...job, status: 'closed', pr_url: url }];
     mount(<RepairsPage />, data);
-    await userEvent.selectOptions(screen.getByLabelText('Filter agent work'), 'completed');
+    await choose(screen.getByLabelText('Filter agent work'), 'Finished attempts');
     expect(screen.getByText('PR closed')).toBeVisible();
     expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute('href', url);
     expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
@@ -707,7 +705,7 @@ describe('Local code reviews', () => {
     expect(healthFor(data, false)).toMatchObject({ review: 1, blocked: 0 });
     mount(<RepairsPage />, data);
     const filter = screen.getByLabelText('Filter agent work');
-    await userEvent.selectOptions(filter, 'review');
+    await choose(filter, 'Pull requests to review');
     expect(screen.getAllByRole('article')).toHaveLength(1);
     expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
     expect(
@@ -717,7 +715,7 @@ describe('Local code reviews', () => {
       screen.getByRole('link', { name: /Inspect incident/ }),
     ).toHaveAttribute('href', '/incidents?ref=OW-0001');
     expect(screen.getByRole('link', { name: 'Review PR' })).toBeVisible();
-    await userEvent.selectOptions(filter, 'pr_reviews');
+    await choose(filter, 'Local PR reviews');
     expect(screen.getAllByRole('article')).toHaveLength(2);
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
   });
@@ -752,9 +750,9 @@ describe('Local code reviews', () => {
       expect(healthFor(data, false)).toMatchObject({ review: 0, blocked: 0 });
       mount(<RepairsPage />, data);
       const filter = screen.getByLabelText('Filter agent work');
-      await userEvent.selectOptions(filter, 'review');
+      await choose(filter, 'Pull requests to review');
       expect(screen.queryByRole('article')).toBeNull();
-      await userEvent.selectOptions(filter, 'pr_reviews');
+      await choose(filter, 'Local PR reviews');
       expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
       expect(screen.getByText(`Local PR review · PR ${status}`)).toBeVisible();
     },
@@ -768,10 +766,7 @@ describe('Local code reviews', () => {
       data.repair_worker = { status };
       data.review_repositories = repositories;
       mount(<RepairsPage />, data);
-      await userEvent.selectOptions(
-        screen.getByLabelText('Repository'),
-        'store',
-      );
+      await choose(screen.getByLabelText('Repository'), 'example/store');
       await userEvent.type(screen.getByLabelText('PR number'), '27');
       const button = screen.getByRole('button', { name: 'Queue review' });
       if (status === 'running') expect(button).toBeEnabled();
@@ -802,7 +797,9 @@ describe('Local code reviews', () => {
     await user.click(
       screen.getByRole('button', { name: 'Use in local review' }),
     );
-    expect(screen.getByLabelText('Repository')).toHaveValue('store');
+    expect(screen.getByLabelText('Repository')).toHaveTextContent(
+      'example/store',
+    );
     expect(screen.getByLabelText('PR number')).toHaveValue('27');
     expect(screen.getByLabelText('PR number')).toHaveFocus();
     expect(fetch).not.toHaveBeenCalled();
@@ -839,7 +836,7 @@ describe('Local code reviews', () => {
     );
     vi.stubGlobal('fetch', fetch);
     mount(<RepairsPage />, data);
-    await user.selectOptions(screen.getByLabelText('Repository'), 'store');
+    await choose(screen.getByLabelText('Repository'), 'example/store', user);
     const input = screen.getByLabelText('PR number');
     const button = screen.getByRole('button', { name: 'Queue review' });
     for (const invalid of ['0', '-2', '1.5', '1e3', '9999999999']) {
@@ -880,10 +877,7 @@ describe('Local code reviews', () => {
     });
     mount(<RepairsPage />, data);
     expect(screen.getByText('PR changed during review.')).toBeVisible();
-    await userEvent.selectOptions(
-      screen.getByLabelText('Filter agent work'),
-      'review',
-    );
+    await choose(screen.getByLabelText('Filter agent work'), 'Pull requests to review');
     expect(screen.queryByText('PR changed during review.')).toBeNull();
     expect(screen.getByText('fb4386a8')).toBeVisible();
     expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
@@ -921,12 +915,12 @@ describe('Local code reviews', () => {
     expect(
       detail.queryByRole('button', { name: /Investigate|Retry fix/ }),
     ).toBeNull();
-    expect(detail.getByText('Missing empty-list guard.')).not.toBeVisible();
+    expect(detail.queryByText('Missing empty-list guard.')).toBeNull();
     await userEvent.click(detail.getByText('View first review round'));
     expect(detail.getByText('Missing empty-list guard.')).toBeVisible();
   });
 
-  it('ties both passing repair reviews to the original commit', () => {
+  it('ties both passing repair reviews to the original commit', async () => {
     const data = snapshotFixture();
     const pass = { round: 1, verdict: 'pass' as const, findings: [] };
     data.repairs = [
@@ -940,9 +934,9 @@ describe('Local code reviews', () => {
       },
     ];
     mount(<RepairsPage />, data);
-    expect(screen.getByText('fb4386a8')).toHaveAttribute(
-      'title',
-      data.repairs[0].commit_sha,
+    await userEvent.hover(screen.getByText('fb4386a8'));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      String(data.repairs[0].commit_sha),
     );
     expect(screen.getAllByText('Passed')).toHaveLength(2);
     expect(screen.getByText('Covers empty responses.')).toBeVisible();

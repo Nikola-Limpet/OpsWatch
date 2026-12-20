@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { snapshotFixture } from '../../test/fixtures';
 import { IncidentsPage } from './incidents';
 import { RepairsPage } from './repairs';
+import { TooltipProvider } from '@/components/ui/tooltip';
 
 function mount(page: React.ReactNode, data = snapshotFixture()) {
   const client = new QueryClient({
@@ -15,7 +16,9 @@ function mount(page: React.ReactNode, data = snapshotFixture()) {
   });
   client.setQueryData(['snapshot'], data);
   return render(
-    <QueryClientProvider client={client}>{page}</QueryClientProvider>,
+    <QueryClientProvider client={client}>
+      <TooltipProvider>{page}</TooltipProvider>
+    </QueryClientProvider>,
   );
 }
 afterEach(() => vi.unstubAllGlobals());

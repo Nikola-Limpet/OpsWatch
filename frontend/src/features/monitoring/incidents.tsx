@@ -46,10 +46,8 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from '@/components/ui/input-group';
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select';
+import { Disclosure } from '@/components/disclosure';
+import { SelectMenu } from '@/components/select-menu';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
 import { latestRepairs } from './work-status';
@@ -328,16 +326,15 @@ export function IncidentsPage({
             </InputGroupAddon>
           </InputGroup>
           {filter === 'all' || filter === 'resolved' ? (
-            <NativeSelect
+            <SelectMenu
               aria-label="Filter incident status"
               value={filter}
-              onChange={(event) => changeFilter(event.target.value)}
-            >
-              <NativeSelectOption value="all">All incidents</NativeSelectOption>
-              <NativeSelectOption value="resolved">
-                Recovered or quiet
-              </NativeSelectOption>
-            </NativeSelect>
+              onValueChange={changeFilter}
+              options={[
+                { value: 'all', label: 'All incidents' },
+                { value: 'resolved', label: 'Recovered or quiet' },
+              ]}
+            />
           ) : null}
         </div>
         <ScrollRegion
@@ -371,8 +368,9 @@ export function IncidentsPage({
                   aria-hidden="true"
                 />
                 <div className="triage-copy">
-                  <button
+                  <Button
                     type="button"
+                    variant="link"
                     className="triage-trigger"
                     aria-label={`View ${label} incident ${incident.ref}`}
                     aria-describedby={`issue-${incident.ref}`}
@@ -385,7 +383,7 @@ export function IncidentsPage({
                     }
                   >
                     {label}
-                  </button>
+                  </Button>
                   <p id={`issue-${incident.ref}`}>
                     {group.items.length > 1
                       ? 'Production signals unavailable'
@@ -415,9 +413,7 @@ export function IncidentsPage({
                       label={monitoring ? 'Monitoring gap' : undefined}
                     />
                   )}
-                  <time title={timestamp(incident.updated, data.timezone)}>
-                    {age(incident.updated)}
-                  </time>
+                  <time>{age(incident.updated)}</time>
                 </div>
               </div>
             );
@@ -676,9 +672,13 @@ function IncidentDetail({
             </p>
             <div className="affected-services">
               {group.items.map((incident) => (
-                <button
+                <Button
                   key={incident.ref}
-                  className={`affected-service ${incident.ref === item.ref ? 'is-selected' : ''}`}
+                  variant="outline"
+                  className={cn(
+                    'affected-service',
+                    incident.ref === item.ref && 'is-selected',
+                  )}
                   onClick={() => onSelect(incident.ref)}
                 >
                   <span>
@@ -687,7 +687,7 @@ function IncidentDetail({
                     )?.name || incident.target}
                   </span>{' '}
                   <span className="mono">{incident.ref}</span>
-                </button>
+                </Button>
               ))}
             </div>
           </section>
@@ -782,12 +782,11 @@ function IncidentDetail({
             <pre>{JSON.stringify(evidence, null, 2)}</pre>
           </section>
           {recovery ? (
-            <details>
-              <summary>Recovery observation</summary>
+            <Disclosure label="Recovery observation">
               <section aria-label="Recorded recovery data">
                 <pre>{JSON.stringify(recovery, null, 2)}</pre>
               </section>
-            </details>
+            </Disclosure>
           ) : null}
         </section>
         <section className="detail-section">

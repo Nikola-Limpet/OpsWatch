@@ -1,3 +1,4 @@
+import { Hint } from "@/components/hint";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useCallback, useMemo, useState } from "react";
@@ -390,28 +391,31 @@ export function Conversation({
             <ArrowLeft />
           </Button>
           <SessionTitle session={latest.session} />
-          <Button
-            variant="ghost"
-            size="icon-lg"
-            aria-label={
+          <Hint
+            label={
               latest.session.archived ? "Restore session" : "Archive session"
-            }
-            title={
-              latest.session.archived ? "Restore session" : "Archive session"
-            }
-            disabled={update.isPending || isRunning}
-            onClick={() =>
-              update.mutate({
-                name: "session_update",
-                payload: {
-                  session_id: sessionId,
-                  archived: !latest.session.archived,
-                },
-              })
             }
           >
-            <Archive />
-          </Button>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              aria-label={
+                latest.session.archived ? "Restore session" : "Archive session"
+              }
+              disabled={update.isPending || isRunning}
+              onClick={() =>
+                update.mutate({
+                  name: "session_update",
+                  payload: {
+                    session_id: sessionId,
+                    archived: !latest.session.archived,
+                  },
+                })
+              }
+            >
+              <Archive />
+            </Button>
+          </Hint>
         </header>
         <AssistantRuntimeProvider runtime={runtime}>
           <ThreadPrimitive.Root className="studio-thread">
@@ -531,19 +535,20 @@ export function Conversation({
                     />
                     <div className="studio-composer-actions">
                       {isRunning && activeId ? (
-                        <Button asChild size="icon-lg">
-                          <ComposerPrimitive.Cancel
-                            aria-label="Cancel job"
-                            title="Cancel job"
-                            disabled={
-                              cancel.isPending ||
-                              (cancel.isSuccess &&
-                                cancel.variables.payload.job_id === activeId)
-                            }
-                          >
-                            <Square size={16} />
-                          </ComposerPrimitive.Cancel>
-                        </Button>
+                        <Hint label="Cancel job">
+                          <Button asChild size="icon-lg">
+                            <ComposerPrimitive.Cancel
+                              aria-label="Cancel job"
+                              disabled={
+                                cancel.isPending ||
+                                (cancel.isSuccess &&
+                                  cancel.variables.payload.job_id === activeId)
+                              }
+                            >
+                              <Square size={16} />
+                            </ComposerPrimitive.Cancel>
+                          </Button>
+                        </Hint>
                       ) : (
                         <Button asChild size="icon-lg">
                           <ComposerPrimitive.Send aria-label="Send message">

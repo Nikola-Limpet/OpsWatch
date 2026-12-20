@@ -12,9 +12,17 @@ import {
   EmptyTitle,
   EmptyDescription,
 } from '@/components/ui/empty';
-import { useEffect, useId, useRef } from 'react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { useState } from 'react';
 import type { ReactNode } from 'react';
-import { ExternalLink, X } from 'lucide-react';
+import { ExternalLink } from 'lucide-react';
+import { Disclosure } from './components/disclosure';
 import { Mascot, type MascotPose } from './brand';
 import { workActive } from './features/monitoring/work-status';
 import type { Health, Incident, Repair, Service, Snapshot } from './types';
@@ -234,59 +242,6 @@ export function RepairProgress({ job }: { job: Repair }) {
     </ol>
   );
 }
-export function Dialog({
-  title,
-  onClose,
-  children,
-}: {
-  title: string;
-  onClose(): void;
-  children: ReactNode;
-}) {
-  const id = useId();
-  const ref = useRef<HTMLDialogElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const dialog = ref.current;
-    if (dialog && !dialog.open) {
-      if (dialog.showModal) dialog.showModal();
-      else dialog.setAttribute('open', '');
-    }
-    close.current?.focus();
-    return () => previous?.focus();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      aria-labelledby={id}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className="dialog-top">
-        <span className="eyebrow">Recorded evidence</span>
-        <Button
-          ref={close}
-          variant="ghost"
-          size="icon-lg"
-          onClick={onClose}
-          aria-label="Close details"
-        >
-          <X aria-hidden="true" />
-        </Button>
-      </div>
-      <h2 id={id} className="dialog-title">
-        {title}
-      </h2>
-      {children}
-    </dialog>
-  );
-}
 export function ServiceEvidence({
   service,
   snapshot,
@@ -301,75 +256,99 @@ export function ServiceEvidence({
   const incidents = snapshot.incidents.filter(
     (item) => item.target === service.id && item.status === 'open',
   );
+  // Radix returns focus to a DialogTrigger. This dialog opens from page state.
+  const [opener] = useState(() => document.activeElement);
   return (
-    <Dialog title={service.name} onClose={onClose}>
-      <div className="evidence-service-heading">
-        <Badge
-          status={serviceHealth(
-            service,
-            !failed && snapshot.monitor.status === 'running',
-          )}
-        />
-        <p className="muted">
-          {service.provider} · {service.environment} · Last checked{' '}
-          {timestamp(service.checked, snapshot.timezone)}
-        </p>
-        <External href={service.url}>Open app</External>
-      </div>
-      {incidents.length ? (
-        <section className="detail-section">
-          <h3>Open incidents</h3>
-          {incidents.map((item) => (
-            <a
-              key={item.ref}
-              className="evidence-incident-link"
-              href={`/incidents?ref=${encodeURIComponent(item.ref)}`}
-            >
-              <span className="mono">{item.ref}</span> {item.title}
-              <ExternalLink size={14} />
-            </a>
-          ))}
-        </section>
-      ) : null}
-      <section className="detail-section">
-        <h3>Recorded checks</h3>
-        {snapshot.history_limited ? (
-          <p className="muted">Some history is only available on the local dashboard.</p>
-        ) : null}
-        {service.checks.map((check, index) => (
-          <article
-            className="check-item"
-            key={`${check.kind}-${check.key}-${index}`}
-          >
-            <div className="check-title">
-              <h3>{check.title}</h3>
-              <Badge
-                status={
-                  failed || check.stale || snapshot.monitor.status !== 'running'
-                    ? 'stale'
-                    : check.healthy === null
-                      ? 'unknown'
-                      : check.healthy
-                        ? 'healthy'
-                        : 'warning'
-                }
-              />
-            </div>
-            <details>
-              <summary>
-                {check.kind} · {timestamp(check.checked, snapshot.timezone)} ·
-                Show evidence
-              </summary>
-              <pre>{JSON.stringify(check.evidence, null, 2)}</pre>
-            </details>
-          </article>
-        ))}
-        {!service.checks.length ? (
-          <Empty title="No recorded checks">
-            The monitor has no checks for this service in the current snapshot.
-          </Empty>
-        ) : null}
-      </section>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        className="flex max-h-[86dvh] flex-col sm:max-w-2xl"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (opener instanceof HTMLElement) opener.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{service.name}</DialogTitle>
+          <DialogDescription>
+            {service.provider} · {service.environment} · Last checked{' '}
+            {timestamp(service.checked, snapshot.timezone)}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="evidence-body">
+          <div className="evidence-service-heading">
+            <Badge
+              status={serviceHealth(
+                service,
+                !failed && snapshot.monitor.status === 'running',
+              )}
+            />
+            <External href={service.url}>Open app</External>
+          </div>
+          {incidents.length ? (
+            <section className="detail-section">
+              <h3>Open incidents</h3>
+              {incidents.map((item) => (
+                <a
+                  key={item.ref}
+                  className="evidence-incident-link"
+                  href={`/incidents?ref=${encodeURIComponent(item.ref)}`}
+                >
+                  <span className="mono">{item.ref}</span> {item.title}
+                  <ExternalLink size={14} />
+                </a>
+              ))}
+            </section>
+          ) : null}
+          <section className="detail-section">
+            <h3>Recorded checks</h3>
+            {snapshot.history_limited ? (
+              <p className="muted">Some history is only available on the local dashboard.</p>
+            ) : null}
+            {service.checks.map((check, index) => (
+              <article
+                className="check-item"
+                key={`${check.kind}-${check.key}-${index}`}
+              >
+                <div className="check-title">
+                  <h3>{check.title}</h3>
+                  <Badge
+                    status={
+                      failed || check.stale || snapshot.monitor.status !== 'running'
+                        ? 'stale'
+                        : check.healthy === null
+                          ? 'unknown'
+                          : check.healthy
+                            ? 'healthy'
+                            : 'warning'
+                    }
+                  />
+                </div>
+                <Disclosure
+                  label={
+                    <span>
+                      {check.kind} ·{' '}
+                      {timestamp(check.checked, snapshot.timezone)} · Show
+                      evidence
+                    </span>
+                  }
+                >
+                  <pre>{JSON.stringify(check.evidence, null, 2)}</pre>
+                </Disclosure>
+              </article>
+            ))}
+            {!service.checks.length ? (
+              <Empty title="No recorded checks">
+                The monitor has no checks for this service in the current snapshot.
+              </Empty>
+            ) : null}
+          </section>
+        </div>
+      </DialogContent>
     </Dialog>
   );
 }

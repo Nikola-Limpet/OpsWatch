@@ -290,3 +290,18 @@ def test_minified_paired_replacement_with_large_middle_preserves_true_offsets():
     )
     assert old_mid in reconstructed_old
     assert new_mid in reconstructed_new
+
+
+def test_minified_paired_replacement_preserves_differing_eof_newline_marker():
+    prefix = "a" * 10000
+    suffix = "b" * 150000
+    marker = "\\ No newline at end of file\n"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n{marker}+{prefix}.fix{{color:red}}{suffix}\n"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert any(".fix{color:red}" in batch for batch in batches)
+    assert batches[-1].count(marker) == 1
+    assert f"{suffix[-50:]}\n{marker}+" in batches[-1]
+    assert not batches[-1].endswith(marker)

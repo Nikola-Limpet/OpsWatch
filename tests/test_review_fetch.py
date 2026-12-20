@@ -177,3 +177,17 @@ async def test_git_fallback_still_rejects_missing_file_even_when_binary_present(
     runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", binary_only])
     with pytest.raises(ValueError, match="does not cover"):
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
+
+
+async def test_git_fallback_rejects_truncated_text_file_after_binary_file():
+    truncated = (
+        "diff --git a/app.css b/app.css\nBinary files a/app.css and b/app.css differ\n"
+        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+    )
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", truncated, "1\t1\tapp.css\n"])
+    with pytest.raises(ValueError, match="does not cover"):
+        await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
+    numstat_call = runner.await_args_list[-1]
+    assert "--numstat" in numstat_call.args[0]
+    assert numstat_call.args[0][-2:] == ["--", "app.css"]
+    assert "GIT_ATTR_SOURCE" not in numstat_call.kwargs["env"]

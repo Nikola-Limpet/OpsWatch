@@ -109,7 +109,8 @@ def _trim_pair(old_line, new_line):
         suffix -= 1
 
     start = _utf8_start(old_data, prefix - _ELIDE_CONTEXT) if prefix > _ELIDE_CONTEXT else 0
-    tail_drop = suffix - _ELIDE_CONTEXT if suffix > _ELIDE_CONTEXT else 0
+    # Keep the tail intact when EOF newline status differs so that change is never hidden.
+    tail_drop = suffix - _ELIDE_CONTEXT if suffix > _ELIDE_CONTEXT and old_marker == new_marker else 0
     old_end = _utf8_end(old_data, len(old_data) - tail_drop) if tail_drop else len(old_data)
     new_end = len(new_data) - (len(old_data) - old_end)
 

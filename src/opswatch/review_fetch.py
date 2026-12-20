@@ -12,6 +12,9 @@ from .review_batches import MAX_DIFF_BYTES, diff_lines
 
 _SHA = re.compile("[0-9a-f]{40}")
 _LARGE_DIFF = re.compile(r"HTTP 406|exceeded the output limit|diff (?:is too large|exceed|too large)", re.I)
+_HEADER = re.compile(r"^diff --git a/([^\s\"\\]+) b/([^\s\"\\]+)$")
+_BINARY = re.compile(r"^Binary files (?:a/(.+)|/dev/null) and (?:b/(.+)|/dev/null) differ$")
+_INCOMPLETE = "The diff does not cover all reported files and changes. Review manually."
 
 
 class Revision(NamedTuple):
@@ -23,38 +26,52 @@ class Revision(NamedTuple):
     deletions: int
 
 
-def _complete(patch, revision, *, allow_binary_omission=False):
+def _diff_stats(patch):
     # A truncated last file can still have a perfectly valid file header.
     if not patch.startswith("diff --git ") or not patch.endswith("\n"):
-        return False
-    files = additions = deletions = binary_files = 0
+        return None
+    files = additions = deletions = 0
     hunk = False
+    current_paths = ()
+    binary_paths = []
     for line in diff_lines(patch):
         if line.startswith("diff --git "):
             files += 1
             hunk = False
+            match = _HEADER.fullmatch(line.removesuffix("\n"))
+            current_paths = match.groups() if match else ()
         elif line.startswith("@@ "):
             hunk = True
-        elif not hunk and (line.startswith("Binary files ") or line.startswith("GIT binary patch")):
-            binary_files += 1
+        elif not hunk and line.startswith("Binary files "):
+            match = _BINARY.fullmatch(line.removesuffix("\n"))
+            paths = tuple(p for p in (match.groups() if match else current_paths) if p)
+            binary_paths.extend(paths)
+        elif not hunk and line.startswith("GIT binary patch"):
+            binary_paths.extend(current_paths)
         elif hunk:
             additions += line.startswith("+")
             deletions += line.startswith("-")
-    if files != revision.files:
-        return False
-    if (additions, deletions) == (revision.additions, revision.deletions):
-        return True
-    # Pinned local git diff honors .gitattributes (-diff), emitting binary
-    # markers for marked text assets while GitHub still counts their lines.
-    return (
-        allow_binary_omission
-        and binary_files > 0
-        and additions <= revision.additions
-        and deletions <= revision.deletions
-    )
+    return files, additions, deletions, tuple(dict.fromkeys(binary_paths))
 
 
-async def _git_diff(github, base, head, env, runner):
+def _complete(patch, revision):
+    stats = _diff_stats(patch)
+    return stats is not None and stats[:3] == (revision.files, revision.additions, revision.deletions)
+
+
+def _parse_numstat(output):
+    additions = deletions = 0
+    for line in output.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) < 3 or parts[0] == "-" or parts[1] == "-":
+            continue
+        additions += int(parts[0])
+        deletions += int(parts[1])
+    return additions, deletions
+
+
+async def _git_diff(github, revision, env, runner):
+    base, head = revision.base, revision.head
     # PRs show changes since the merge base. Comparing directly with today's
     # base tip would report unrelated commits as deletions in the PR.
     compare = f"repos/{github}/compare/{base}...{head}?per_page=1"
@@ -109,7 +126,7 @@ async def _git_diff(github, base, head, env, runner):
             cwd=directory,
             timeout=180,
         )
-        return await runner(
+        patch = await runner(
             [
                 *git,
                 "diff",
@@ -129,6 +146,43 @@ async def _git_diff(github, base, head, env, runner):
             timeout=180,
             stdout_limit=MAX_DIFF_BYTES,
         )
+        stats = _diff_stats(patch)
+        if stats is None or stats[0] != revision.files:
+            raise ValueError(_INCOMPLETE)
+        files, additions, deletions, binary_paths = stats
+        if (additions, deletions) == (revision.additions, revision.deletions):
+            return patch
+        if not binary_paths:
+            raise ValueError(_INCOMPLETE)
+        # Pinned local git diff honors .gitattributes (-diff), emitting binary
+        # entries for marked text assets while GitHub counts their lines. Verify
+        # the exact deficit belongs to those binary-marked paths alone.
+        numstat = await runner(
+            [
+                *git,
+                "diff",
+                "--numstat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--submodule=short",
+                ancestor,
+                head,
+                "--",
+                *binary_paths,
+            ],
+            env=isolated,
+            cwd=directory,
+            timeout=60,
+        )
+        extra_add, extra_del = _parse_numstat(numstat)
+        if (files, additions + extra_add, deletions + extra_del) != (
+            revision.files,
+            revision.additions,
+            revision.deletions,
+        ):
+            raise ValueError(_INCOMPLETE)
+        return patch
 
 
 async def fetch_diff(job, args, env, revision, *, runner):
@@ -151,12 +205,9 @@ async def fetch_diff(job, args, env, revision, *, runner):
         if _complete(patch, revision):
             return patch
     try:
-        patch = await _git_diff(github, base, head, env, runner)
+        return await _git_diff(github, revision, env, runner)
     except RuntimeError as exc:
         if "exceeded the output limit" in str(exc):
             limit = MAX_DIFF_BYTES // (1024 * 1024)
             raise ValueError(f"PR diff exceeded the {limit} MiB input limit. Review manually.") from None
         raise RuntimeError("Could not read the pinned PR diff") from None
-    if not _complete(patch, revision, allow_binary_omission=True):
-        raise ValueError("The diff does not cover all reported files and changes. Review manually.")
-    return patch

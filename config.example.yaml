@@ -3,6 +3,8 @@ data_dir: data
 failures_before_alert: 3
 recoveries_before_alert: 2
 reminder_seconds: 1800
+# Optional private URL of an independent service that alerts on missing heartbeats.
+# heartbeat_url_env: OPSWATCH_HEARTBEAT_URL
 telegram:
   enabled: false
   mode: standalone

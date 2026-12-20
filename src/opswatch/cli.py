@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
@@ -58,6 +59,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("repairs", help="List repair jobs")
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
     commands.add_parser("status", help="Show the most recent recorded status")
+    health = commands.add_parser("health", help="Check monitor coverage and delivery without collecting")
+    health.add_argument("--json", action="store_true", help="Print a machine-readable health report")
     dashboard = commands.add_parser("dashboard", help="Open the local monitoring and repair dashboard")
     dashboard.add_argument("--port", type=int, default=8767, help="Local dashboard port, default 8767")
     commands.add_parser("incidents", help="List open incidents")
@@ -216,7 +219,7 @@ WantedBy=default.target
                 await service.run()
             else:
                 await service.cycle(all_targets=True)
-                print(plain(status_message(store.checks(), config, store.get("heartbeat"))))
+                print(plain(status_message(store.checks(), config, one_shot=True)))
     elif args.command == "status":
         print(plain(status_message(store.checks(), config, store.get("heartbeat"))))
     elif args.command == "incidents":
@@ -239,6 +242,8 @@ WantedBy=default.target
         for name in ("hermes", "codex", "railway", "vercel", "sentry", "neon", "ssh"):
             print(f"{name:10} {'installed' if shutil.which(name) else 'missing'}")
         names = set()
+        if config.heartbeat_url_env:
+            names.add(config.heartbeat_url_env)
         if config.telegram.enabled:
             names.update(
                 (config.telegram.token_env, config.telegram.chat_id_env, config.telegram.allowed_user_ids_env)
@@ -373,6 +378,18 @@ def main():
     if args.command == "demo":
         demo()
         return
+    if args.command == "health":
+        from .health import health_report, health_text
+
+        try:
+            report = health_report(load_config(args.config))
+        except (OSError, ValueError, KeyError, sqlite3.Error, yaml.YAMLError):
+            # These errors may contain configuration values or database paths.
+            message = "Could not read the configuration or monitor database."
+            print(json.dumps({"status": "unavailable", "error": message}) if args.json else message)
+            raise SystemExit(2) from None
+        print(json.dumps(report) if args.json else health_text(report))
+        raise SystemExit(0 if report["status"] == "ok" else 1)
     if args.command == "init":
         path = Path(args.config)
         if path.exists():

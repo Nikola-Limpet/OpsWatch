@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse
 from .config import Config
 from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
+from .health import REPAIR_TIMEOUT, monitor_status, periodic, recent, recent_sample
 from .redact import sanitize
 from .repairs import Repairs
 from .selection import projects, refresh_selection, set_selection
@@ -30,7 +31,6 @@ from .studio_api import read_studio_action
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
-EVENT_KINDS = {"application error", "security", "query performance"}
 
 
 def provider_name(target) -> str:
@@ -83,7 +83,6 @@ def incident_record(row, config: Config) -> dict:
 
 def snapshot(config: Config) -> dict:
     refresh_selection(config)
-    now = time.time()
     targets = {t.id: t for t in config.targets if t.enabled}
     checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
     worker_heartbeat = None
@@ -172,9 +171,9 @@ def snapshot(config: Config) -> dict:
                             }
                         )
                     )
-    monitor_limit = max((t.interval_seconds for t in targets.values()), default=60) * 3 + 30
-    live = bool(heartbeat and now - heartbeat <= monitor_limit)
-    monitor = "running" if live else "stale" if heartbeat else "not_started"
+    now = time.time()
+    monitor = monitor_status(heartbeat, now)
+    live = monitor == "running"
     services, queries = [], []
     for target in targets.values():
         observations = []
@@ -182,9 +181,9 @@ def snapshot(config: Config) -> dict:
             if row["target"] == target.id:
                 check = dict(row)
                 check["evidence"] = json.loads(check["evidence"])
-                check["stale"] = now - check["checked"] > target.interval_seconds * 3 + 30
+                check["stale"] = not live or not recent_sample(check["checked"], now, target.interval_seconds)
                 observations.append(sanitize(check))
-        periodic = [r for r in observations if r["kind"] not in EVENT_KINDS]
+        scheduled = [r for r in observations if periodic(r)]
         active = [i for i in open_items if i["target"] == target.id]
         failed = [r for r in observations if r["healthy"] == 0 and not r["stale"]]
         if not observations:
@@ -193,9 +192,9 @@ def snapshot(config: Config) -> dict:
             status = "stale"
         elif failed or active:
             status = "critical" if any(i["severity"] == "critical" for i in active) else "warning"
-        elif not periodic or any(r["stale"] for r in periodic):
+        elif not scheduled or any(r["stale"] for r in scheduled):
             status = "stale"
-        elif any(r["healthy"] is None for r in periodic):
+        elif any(r["healthy"] is None for r in scheduled):
             status = "unknown"
         else:
             status = "healthy"
@@ -228,7 +227,7 @@ def snapshot(config: Config) -> dict:
                 or (target.environment if len(target.environment) < 30 else "production")
             ),
             "status": status,
-            "checked": max((r["checked"] for r in periodic), default=None),
+            "checked": max((r["checked"] for r in scheduled), default=None),
             "latency_ms": sample["evidence"]["latency_ms"] if sample and live else None,
             "threshold_ms": target.slow_ms,
             "url": app_url,
@@ -291,7 +290,7 @@ def snapshot(config: Config) -> dict:
         "repair_worker": {
             "status": (
                 "running"
-                if worker_heartbeat and now - worker_heartbeat < 60
+                if recent(worker_heartbeat, now, REPAIR_TIMEOUT)
                 else "stale"
                 if worker_heartbeat
                 else "not_started"

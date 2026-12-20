@@ -5,6 +5,7 @@ import time
 from mcp.server.fastmcp import FastMCP
 
 from .config import Config
+from .health import monitor_status, recent_sample
 from .selection import refresh_selection
 from .storage import Store
 
@@ -17,13 +18,19 @@ def serve(config: Config):
     def get_status() -> dict:
         """Read the last collected health/deployment state. Stale data is not live proof of health."""
         refresh_selection(config)
-        now = time.time()
-        intervals = {t.id: t.interval_seconds for t in config.targets}
+        intervals = {t.id: t.interval_seconds for t in config.targets if t.enabled}
         checks = store.checks()
+        heartbeat = store.get("heartbeat")
+        now = time.time()
+        monitor = monitor_status(heartbeat, now)
         for check in checks:
-            check["stale"] = now - check["checked"] > intervals.get(check["target"], 60) * 3 + 30
+            interval = intervals.get(check["target"])
+            check["stale"] = (
+                monitor != "running" or interval is None or not recent_sample(check["checked"], now, interval)
+            )
         return {
-            "last_monitor_cycle": store.get("heartbeat"),
+            "last_monitor_cycle": heartbeat,
+            "monitor": monitor,
             "checks": checks,
             "enabled_targets": [
                 {"id": t.id, "name": t.name, "kind": t.kind} for t in config.targets if t.enabled

@@ -22,6 +22,7 @@ import yaml
 
 from .agent import Agent
 from .config import Config, load_config
+from .health import monitor_status, recent_sample
 from .pstack import catalog, workflow_document
 from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
@@ -216,18 +217,18 @@ def _scope_filter(config, scope, kind, identity):
 def _context(config, db, scope, window=None, *, current_config=None) -> dict:
     """Collect bounded evidence, with exact collection counts and explicit coverage limits."""
     config = current_config if current_config is not None else _scope_config(config)
-    now = time.time()
     selected = _select_targets(config, scope)
     enabled = {target.id: target for target in selected if target.enabled}
     selected_ids = {target.id for target in selected}
     last_cycle = _state(db, "heartbeat") if db is not None else None
-    monitor_limit = max((target.interval_seconds for target in enabled.values()), default=60) * 3 + 30
-    live = bool(last_cycle and now - last_cycle <= monitor_limit)
+    now = time.time()
+    monitor = monitor_status(last_cycle, now)
+    live = monitor == "running"
     result = {
         "generated_at": now,
         "scope": scope,
         "monitor": {
-            "status": "running" if live else "stale" if last_cycle else "not_started",
+            "status": monitor,
             "last_cycle": last_cycle,
         },
         "coverage": {"historical_measurements": False, "truncated": False, "counts": {}, "included": {}},
@@ -289,7 +290,9 @@ def _context(config, db, scope, window=None, *, current_config=None) -> dict:
                     item = dict(row)
                     item["evidence"] = sanitize(json.loads(item["evidence"]))
                     target = enabled[item["target"]]
-                    item["stale"] = not live or now - item["checked"] > target.interval_seconds * 3 + 30
+                    item["stale"] = not live or not recent_sample(
+                        item["checked"], now, target.interval_seconds
+                    )
                     if window:
                         item["in_report_window"] = window[0] <= item["checked"] <= window[1]
                     result[key].append(_clean(item))
@@ -1044,8 +1047,10 @@ class Studio:
                     "id": incident["ref"],
                     "label": incident["title"],
                     "observed_at": incident["updated"],
-                    "stale": time.time() - incident["updated"]
-                    > max(t.interval_seconds for t in targets) * 3 + 30,
+                    "stale": context["monitor"]["status"] != "running"
+                    or not recent_sample(
+                        incident["updated"], time.time(), max(t.interval_seconds for t in targets)
+                    ),
                 },
             )
         context["pstack"] = _workflow_metadata(playbook)

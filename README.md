@@ -165,7 +165,28 @@ uv run opswatch repairs
 
 The worker creates an isolated worktree, asks the coding agent to investigate, independently runs the configured checks, and opens a draft PR when validation succeeds. Blocked attempts keep their evidence and worktree for inspection. Repair limits, cooldowns, and timeouts are configurable.
 
-The agent does not receive the monitor's cloud tokens, Telegram credentials, or database DSNs in its environment. Repository setup and tests still execute on the machine running the worker, so configure trusted repositories and commands.
+To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
+with the reference from `opswatch repairs`. A queued job stops immediately. For an active
+job, wait for `cancelled` before retrying. Once publication starts, inspect the branch
+and draft PR directly. Cancellation cannot undo a push.
+
+The worker checks the saved target selection, repository destination and cancellation state between
+phases. Automatic work also requires current, repeated error evidence. A queued job created before
+destination tracking is cancelled on upgrade. Confirm the mapping and queue it again if needed.
+If a request becomes ineligible during a push, inspect the recorded branch before retrying.
+
+Setup and checks use a private home directory for each job. Put dependency installation in the
+configured setup commands. The coding agent uses the saved Codex login and runs shell commands
+with networking disabled. GitHub credentials are reserved for the controller's GitHub operations.
+Use trusted repositories and commands. Setup and checks still run locally under the worker's
+operating-system account, with its file access and network privileges.
+
+Validation must leave the staged patch, branch and tracked files unchanged. Changes under
+`.github/workflows/` or `.github/actions/` stop for local review because a branch push can
+trigger CI before draft review. Keep [workflow permissions](https://docs.github.com/en/actions/reference/security/secure-use)
+narrow even for ordinary application patches. The controller pushes one commit containing
+the validated tree on the original base. The draft describes the incident
+reference and check count. Review the detailed summary and command list locally before merging.
 
 ## Agent Studio and engineering workflow
 

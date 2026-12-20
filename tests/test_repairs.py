@@ -161,10 +161,30 @@ def test_repair_environment_excludes_monitor_secrets(monkeypatch):
     assert not any(k in env for k in ("TELEGRAM_BOT_TOKEN", "OPSWATCH_NEON_DSN", "DATABASE_URL"))
 
 
-@pytest.mark.parametrize("path", [".env", "nested/.env.local", "credentials.pem", "id_rsa"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env",
+        "nested/.env.local",
+        "credentials.pem",
+        "id_rsa",
+        "nested/.NPMRC",
+        "secret.KEY",
+        ".git-credentials",
+        ".netrc",
+        ".pypirc",
+    ],
+)
 def test_secret_files_cannot_be_published(path):
     with pytest.raises(ValueError, match="sensitive"):
         module().validate_paths([path])
+
+
+@pytest.mark.parametrize("path", [".github/workflows/checks.yml", ".github/actions/build/action.yaml"])
+def test_actions_changes_stop_before_branch_publication(path):
+    repairs = module()
+    with pytest.raises(ValueError, match="local review"):
+        repairs.validate_paths(["src/app.py", path])
 
 
 async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):
@@ -202,7 +222,10 @@ async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):
     s.close()
 
 
-async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("validation", ["clean", "restaged", "modified", "committed", "same-tree-commit"])
+async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(
+    tmp_path, monkeypatch, validation
+):
     import subprocess
     from pathlib import Path
 
@@ -224,6 +247,14 @@ async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(tmp
     (source / "app.py").write_text("owner's unfinished edits\n")
     cfg = configuration(tmp_path / "data")
     cfg.repair.repositories[0].checks = [["python3", "-c", "from app import value; assert value == 2"]]
+    if validation not in {"clean", "same-tree-commit"}:
+        cfg.repair.repositories[0].checks.append(
+            ["python3", "-c", "from pathlib import Path; Path('app.py').write_text('value = 3')"]
+        )
+    if validation in {"restaged", "committed"}:
+        cfg.repair.repositories[0].checks.append(["git", "add", "app.py"])
+    if validation in {"committed", "same-tree-commit"}:
+        cfg.repair.repositories[0].checks.append(["git", "commit", "-m", "unexpected validation commit"])
     store = Store(cfg.data_dir)
     jobs = m.Repairs(cfg, store)
     job = jobs.enqueue(incident(store, cfg)["ref"], "owner")
@@ -266,10 +297,18 @@ async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(tmp
     monkeypatch.setattr(m, "run", command)
     await m.RepairWorker(cfg, store).execute(job)
     result = jobs.get(job["id"])
+    assert (source / "app.py").read_text() == "owner's unfinished edits\n"
+    assert git("--git-dir", str(remote), "rev-parse", "main").strip() == original_sha
+    if validation != "clean":
+        assert result["status"] == "blocked", result
+        assert publication == []
+        assert git("--git-dir", str(remote), "branch", "--list", job["branch"]).strip() == ""
+        store.close()
+        return
     assert result["status"] == "pr_open", result
     assert result["pr_url"] == "https://github.com/owner/web/pull/12"
     assert len(publication) == 1
-    assert (source / "app.py").read_text() == "owner's unfinished edits\n"
-    assert git("--git-dir", str(remote), "rev-parse", "main").strip() == original_sha
+    assert git("--git-dir", str(remote), "rev-parse", job["branch"]).strip() == result["commit_sha"]
+    assert git("--git-dir", str(remote), "show", "-s", "--format=%P", job["branch"]).strip() == original_sha
     assert git("--git-dir", str(remote), "show", job["branch"] + ":app.py") == "value = 2\n"
     store.close()

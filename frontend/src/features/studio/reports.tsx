@@ -21,6 +21,7 @@ import {
 import {
   ErrorNotice,
   Feedback,
+  RetryJob,
   ScopeLabel,
   Loading,
   Markdown,
@@ -36,6 +37,7 @@ import {
   errorMessage,
   formatTime,
   isActive,
+  jobProgress,
   WORKSPACE,
   type CreatedWork,
   type Report,
@@ -196,13 +198,19 @@ function ReportComposer({
 function ReportDetail({
   id,
   summary,
+  visible,
+  overview,
+  onRetry,
   onBack,
 }: {
   id: string;
   summary?: Report;
+  visible: boolean;
+  overview: StudioOverview;
+  onRetry: (id: string) => void;
   onBack: () => void;
 }) {
-  const query = useReport(id, summary?.updated);
+  const query = useReport(id, summary?.updated, visible);
   const cancel = useStudioAction();
   const improve = useStudioAction<CreatedWork>();
   const [improvement, setImprovement] = useState<CreatedWork | null>(null);
@@ -283,18 +291,20 @@ function ReportDetail({
           <div className="studio-report-pending">
             <Mascot pose={report.status === "queued" ? "waiting" : "glasses"} />
             <h3>
-              {report.status === "queued"
-                ? "Report is queued"
-                : "Report is being written"}
+              {overview.worker.status === "stale"
+                ? "Waiting for Studio"
+                : report.status === "queued"
+                  ? "Report is queued"
+                  : "Report is being written"}
             </h3>
             <p>
-              The saved job will run on the local worker. You can leave this
-              page and return to it.
+              {jobProgress(overview.worker, report.status)} You can leave and
+              return later.
             </p>
             <Button
               variant="outline"
               size="lg"
-              disabled={cancel.isPending}
+              disabled={cancel.isPending || cancel.isSuccess}
               onClick={() =>
                 cancel.mutate({
                   name: "job_cancel",
@@ -303,11 +313,33 @@ function ReportDetail({
               }
             >
               <Square data-icon="inline-start" />
-              {cancel.isPending ? "Cancelling…" : "Cancel job"}
+              {cancel.isPending
+                ? "Cancelling…"
+                : cancel.isSuccess
+                  ? "Checking job status…"
+                  : "Cancel job"}
             </Button>
           </div>
         ) : null}
         {report.error ? <ErrorNotice error={new Error(report.error)} /> : null}
+        {["failed", "interrupted"].includes(report.status) &&
+        !overview.sessions.some(
+          (session) =>
+            session.id === report.session_id &&
+            (session.archived || session.active_job_id),
+        ) &&
+        !overview.reports.some(
+          (other) =>
+            other.session_id === report.session_id &&
+            other.created > report.created,
+        ) ? (
+          <RetryJob
+            id={report.job_id}
+            onSaved={({ report }) => {
+              if (report) onRetry(report.id);
+            }}
+          />
+        ) : null}
         {report.content ? (
           <Markdown>{report.content}</Markdown>
         ) : query.isSuccess &&
@@ -440,14 +472,21 @@ function SavedReports({
 }
 export function ReportsPage() {
   const query = useStudio();
-  const { selected, mobileDetail, stage, select, back } =
-    useStudioSelection("report");
+  const {
+    selected,
+    mobileDetail,
+    visible,
+    stage,
+    select,
+    selectCreated,
+    back,
+  } = useStudioSelection("report");
   const data = query.data;
   return (
     <div className="studio-page">
       <PageHeading
         title="Reports"
-        action={data ? <WorkerState worker={data.worker} /> : null}
+        action={data ? <WorkerState compact worker={data.worker} /> : null}
       >
         Saved operational reports, grounded in recorded evidence.
       </PageHeading>
@@ -457,12 +496,20 @@ export function ReportsPage() {
         <ErrorNotice error={query.error} retry={() => void query.refetch()} />
       ) : data ? (
         <>
+          {query.error ? (
+            <ErrorNotice
+              error={query.error}
+              retry={() => void query.refetch()}
+            />
+          ) : null}
           <div
             ref={stage}
             className={`studio-reports-grid ${mobileDetail ? "show-detail" : ""}`}
           >
             <div className="studio-reports-sidebar">
-              <ReportComposer onCreated={(report) => select(report.id)} />
+              <ReportComposer
+                onCreated={(report) => selectCreated(report.id)}
+              />
               <SavedReports
                 data={data}
                 selectedId={selected}
@@ -473,7 +520,10 @@ export function ReportsPage() {
               {selected ? (
                 <ReportDetail
                   key={selected}
+                  visible={visible}
                   id={selected}
+                  overview={data}
+                  onRetry={selectCreated}
                   summary={data.reports.find(
                     (report) => report.id === selected,
                   )}

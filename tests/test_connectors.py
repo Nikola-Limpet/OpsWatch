@@ -44,6 +44,92 @@ async def test_http_failure_and_latency(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize(
+    ("kind", "error", "reason"),
+    [
+        ("railway", "Railway session refresh failed: HTTP 400", "saved Railway session"),
+        ("railway", "Railway CLI is signed into a different account", "different account"),
+        ("vercel", "The first argument is not a valid project name", "Vercel project"),
+    ],
+)
+async def test_provider_gap_still_checks_public_endpoint_once(tmp_path, monkeypatch, kind, error, reason):
+    from opswatch.service import complete_event_poll
+
+    target = Target(
+        id="web",
+        name="Web",
+        kind=kind,
+        project="web",
+        service="app",
+        url="https://app.example/status",
+        logs=True,
+    )
+    store = Store(str(tmp_path))
+    calls = []
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError(error + " private response text")
+
+    def health(request):
+        calls.append(str(request.url))
+        return httpx.Response(503)
+
+    monkeypatch.setattr("opswatch.connectors.run", unavailable)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(health)) as client:
+        checks, events = await Collector(Config(), store, client).collect(target)
+        assert calls == [target.url]
+        assert not events and not complete_event_poll(target, checks)
+        failure = next(c for c in checks if c.key == "collector")
+        assert failure.healthy is False and reason in failure.evidence["error"]
+        assert "private response" not in str(failure)
+        assert next(c for c in checks if c.key == "http").healthy is False
+        assert not any(c.key == "deployment" for c in checks)
+        target.headers_env = "PRIVATE_PROBE"
+        checks, _ = await Collector(Config(), store, client).collect(target)
+        assert calls == [target.url]
+        assert not any(c.key == "http" for c in checks)
+    store.close()
+
+
+async def test_failed_private_health_setup_does_not_discard_valid_deployment(tmp_path, monkeypatch):
+    async def deployment(*args, **kwargs):
+        return json.dumps({"deployments": [{"state": "READY", "uid": "ready-1"}]})
+
+    monkeypatch.setattr("opswatch.connectors.run", deployment)
+    monkeypatch.delenv("UNAVAILABLE_HEADERS", raising=False)
+    target = Target(
+        id="web",
+        name="Web",
+        kind="vercel",
+        project="web",
+        url="https://app.example",
+        headers_env="UNAVAILABLE_HEADERS",
+    )
+    store = Store(str(tmp_path))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: pytest.fail("Unexpected HTTP"))
+    ) as client:
+        checks, _ = await Collector(Config(), store, client).collect(target)
+    assert next(c for c in checks if c.key == "deployment").evidence["deployment_id"] == "ready-1"
+    assert next(c for c in checks if c.key == "http-probe").healthy is False
+    assert next(c for c in checks if c.key == "collector").healthy is True
+    store.close()
+
+
+async def test_sentry_permission_message_does_not_relay_private_cli_diagnostics(tmp_path, monkeypatch):
+    async def denied(*args, **kwargs):
+        raise RuntimeError("Sentry rejected the request: 403 Forbidden for secret-email@example.invalid")
+
+    monkeypatch.setattr("opswatch.connectors.run", denied)
+    target = Target(id="api", name="API", kind="sentry", project="app", organization="shop")
+    store = Store(str(tmp_path))
+    async with httpx.AsyncClient() as client:
+        checks, _ = await Collector(Config(), store, client).collect(target)
+    assert checks[0].healthy is False and "403" in checks[0].evidence["error"]
+    assert "Sentry" in checks[0].next_step and "secret-email" not in str(checks)
+    store.close()
+
+
 async def test_vercel_discovery_uses_verified_production_domains_across_pages(monkeypatch):
     import opswatch.connectors as module
 

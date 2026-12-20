@@ -86,7 +86,7 @@ export function useIncidentInvestigation(item: Incident, data: Snapshot) {
             }
           : previous,
       );
-      void client.invalidateQueries({ queryKey: ['studio'] });
+      void client.invalidateQueries({ queryKey: ['studio', 'overview'] });
     },
   });
   return { start, job, active, pending };

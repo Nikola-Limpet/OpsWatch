@@ -14,6 +14,11 @@ import {
   type UseQueryResult,
 } from '@tanstack/react-query';
 import { Bot, ArrowLeft, Wrench, ChevronRight, Search } from 'lucide-react';
+import {
+  PullRequestLink,
+  RepairOutcome,
+  originalEvidence,
+} from './repair-outcome';
 import { action, request, useSnapshot } from '../../api';
 import {
   age,
@@ -22,6 +27,7 @@ import {
   External,
   incidentState,
   jobPresentation,
+  latestRepairs,
   number,
   RepairProgress,
   timestamp,
@@ -78,18 +84,6 @@ function groupsFor(items: Incident[], data: Snapshot): IncidentGroup[] {
     return rank(a) - rank(b) || b.items[0].updated - a.items[0].updated;
   });
 }
-function originalEvidence(item: Incident) {
-  const evidence = { ...item.evidence };
-  delete evidence.recovery;
-  return (
-    Object.keys(evidence).length > 0 &&
-    !(
-      Object.keys(evidence).length === 1 &&
-      Object.hasOwn(evidence, 'quiet_seconds')
-    )
-  );
-}
-
 function ScrollRegion({
   label,
   className,
@@ -160,12 +154,10 @@ export function IncidentsPage({
       setMobileDetail(false);
     }
   }, [initialRef]);
-  const latestJobs = useMemo(() => {
-    const latest = new Map<string, Repair>();
-    for (const job of data?.repairs || [])
-      if (!latest.has(job.incident)) latest.set(job.incident, job);
-    return latest;
-  }, [data?.repairs]);
+  const latestJobs = useMemo(
+    () => latestRepairs(data?.repairs ?? []),
+    [data?.repairs],
+  );
   const services = useMemo(
     () =>
       new Map((data?.services || []).map((service) => [service.id, service])),
@@ -637,9 +629,7 @@ function IncidentDetail({
             {investigation.job ? (
               <InvestigationLink job={investigation.job} />
             ) : null}
-            {repair.job?.pr_url ? (
-              <External href={repair.job.pr_url}>Review PR</External>
-            ) : null}
+            {repair.job ? <PullRequestLink job={repair.job} /> : null}
           </div>
           {repair.available ? (
             <p className="action-note">
@@ -728,6 +718,10 @@ function IncidentDetail({
               <h3>Repair activity</h3>
               <Badge status={repair.status.tone} label={repair.status.label} />
             </div>
+            <RepairOutcome
+              job={repair.job}
+              incident={repair.eligible ? item : undefined}
+            />
             <RepairProgress job={repair.job} />
           </section>
         ) : null}
@@ -856,14 +850,6 @@ function repairReadiness(
   return { allowed: true, reason: null };
 }
 
-function repairMessage(job: Repair, label: string) {
-  const covered = job.superseded_by
-    ? `Covered by ${job.superseded_by}. Original attempt: `
-    : '';
-  const summary = job.summary || 'The worker will record its progress here.';
-  return `${job.id} · ${label}. ${covered}${summary}`;
-}
-
 function useRepair(
   item: Incident,
   data: Snapshot,
@@ -872,13 +858,31 @@ function useRepair(
   hasEvidence: boolean,
 ) {
   const client = useQueryClient();
-  const job = data.repairs.find((candidate) => candidate.incident === item.ref);
+  const attempts = data.repairs.filter(
+    (candidate) => candidate.incident === item.ref,
+  );
+  const job = latestRepairs(attempts).get(item.ref);
   const status = jobPresentation(job);
   const fresh = !failed && data.monitor.status === 'running';
   const readiness = repairReadiness(item, fresh, hasEvidence, investigating);
-  const available =
+  // Retained incident links can outlive the current, actionable snapshot.
+  const eligible =
     readiness.allowed &&
-    (!job || ['blocked', 'cancelled'].includes(job.status));
+    data.incidents.some((current) => current.ref === item.ref);
+  const available =
+    eligible &&
+    attempts.every(
+      (attempt) =>
+        ['blocked', 'cancelled'].includes(attempt.status) &&
+        attempt.reviewable !== false &&
+        !attempt.legacy_destination &&
+        attempt.blocked_phase !== 'publishing' &&
+        !attempt.pr_url &&
+        !attempt.retried_by &&
+        !attempt.superseded_by &&
+        !attempt.retry_of &&
+        !attempt.prior_pr,
+    );
   const mutationKey = ['incident-work', item.ref, 'repair'];
   const pending = useIsMutating({ mutationKey }) > 0;
   const mutation = useMutation({
@@ -902,6 +906,6 @@ function useRepair(
       );
     },
   });
-  const message = job ? repairMessage(job, status.label) : readiness.reason;
-  return { job, status, available, mutation, message, pending };
+  const message = job ? job.id : readiness.reason;
+  return { job, status, eligible, available, mutation, message, pending };
 }

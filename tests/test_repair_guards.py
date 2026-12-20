@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -6,7 +8,7 @@ import pytest
 
 from opswatch.cli import execute, parser
 from opswatch.config import Config
-from opswatch.repairs import Repairs, RepairWorker
+from opswatch.repairs import Repairs, RepairWorker, reviewable_outcome
 from opswatch.selection import set_selection
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -57,7 +59,7 @@ def worker(tmp_path):
     store.close()
 
 
-async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None):
+async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None, view_pr=None):
     calls = []
 
     async def command(argv, **kwargs):
@@ -66,6 +68,8 @@ async def run_job(worker, monkeypatch, job, during=None, change=None, observe=No
             observe(argv, kwargs)
         if during in argv:
             change()
+        if view_pr and argv[:3] == ["gh", "pr", "view"]:
+            return await view_pr(argv, **kwargs)
         if argv[:3] == ["gh", "repo", "view"]:
             return json.dumps({"nameWithOwner": argv[3], "viewerPermission": "WRITE"})
         if argv[0] == "codex":
@@ -82,7 +86,8 @@ async def run_job(worker, monkeypatch, job, during=None, change=None, observe=No
         if "diff" in argv and "--name-only" in argv and "--cached" in argv:
             return "app.py\0"
         if argv[:3] == ["gh", "pr", "create"]:
-            return f"https://github.com/{argv[argv.index('--repo') + 1]}/pull/1"
+            number = int(job["id"][3:]) if view_pr else 1
+            return f"https://github.com/{argv[argv.index('--repo') + 1]}/pull/{number}"
         return ""
 
     monkeypatch.setattr("opswatch.repairs.run", command)
@@ -94,6 +99,102 @@ def resolve(worker):
     recovery = Observation("web", "error", "application error", True, "Recovered")
     for _ in range(worker.config.recoveries_before_alert):
         worker.store.observe(recovery, worker.config)
+
+
+@pytest.mark.parametrize(
+    ("prior", "current", "healthy", "allowed"),
+    [
+        (None, None, True, False),
+        ("one", "one", True, False),
+        ("one", "two", True, True),
+        ("one", "two", None, False),
+        ("one", "two", False, False),
+    ],
+)
+def test_new_incident_cannot_repeat_a_repair_without_a_changed_deployment(
+    worker, prior, current, healthy, allowed
+):
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+
+    def deploy(value, serving):
+        worker.store.observe(
+            Observation("web", "deployment", "deployment", serving, "Deploy", {"deployment_id": value}),
+            worker.config,
+        )
+
+    deploy(prior, True)
+    first = worker.jobs.enqueue_automatic()[0]
+    worker.jobs.update(first["id"], "blocked")
+    resolve(worker)
+    event = Observation(
+        "web",
+        "error",
+        "application error",
+        False,
+        "Failure",
+        {"message": "TypeError: unexpected value in app.py:95"},
+        immediate=True,
+    )
+    worker.store.observe(event, worker.config, time.time() - 180)
+    worker.store.observe(event, worker.config)
+    deploy(current, healthy)
+    item = next(i for i in worker.store.incidents() if i["key"] == "error")
+    assert item["ref"] != first["incident"]
+    assert bool(worker.jobs.enqueue_automatic()) is allowed
+    if not allowed:
+        assert worker.jobs.enqueue(item["ref"], "owner")["requested_by"] == "owner"
+
+
+def test_quiet_only_legacy_record_cannot_queue_a_repair(worker):
+    from opswatch.dashboard import repair_capability
+
+    with worker.store.db as db:
+        db.execute("UPDATE incidents SET evidence=?", (json.dumps({"quiet_seconds": 600}),))
+    item = worker.store.incident("OW-0001")
+    capability = repair_capability(item, worker.config)
+    assert not capability["available"]
+    assert "evidence" in capability["reason"]
+    with pytest.raises(ValueError, match="evidence"):
+        worker.jobs.enqueue("OW-0001", "owner")
+
+
+def test_repair_pins_only_relevant_checks_and_excludes_target_secrets(worker):
+    target = worker.config.targets[0]
+    target.headers_env = "HEADER_CREDENTIAL_NAME"
+    target.url = "https://example.com/check?private=hidden"
+    worker.store.observe(
+        Observation(
+            "web",
+            "http",
+            "availability",
+            True,
+            "Reachable",
+            {
+                "http_status": 200,
+                "url": target.url,
+                "headers": {"secret": "hidden"},
+            },
+        ),
+        worker.config,
+    )
+    context = worker.jobs.enqueue_automatic()[0]["context"]
+    assert context["target"]["url"] == "https://example.com"
+    assert context["checks"][0]["evidence"] == {"http_status": 200}
+    assert "hidden" not in str(context) and "HEADER_CREDENTIAL_NAME" not in str(context)
+
+
+async def test_publishing_supersedes_only_blocked_attempts_for_this_incident(worker, monkeypatch):
+    old = worker.jobs.enqueue("OW-0001", "owner")
+    worker.jobs.update(old["id"], "blocked", error="Test failed")
+    other = worker.jobs.enqueue("OW-0001", "owner", "api")
+    worker.jobs.update(other["id"], "blocked")
+    current = worker.jobs.enqueue("OW-0001", "owner")
+    result, _ = await run_job(worker, monkeypatch, worker.jobs.claim())
+    previous = worker.jobs.get(old["id"])
+    assert result["status"] == "pr_open"
+    assert previous["status"] == "superseded" and previous["superseded_by"] == current["id"]
+    assert previous["error"] == "Test failed" and previous["pr_url"] == result["pr_url"]
+    assert worker.jobs.get(other["id"])["status"] == "blocked"
 
 
 @pytest.mark.parametrize("during", ["clone", "setup", "codex", "lint", "test", "update-ref"])
@@ -447,3 +548,531 @@ async def test_local_cancel_cannot_undo_publication_or_target_an_incident(worker
         with pytest.raises(ValueError, match=message):
             await execute(args, worker.config, worker.store)
     assert worker.jobs.get(job["id"])["status"] == "publishing"
+
+
+async def test_reviewed_retry_is_explicit_atomic_and_preserves_policy(worker):
+    jobs = worker.jobs
+    original = jobs.enqueue_automatic()[0]
+    ref = original["id"]
+    jobs.claim()
+    jobs.update(ref, "coding", worktree="/retained")
+    jobs.recover_interrupted()
+    assert jobs.enqueue_automatic() == []
+    assert jobs.enqueue(original["incident"], "owner")["id"] == ref
+    with pytest.raises(SystemExit):
+        parser().parse_args(["retry-repair", ref])
+    args = parser().parse_args(["retry-repair", ref.lower(), "--reviewed"])
+    await execute(args, worker.config, worker.store)
+    retry, interrupted = jobs.list()
+    assert interrupted["worktree"] == "/retained"
+    assert interrupted["status"] == "interrupted"
+    assert interrupted["interrupted_phase"] == "coding"
+    assert retry["retry_of"] == ref
+    assert retry["reviewed_by"] == "local-cli"
+    assert retry["branch"] != original["branch"]
+    assert retry["status"] == "queued"
+    with pytest.raises(ValueError, match=retry["id"]):
+        await worker.retry_reviewed(ref)
+    worker.config.repair.auto_fix = False
+    assert jobs.claim() is None
+    assert jobs.get(retry["id"])["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("status", ["publishing", "pr_open", "merged", "interrupted"])
+async def test_reviewed_retry_refuses_publication_and_legacy_ambiguity(worker, status):
+    jobs = worker.jobs
+    ref = jobs.enqueue_automatic()[0]["id"]
+    jobs.update(ref, status)
+    jobs.recover_interrupted()
+    with pytest.raises(ValueError, match="GitHub"):
+        await worker.retry_reviewed(ref)
+    assert len(jobs.list()) == 1
+
+
+async def test_reviewed_retry_respects_budget_mapping_and_incident_recovery(worker):
+    jobs = worker.jobs
+    ref = jobs.enqueue("OW-0001", "owner")["id"]
+    jobs.claim()
+    jobs.recover_interrupted()
+    worker.config.repair.max_per_day = 1
+    with pytest.raises(ValueError, match="Daily"):
+        await worker.retry_reviewed(ref)
+    worker.config.repair.max_per_day = 4
+    worker.config.targets[0].repair_repo = "api"
+    with pytest.raises(ValueError, match="mapping"):
+        await worker.retry_reviewed(ref)
+    worker.config.targets[0].repair_repo = "web"
+    retry = await worker.retry_reviewed(ref)
+    with worker.store.db as db:
+        db.execute("UPDATE incidents SET status='resolved'")
+    assert jobs.claim() is None
+    assert jobs.get(retry["id"])["status"] == "cancelled"
+
+
+@pytest.fixture
+async def stop_worker(monkeypatch):
+    stop = None
+    polls = 0
+
+    def capture_stop(sig, callback):
+        nonlocal stop
+        stop = callback
+
+    async def tick(waiter, timeout):
+        nonlocal polls
+        waiter.close()
+        polls += 1
+        assert polls < 12
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", capture_stop)
+    monkeypatch.setattr(asyncio, "wait_for", tick)
+    return lambda: stop()
+
+
+async def test_non_lock_heartbeat_fault_propagates(worker, monkeypatch, stop_worker):
+    def fail(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(worker.store, "set", fail)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        await worker.serve()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_outcome_write_settles_before_next_claim(worker, monkeypatch, cancel, stop_worker):
+    ref = worker.jobs.enqueue_automatic()[0]["id"]
+    original_update = worker.jobs.update
+    original_claim = worker.jobs.claim
+    claimed = False
+
+    def fail_outcome(ref, state, **values):
+        if state == "blocked":
+            raise sqlite3.OperationalError("disk I/O error")
+        original_update(ref, state, **values)
+
+    async def fail_build(job):
+        worker.jobs.update(ref, "coding")
+        if cancel:
+            worker.jobs.cancel(ref)
+        raise ValueError("failed checks")
+
+    def claim():
+        nonlocal claimed
+        if claimed:
+            assert worker.jobs.get(ref)["status"] == ("cancelled" if cancel else "interrupted")
+            stop_worker()
+        claimed = True
+        return original_claim()
+
+    original_settle = worker.jobs.settle_interrupted
+    attempts = 0
+
+    def settle(job_ref):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = sqlite3.OperationalError("database busy")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        original_settle(job_ref)
+
+    monkeypatch.setattr(worker.jobs, "settle_interrupted", settle)
+    monkeypatch.setattr(worker.jobs, "update", fail_outcome)
+    monkeypatch.setattr(worker.jobs, "claim", claim)
+    monkeypatch.setattr(worker, "build", fail_build)
+    await worker.serve()
+    assert attempts == 2
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED])
+async def test_locked_heartbeat_does_not_interrupt_build(worker, monkeypatch, code, stop_worker):
+    ref = worker.jobs.enqueue_automatic()[0]["id"]
+    beats = 0
+    ready = asyncio.Event()
+
+    def heartbeat(key, now):
+        nonlocal beats
+        beats += 1
+        if beats == 2:
+            error = sqlite3.OperationalError("database busy")
+            error.sqlite_errorcode = code
+            raise error
+        if beats == 3:
+            ready.set()
+        if beats == 4:
+            stop_worker()
+
+    async def build(job):
+        worker.jobs.update(ref, "coding")
+        await ready.wait()
+        worker.jobs.update(ref, "blocked", summary="No code change")
+
+    monkeypatch.setattr(worker.store, "set", heartbeat)
+    monkeypatch.setattr(worker, "build", build)
+    await worker.serve()
+    assert beats == 4
+    assert worker.jobs.get(ref)["status"] == "blocked"
+
+
+@pytest.fixture
+def saved_pr(worker, monkeypatch):
+    job = worker.jobs.enqueue_automatic()[0]
+    url = "https://github.com/owner/web/pull/42"
+    worker.jobs.update(job["id"], "pr_open", pr_url=url)
+    response = {
+        "url": url,
+        "state": "CLOSED",
+        "mergedAt": None,
+        "isCrossRepository": False,
+        "headRefName": job["branch"],
+        "baseRefName": "main",
+    }
+    calls = []
+
+    async def read_only(argv, **kwargs):
+        calls.append(argv)
+        assert argv[:7] == ["gh", "pr", "view", url, "--repo", "owner/web", "--json"]
+        assert kwargs["timeout"] <= 10
+        return json.dumps(response)
+
+    monkeypatch.setattr("opswatch.repairs.run", read_only)
+    return job["id"], response, calls
+
+
+@pytest.mark.parametrize("merged", [False, True])
+async def test_reconcile_pr_keeps_dedup_and_tracks_reopening(worker, saved_pr, merged):
+    ref, response, calls = saved_pr
+    if merged:
+        response.update(state="MERGED", mergedAt="2026-12-20T10:00:00Z")
+    await worker.reconcile_pr()
+    assert worker.jobs.get(ref)["status"] == ("merged" if merged else "closed")
+    assert worker.jobs.enqueue("OW-0001", "owner")["id"] == ref
+    assert worker.jobs.enqueue_automatic() == []
+    assert len(calls) == 1
+    response.update(state="OPEN", mergedAt=None)
+    await worker.reconcile_pr()
+    assert worker.jobs.get(ref)["status"] == ("merged" if merged else "pr_open")
+    assert len(calls) == (1 if merged else 2)
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+async def test_legacy_pr_tracking_is_read_only_and_still_requires_the_original_mapping(
+    worker, saved_pr, mapped
+):
+    ref, _, calls = saved_pr
+    with worker.store.db as db:
+        db.execute("UPDATE repair_jobs SET payload=json_remove(payload,'$.destination','$.uses_mapping')")
+    if not mapped:
+        worker.config.targets[0].repair_repo = "api"
+    await worker.reconcile_pr()
+    assert bool(calls) == mapped
+    assert worker.jobs.get(ref)["status"] == ("closed" if mapped else "pr_open")
+    with pytest.raises(ValueError, match="destination|Open or merged"):
+        await worker.retry_reviewed(ref)
+    assert len(worker.jobs.list()) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"url": "https://github.com/owner/web/pull/41"},
+        {"headRefName": "other"},
+        {"baseRefName": "other"},
+        {"isCrossRepository": True},
+        {"state": "MERGED"},
+        {"mergedAt": "2026-12-20T10:00:00Z"},
+        {"state": "UNKNOWN"},
+    ],
+)
+async def test_reconciliation_ignores_unverified_github_results(worker, saved_pr, change):
+    ref, response, _ = saved_pr
+    response.update(change)
+    await worker.reconcile_pr()
+    assert worker.jobs.get(ref)["status"] == "pr_open"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pr_url": "https://github.com/owner/web/pull/1?foo=2"},
+        {"pr_url": "https://github.com/owner/api/pull/1"},
+        {"pr_url": "https://example.com/owner/web/pull/1"},
+        {"destination": ["owner/api", "main"]},
+        {"branch": "main"},
+    ],
+)
+async def test_reconciliation_never_uses_untrusted_destination(worker, saved_pr, change):
+    ref, _, calls = saved_pr
+    worker.jobs.update(ref, "pr_open", **change)
+    await worker.reconcile_pr()
+    assert not calls
+
+
+async def test_closed_retry_refuses_reopening_or_unavailable_github(worker, saved_pr, monkeypatch, caplog):
+    ref, response, _ = saved_pr
+    await worker.reconcile_pr()
+    response["state"] = "OPEN"
+    with pytest.raises(ValueError, match="closed and unmerged"):
+        await worker.retry_reviewed(ref)
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("private response")
+
+    monkeypatch.setattr("opswatch.repairs.run", fail)
+    await worker.reconcile_pr()
+    with pytest.raises(ValueError, match="closed and unmerged"):
+        await worker.retry_reviewed(ref)
+    assert "private response" not in caplog.text
+    assert len(worker.jobs.list()) == 1
+    assert worker.jobs.get(ref)["status"] == "closed"
+
+
+@pytest.mark.parametrize("reopen", ["before_push", "after_push", "never"])
+async def test_closed_retry_rechecks_before_each_publication_step(worker, saved_pr, monkeypatch, reopen):
+    ref, _, calls = saved_pr
+    await worker.reconcile_pr()
+    retry = await worker.retry_reviewed(ref)
+    assert retry["prior_pr"] == ref
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match=retry["id"]):
+        await worker.retry_reviewed(ref)
+    checks = []
+
+    async def status(job):
+        assert job["id"] == ref
+        phase = "after_push" if checks else "before_push"
+        checks.append(phase)
+        return "pr_open" if reopen == phase else "closed"
+
+    monkeypatch.setattr(worker, "_remote_pr_status", status)
+    result, commands = await run_job(worker, monkeypatch, worker.jobs.claim())
+    assert any("push" in command for command in commands) == (reopen != "before_push")
+    assert any("create" in command for command in commands) == (reopen == "never")
+    assert (
+        result["status"]
+        == {
+            "before_push": "blocked",
+            "after_push": "interrupted",
+            "never": "pr_open",
+        }[reopen]
+    )
+
+
+@pytest.fixture
+async def closed_chain(worker, saved_pr, monkeypatch):
+    first, response, _ = saved_pr
+    await worker.reconcile_pr()
+    retry = await worker.retry_reviewed(first)
+    second = retry["id"]
+    remote = {first: response.copy()}
+    reads = []
+
+    async def view(argv, **kwargs):
+        assert argv[:3] == ["gh", "pr", "view"]
+        ref = next(ref for ref, pr in remote.items() if pr["url"] == argv[3])
+        reads.append(ref)
+        return json.dumps(remote[ref])
+
+    published, _ = await run_job(worker, monkeypatch, worker.jobs.claim(), view_pr=view)
+    assert published["status"] == "pr_open"
+    remote[second] = dict(response, url=published["pr_url"], headRefName=retry["branch"])
+    with pytest.raises(ValueError, match="Open or merged"):
+        await worker.retry_reviewed(second)
+    with pytest.raises(ValueError, match=second):
+        await worker.retry_reviewed(first)
+    monkeypatch.setattr("opswatch.repairs.run", view)
+    await worker.reconcile_pr()
+    assert worker.jobs.get(second)["status"] == "closed"
+    assert worker.jobs.get(first)["retried_by"] == second
+    assert worker.jobs.enqueue_automatic() == []
+    assert worker.jobs.enqueue("OW-0001", "owner")["id"] == second
+    reads.clear()
+    return first, second, remote, reads, view
+
+
+@pytest.mark.parametrize("reopen", ["request", "before_push", "after_push", "never", "unreadable"])
+async def test_latest_closed_retry_revalidates_entire_chain(worker, monkeypatch, closed_chain, reopen):
+    first, second, remote, reads, view = closed_chain
+    if reopen in {"request", "unreadable"}:
+        remote[first]["state"] = "OPEN" if reopen == "request" else "UNKNOWN"
+        with pytest.raises(ValueError, match="closed and unmerged"):
+            await worker.retry_reviewed(second)
+        assert len(worker.jobs.list()) == 2
+        return
+    retry = await worker.retry_reviewed(second)
+    assert retry["retry_of"] == retry["prior_pr"] == second
+    assert reads == [first, second]
+
+    def observe(argv, kwargs):
+        if (reopen == "before_push" and "commit-tree" in argv) or (reopen == "after_push" and "push" in argv):
+            remote[first]["state"] = "OPEN"
+
+    result, commands = await run_job(worker, monkeypatch, worker.jobs.claim(), observe=observe, view_pr=view)
+    assert any("push" in cmd for cmd in commands) == (reopen != "before_push")
+    assert any("create" in cmd for cmd in commands) == (reopen == "never")
+    if reopen == "never":
+        assert reads == [first, second] * 3
+        assert result["status"] == "pr_open"
+    else:
+        assert result["status"] == ("interrupted" if reopen == "after_push" else "blocked")
+
+
+@pytest.mark.parametrize("bad_link", ["retry_of", "retried_by", "prior_pr", "destination"])
+async def test_invalid_chain_refused_before_remote_reads(worker, closed_chain, bad_link):
+    first, second, _, reads, _ = closed_chain
+    if bad_link == "retried_by":
+        worker.jobs.update(first, "closed", retried_by=first)
+    else:
+        worker.jobs.update(second, "closed", **{bad_link: second})
+    with pytest.raises(ValueError, match="history"):
+        await worker.retry_reviewed(second)
+    assert reads == []
+    assert len(worker.jobs.list()) == 2
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_review_link_does_not_change_prior_notification(worker, saved_pr, delivered):
+    first, _, _ = saved_pr
+    await worker.reconcile_pr()
+    sent = []
+
+    class Bot:
+        async def send(self, message, markup):
+            sent.append(message)
+
+    if delivered:
+        await worker.notify_pending(Bot())
+    before = worker.jobs.get(first)
+    await worker.retry_reviewed(first)
+    after = worker.jobs.get(first)
+    assert (after["updated"], after["notified"]) == (before["updated"], before["notified"])
+    await worker.notify_pending(Bot())
+    assert sum(first in message for message in sent) == 1
+
+
+async def test_chain_change_during_last_remote_read_prevents_push(worker, monkeypatch, closed_chain):
+    first, second, _, _, view = closed_chain
+    await worker.retry_reviewed(second)
+
+    async def changed(argv, **kwargs):
+        result = await view(argv, **kwargs)
+        if argv[3] == worker.jobs.get(second)["pr_url"]:
+            worker.jobs.update(first, "closed", pr_url="https://github.com/owner/web/pull/900")
+        return result
+
+    result, commands = await run_job(worker, monkeypatch, worker.jobs.claim(), view_pr=changed)
+    assert result["status"] == "blocked"
+    assert not any("push" in cmd or "create" in cmd for cmd in commands)
+
+
+async def test_interrupted_retry_retains_every_predecessor(worker, closed_chain):
+    first, second, _, reads, _ = closed_chain
+    retry = await worker.retry_reviewed(second)
+    worker.jobs.claim()
+    worker.jobs.recover_interrupted()
+    reads.clear()
+    reviewed = await worker.retry_reviewed(retry["id"])
+    assert reviewed["retry_of"] == retry["id"]
+    assert reviewed["prior_pr"] == second
+    assert reads == [first, second]
+
+
+@pytest.mark.parametrize("start", ["closed", "interrupted"])
+@pytest.mark.parametrize("ending", ["blocked", "validation", "owner_cancelled", "disabled"])
+async def test_failed_reviewed_retries_allow_only_latest_owner_review(worker, monkeypatch, start, ending):
+    jobs = worker.jobs
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    reads = []
+
+    async def status(job):
+        reads.append(job["id"])
+        return "closed"
+
+    monkeypatch.setattr(worker, "_remote_pr_status", status)
+    if start == "closed":
+        jobs.update(first, "closed", pr_url="https://github.com/owner/web/pull/42")
+    else:
+        jobs.claim()
+        jobs.recover_interrupted()
+    previous = first
+    for _ in range(2):
+        retry = await worker.retry_reviewed(previous)
+        ref = retry["id"]
+        assert jobs.enqueue("OW-0001", "owner")["id"] == ref
+        assert retry["retry_of"] == previous
+        if ending == "owner_cancelled":
+            jobs.cancel(ref)
+        elif ending == "disabled":
+            worker.config.targets[0].enabled = False
+            assert jobs.claim() is None
+            worker.config.targets[0].enabled = True
+        else:
+            jobs.claim()
+            if ending == "validation":
+                jobs.update(ref, "validating")
+            jobs.update(ref, "blocked", error="Required checks failed")
+        assert jobs.get(ref)["status"] == ("blocked" if ending in {"blocked", "validation"} else "cancelled")
+        assert not reviewable_outcome(jobs.get(previous))
+        assert reviewable_outcome(jobs.get(ref))
+        with pytest.raises(ValueError, match=ref):
+            await worker.retry_reviewed(previous)
+        with pytest.raises(ValueError, match="Review the latest repair locally before retrying"):
+            jobs.enqueue("OW-0001", "owner")
+        assert jobs.enqueue_automatic() == []
+        previous = ref
+
+    latest = await worker.retry_reviewed(previous)
+    result, commands = await run_job(worker, monkeypatch, jobs.claim())
+    assert result["id"] == latest["id"] and result["status"] == "pr_open"
+    assert any("push" in command for command in commands)
+    assert reads == ([first] * 5 if start == "closed" else [])
+    assert jobs.enqueue("OW-0001", "owner")["id"] == latest["id"]
+    # Earlier blocked links can now be superseded aliases of the newly published PR.
+    jobs.update(latest["id"], "closed")
+    with pytest.raises(ValueError, match="Daily"):
+        await worker.retry_reviewed(latest["id"])
+    worker.config.repair.max_per_day = 5
+    assert (await worker.retry_reviewed(latest["id"]))["prior_pr"] == latest["id"]
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+async def test_failed_reviewed_retry_cannot_bypass_reopened_or_unverified_pr(worker, saved_pr, ending):
+    first, response, _ = saved_pr
+    await worker.reconcile_pr()
+    second = await worker.retry_reviewed(first)
+    worker.jobs.update(second["id"], ending)
+    for state in ("OPEN", "MERGED", "UNKNOWN"):
+        response["state"] = state
+        with pytest.raises(ValueError, match="closed and unmerged"):
+            await worker.retry_reviewed(second["id"])
+    assert len(worker.jobs.list()) == 2
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+@pytest.mark.parametrize("field", ["commit_sha", "pr_url", "changed_files"])
+async def test_uncertain_failure_never_permits_manual_or_automatic_queue(worker, ending, field):
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    jobs = worker.jobs
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    jobs.update(first, ending, **{field: ["file.py"] if field == "changed_files" else "uncertain"})
+    assert not reviewable_outcome(jobs.get(first))
+    with pytest.raises(ValueError, match="Publication"):
+        await worker.retry_reviewed(first)
+    with pytest.raises(ValueError, match="locally"):
+        jobs.enqueue("OW-0001", "owner")
+    assert jobs.enqueue_automatic() == []
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+async def test_standalone_failed_attempt_allows_manual_fix_or_reviewed_retry(worker, ending):
+    jobs = worker.jobs
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    jobs.update(first, ending)
+    second = jobs.enqueue("OW-0001", "owner")
+    assert second["id"] != first
+    jobs.update(second["id"], ending)
+    retry = await worker.retry_reviewed(second["id"])
+    assert retry["retry_of"] == second["id"]
+    assert jobs.claim()["id"] == retry["id"]

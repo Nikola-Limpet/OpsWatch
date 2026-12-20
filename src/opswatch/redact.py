@@ -72,6 +72,14 @@ def _redact_fields(text: str) -> str:
     return "".join(parts)
 
 
+_INVALID_DISPLAY = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def display_text(text: str) -> str:
+    """Keep recorded text representable as UTF-8 and in Postgres JSONB."""
+    return _INVALID_DISPLAY.sub("\ufffd", text)
+
+
 def redact_text(text: str, limit: int = 2000) -> str:
     for key, value in os.environ.items():
         if key != "PWD" and len(value) >= 8 and SECRET_KEY.search(key):
@@ -80,7 +88,7 @@ def redact_text(text: str, limit: int = 2000) -> str:
     text = _redact_fields(text)
     for pattern, replacement in PATTERNS:
         text = pattern.sub(replacement, text)
-    return text[:limit]
+    return display_text(text[:limit])
 
 
 def sanitize(value: Any, depth: int = 0) -> Any:
@@ -88,7 +96,7 @@ def sanitize(value: Any, depth: int = 0) -> Any:
         return "[truncated]"
     if isinstance(value, dict):
         return {
-            str(k): "[redacted]" if SECRET_KEY.search(str(k)) else sanitize(v, depth + 1)
+            display_text(str(k)): "[redacted]" if SECRET_KEY.search(str(k)) else sanitize(v, depth + 1)
             for k, v in list(value.items())[:30]
         }
     if isinstance(value, list):

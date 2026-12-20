@@ -144,6 +144,27 @@ it.each([
   expect(submissions).toBe(1);
 });
 
+it('waits for a leased action and announces a late receipt without submitting twice', async () => {
+  useTransportTimers();
+  const late = vi.fn();
+  window.addEventListener('opswatch:late-confirmation', late, { once: true });
+  let submits = 0;
+  let polls = 0;
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path === '/api/studio/actions') {
+      submits++;
+      return Response.json({ command_id: 'delayed' });
+    }
+    if (polls++ === 0) return Response.json({ state: 'expired', awaiting_result: true });
+    return Response.json({ state: 'done', late: true, result: { saved: true } });
+  });
+  const saved = action('/api/studio/actions', { action: 'report_create', payload: {} });
+  await Promise.all([expect(saved).resolves.toEqual({ saved: true }), vi.advanceTimersByTimeAsync(3_000)]);
+  expect(late).toHaveBeenCalledOnce();
+  expect(submits).toBe(1);
+  expect(polls).toBe(2);
+});
+
 it('reuses the saved Studio submission UUID and body after its response is lost', async () => {
   useTransportTimers();
   const saved = new Map<string, string>();
@@ -280,4 +301,29 @@ it('bounds initial Studio submission retries without minting another UUID', asyn
   expect(finished).toBeGreaterThanOrEqual(120_000);
   expect(finished).toBeLessThanOrEqual(130_000);
   expect(ids.size).toBe(1);
+});
+
+it('limits a saved conversation read to one minute without resubmitting', async () => {
+  useTransportTimers();
+  const fetcher = vi.fn(async (path: string) => new Response(JSON.stringify(
+    path === '/api/studio/actions' ? { command_id: 'read' } : { state: 'running' },
+  )));
+  vi.stubGlobal('fetch', fetcher);
+  const result = action('/api/studio/actions', { action: 'session_read', payload: {} });
+  const assertion = expect(result).rejects.toThrow(/within a minute.*try this read again/i);
+  await Promise.all([assertion, vi.advanceTimersByTimeAsync(60_000)]);
+  expect(fetcher.mock.calls.filter(([path]) => path === '/api/studio/actions')).toHaveLength(1);
+});
+
+it('stops polling a discarded read when the selection changes', async () => {
+  useTransportTimers();
+  const fetcher = vi.fn(async () => new Response('{"command_id":"read"}'));
+  vi.stubGlobal('fetch', fetcher);
+  const controller = new AbortController();
+  const result = action('/api/studio/actions', { action: 'report_read', payload: {} }, controller.signal);
+  await vi.advanceTimersByTimeAsync(100);
+  const assertion = expect(result).rejects.toMatchObject({ name: 'AbortError' });
+  controller.abort();
+  await Promise.all([assertion, vi.advanceTimersByTimeAsync(3000)]);
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });

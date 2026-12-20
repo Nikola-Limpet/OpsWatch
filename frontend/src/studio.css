@@ -95,14 +95,35 @@
 }
 .studio-worker,
 .studio-worker-label,
-.studio-worker-counts {
+.studio-worker-compact summary {
   display: inline-flex;
   align-items: center;
   gap: 4px 10px;
 }
 .studio-worker,
-.studio-worker-counts {
+.studio-worker-compact summary {
   flex-wrap: wrap;
+}
+.studio-worker-compact {
+  display: block;
+  min-width: 0;
+}
+.studio-worker-compact summary {
+  min-height: 44px;
+  list-style: none;
+  cursor: pointer;
+}
+.studio-worker-compact summary::-webkit-details-marker {
+  display: none;
+}
+.studio-worker-compact[open] summary svg {
+  transform: rotate(180deg);
+}
+.studio-worker-compact > div {
+  display: grid;
+  gap: 4px;
+  max-width: 28rem;
+  padding-bottom: 8px;
 }
 .studio-toolbar > .studio-worker {
   margin-left: auto;
@@ -955,29 +976,51 @@
   font-size: 12px;
 }
 .studio-workflow-intro {
-  padding: 0 0 24px;
+  padding: 16px 20px;
+  margin-bottom: 20px;
+  gap: 14px;
 }
-.studio-workflow-ribbon {
+.studio-workflow-intro [data-slot="tabs-list"] {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  height: auto;
+  width: min(100%, 660px);
+}
+.studio-workflow-intro [data-slot="tabs-trigger"] {
+  min-height: 34px;
+}
+.studio-workflow-intro [data-slot="tabs-content"]:not([hidden]) {
   display: flex;
   align-items: center;
-  gap: 0;
-  padding: 0;
-  margin: 0 0 10px;
-  list-style: none;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
 }
-.studio-workflow-ribbon li {
-  font-size: 12px;
-  text-transform: capitalize;
-  color: var(--foreground);
-}
-.studio-workflow-ribbon li + li::before {
-  content: "›";
-  color: var(--subtle);
-  padding: 0 12px;
-}
-.studio-workflow-intro > p {
+.studio-workflow-intro .studio-section-heading {
   max-width: 90ch;
+  padding: 0;
+  border-bottom: 0;
+}
+@media (max-width: 759px), (pointer: coarse) {
+  .studio-workflow-intro [data-slot="tabs-trigger"] {
+    min-height: 44px;
+  }
+}
+@media (max-width: 759px) {
+  .studio-workflow-intro {
+    padding: 12px;
+  }
+  .studio-workflow-intro [data-slot="tabs-list"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .studio-workflow-intro [data-slot="tabs-content"]:not([hidden]) {
+    align-items: start;
+    flex-direction: column;
+  }
+}
+@media (max-width: 360px) {
+  .studio-workflow-intro [data-slot="tabs-list"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .studio-workflow-grid {
   display: grid;
@@ -1012,6 +1055,14 @@
 .studio-problem-filter {
   margin-top: 16px;
   width: min(100%, 240px);
+}
+.studio-problem-filter [data-slot="field-label"] {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.studio-problem-filter [data-slot="native-select-wrapper"] {
+  min-width: 0;
+  flex: 1;
 }
 .studio-problem-workspace {
   display: grid;
@@ -1552,4 +1603,18 @@
 }
 .studio-input-omissions li + li {
   margin-top: 3px;
+}
+.studio-retry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.studio-loading {
+  flex-wrap: wrap;
+  text-align: center;
+}
+.studio-loading .studio-small {
+  flex-basis: 100%;
 }

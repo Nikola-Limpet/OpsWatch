@@ -50,8 +50,12 @@ async def test_real_child_environment_and_working_directory(tmp_path, monkeypatc
     script.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
-        "if sys.argv[-1] == '-': sys.stdin.read()\n"
-        "print(json.dumps({'env': sorted(os.environ), 'cwd': os.getcwd(), 'argv': sys.argv[1:]}))\n"
+        "from pathlib import Path\n"
+        "prompt = sys.stdin.read()\n"
+        "cmdline = Path('/proc/self/cmdline')\n"
+        "process = cmdline.read_bytes().decode() if cmdline.exists() else str(sys.argv)\n"
+        "print(json.dumps({'env': sorted(os.environ), 'cwd': os.getcwd(), 'argv': sys.argv[1:], "
+        "'stdin': prompt, 'process': process}))\n"
     )
     script.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -86,10 +90,13 @@ async def test_real_child_environment_and_working_directory(tmp_path, monkeypatc
         ],
     )
     store = Store(config.data_dir)
+    prompt = "synthetic investigation\n" + "調査" * 15000
     try:
-        child = json.loads(await Agent(config, store).invoke("synthetic investigation"))
+        child = json.loads(await Agent(config, store).invoke(prompt))
     finally:
         store.close()
+    assert child["stdin"] == prompt
+    assert "synthetic investigation" not in child["process"]
     assert private.isdisjoint(child["env"])
     assert "PATH" in child["env"]
     directory = Path(child["cwd"])
@@ -102,6 +109,70 @@ async def test_real_child_environment_and_working_directory(tmp_path, monkeypatc
     else:
         assert directory.parent == tmp_path / "hermes-home" / "profiles"
         assert "HERMES_HOME" in child["env"]
+        assert child["argv"][-4:] == ["chat", "--quiet", "--query-file", "-"]
+        assert "--ignore-rules" in child["argv"]
         profile = yaml.safe_load((directory / "config.yaml").read_text())
         assert profile["agent"]["disabled_toolsets"] == ["all"]
         assert profile["mcp_servers"] == {}
+
+
+@pytest.mark.parametrize("exit_code", [0, 2])
+async def test_hermes_provider_error_fails_report_without_disclosing_details(
+    tmp_path, monkeypatch, exit_code
+):
+    from uuid import uuid4
+
+    from opswatch.studio import Studio, StudioWorker
+
+    script = tmp_path / "hermes"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('API call failed after 3 retries: HTTP 429 private-provider-details')\n"
+        f"sys.exit({exit_code})\n"
+    )
+    script.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    config = Config(data_dir=str(tmp_path / "runtime"), agent={"backend": "hermes"})
+    store = Store(config.data_dir)
+    try:
+        studio = Studio(config, store)
+        request = studio.dispatch("report_create", {}, str(uuid4()))
+        assert await StudioWorker(config).run_once()
+        result = studio.dispatch("report_read", {"report_id": request["report"]["id"]}, str(uuid4()))
+        report = result["report"]
+        assert report["status"] == "failed"
+        assert report["content"] is None
+        assert "Hermes" in report["error"]
+        assert "private-provider-details" not in report["error"]
+        assert (
+            "private-provider-details"
+            not in store.db.execute("SELECT response FROM agent_runs").fetchone()[0]
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Finding: API call failed after 3 retries: HTTP 429",
+        "API call failed after 3 retries: HTTP 429\n\nVerify account quota and retry.",
+        "The upstream provider returned HTTP 500.",
+        '{"summary":"API call failed after 3 retries: HTTP 429","problems":[]}',
+    ],
+)
+async def test_hermes_preserves_reports_discussing_errors(tmp_path, monkeypatch, answer):
+    async def run(*args, **kwargs):
+        return answer
+
+    monkeypatch.setattr("opswatch.agent.run", run)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    config = Config(data_dir=str(tmp_path / "runtime"), agent={"backend": "hermes"})
+    store = Store(config.data_dir)
+    try:
+        assert await Agent(config, store).invoke("Review the evidence") == answer
+    finally:
+        store.close()

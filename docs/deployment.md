@@ -57,9 +57,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now opswatch-cloud-bridge
 ```
 
-The bridge publishes snapshots every 30 seconds and polls supported commands every 10 seconds. Cloud readings become stale after 60 seconds without a fresh publication. New cloud control requests are rejected while the bridge is offline. If protected open-incident or active-job data cannot fit into a snapshot, the bridge leaves the previous snapshot stale rather than publishing incomplete current coverage.
+The bridge publishes snapshots every 30 seconds and polls for commands every 10 seconds.
+For 30 seconds after a command it polls every two seconds. Reads return receipts without
+forcing another snapshot. A mutation makes a new snapshot due. Cloud readings become stale
+after 60 seconds without a fresh publication. New control requests are rejected while the
+bridge is offline. The bridge may shorten history for transport. Current checks, open
+incidents and active jobs take priority. If these cannot fit, the previous snapshot goes stale.
 
-Upgrade and restart the local bridge when deploying the Agent Studio version. It publishes Studio
+Back up SQLite using its backup API, retain the prior runtime and check for active jobs before
+restarting workers. Upgrade the local monitor, repair worker and bridge together. Verify fresh
+heartbeats, then deploy the matching dashboard. Check the [recovery guide](workflows.md) if
+the local and cloud views disagree. The bridge publishes Studio
 summaries, processes validated Studio actions, and runs the durable local agent job processor.
 Rerun the idempotent relay initialization command above when upgrading; it adds indexes for the
 active queue and temporary read results. Completed Studio history pages expire from the relay and

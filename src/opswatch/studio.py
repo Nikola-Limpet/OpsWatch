@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -28,7 +29,7 @@ from .pstack import catalog, workflow_document
 from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
 from .storage import Store
-from .studio_protocol import READ_ACTIONS, text_value, uuid_value, validate_action
+from .studio_protocol import READ_ACTIONS, ROLES, scope_value, text_value, uuid_value, validate_action
 
 log = logging.getLogger(__name__)
 
@@ -53,9 +54,12 @@ REPORT_INSTRUCTIONS = """
 Write a useful saved engineering report using the requested time window and recorded coverage.
 Include confirmed findings, hypotheses, prioritized next actions, verification, and lessons.
 State missing evidence and distinguish unresolved incidents from recovery observations.
-Return the report as plain text or Markdown, at most 12000 characters.
+Return the report as plain text or Markdown, at most 24000 characters.
 """
-IMPROVEMENT_INSTRUCTIONS = """
+IMPROVEMENT_LIMIT = 100000
+IMPROVEMENT_INSTRUCTIONS = (
+    f"\nKeep the complete response within {IMPROVEMENT_LIMIT} characters.\n"
+    + """
 Propose evidence-backed reliability work for the owner's problem stack. No changes are authorized.
 Return ONLY one JSON object with exactly these keys:
 {"summary":"a concise explanation","problems":[{"title":"focused problem","summary":"evidence and hypothesis",
@@ -65,6 +69,7 @@ Supply no more than eight problems. Every problem must cite at least one supplie
 Use an empty problems list when the evidence does not justify a proposal; explain why in summary.
 Do not repeat an existing open problem without new evidence. Do not invent missing results.
 """
+)
 
 
 def _json(value) -> str:
@@ -88,12 +93,12 @@ def _clean(value, depth=0):
 
 
 def _reply(value: str, limit=12000) -> str:
-    value = text_value(value, "Agent response", limit)
+    value = text_value(value, "Agent response", sys.maxsize)
     # A single message must also fit inside the relay's bounded detail response.
-    value = redact_text(value, limit)
-    if len(json.dumps(value).encode()) > 32000:
+    value = redact_text(value, sys.maxsize)
+    if len(value) > limit or len(json.dumps(value)) > 32000:
         suffix = "\n\n[Response truncated at the saved response limit.]"
-        low, high = 0, len(value)
+        low, high = 0, min(limit - len(suffix), len(value))
         while low < high:
             middle = (low + high + 1) // 2
             if len(json.dumps(value[:middle] + suffix).encode()) <= 32000:
@@ -116,12 +121,6 @@ def _state(db, key, default=None):
 
 
 HOURLY_LIMIT = "Hourly agent limit reached. Recorded evidence remains available."
-
-
-class AgentBudgetExhausted(ValueError):
-    def __init__(self, budget):
-        super().__init__(HOURLY_LIMIT)
-        self.budget = budget
 
 
 def _agent_budget(config, db):
@@ -163,13 +162,17 @@ def _preferences(db) -> dict:
     return default_preferences()
 
 
+class _SettingsUnavailable(ValueError):
+    """An unreadable file can interrupt a read without changing the workspace."""
+
+
 def _scope_config(config):
     if not config._source_path:
         return config
     try:
         current = load_config(config._source_path)
     except (OSError, ValueError, yaml.YAMLError) as error:
-        raise ValueError(
+        raise _SettingsUnavailable(
             "Current application configuration is invalid or unavailable. Restore it before retrying."
         ) from error
     if Path(current.data_dir).resolve() != Path(config.data_dir).resolve():
@@ -287,7 +290,8 @@ def _context(config, db, scope, window=None, *, current_config=None) -> dict:
                     f"SELECT count(*) FROM checks WHERE {where}", identities
                 ).fetchone()[0]
                 for row in db.execute(
-                    f"SELECT * FROM checks WHERE {where} ORDER BY healthy,checked DESC LIMIT ?",
+                    f"SELECT * FROM checks WHERE {where} "
+                    "ORDER BY CASE healthy WHEN 0 THEN 0 WHEN 1 THEN 2 ELSE 1 END,checked DESC LIMIT ?",
                     (*identities, limits[key]),
                 ):
                     item = dict(row)
@@ -640,8 +644,25 @@ def _report_summary(report):
     }
 
 
+# Invalid documents stay on disk for inspection. Use the same filter for the
+# initial page, its counts and pagination so a bad row cannot strand a cursor.
+_READABLE_RECORD = (
+    "CASE WHEN json_valid(document) THEN json_extract(document,'$.id')=id "
+    "AND json_type(document,'$.updated') IN ('integer','real') END"
+)
+
+
 def _overview(config, db) -> dict:
-    context = _context_summary(_context(config, db, {"kind": "workspace", "id": None}))
+    settings_invalid = False
+    try:
+        config = _scope_config(config)
+    except _SettingsUnavailable:
+        if db is None:
+            # No saved workspace to display. Preserve the unavailable response
+            # without initializing a database under invalid settings.
+            raise
+        settings_invalid = True
+    context = _context_summary(_context(config, db, {"kind": "workspace", "id": None}, current_config=config))
     result = {
         "sessions": [],
         "reports": [],
@@ -649,6 +670,7 @@ def _overview(config, db) -> dict:
         "preferences": _preferences(db),
         "worker": {
             "status": "not_started",
+            "settings_invalid": settings_invalid,
             "last_cycle": None,
             "active_job_id": None,
             "queued": 0,
@@ -661,13 +683,18 @@ def _overview(config, db) -> dict:
     }
     if db is None or not _exists(db, "studio_sessions"):
         return result
+    unreadable = 0
     for key, limit in (("sessions", 100), ("reports", 100), ("problems", 200)):
         table = "studio_" + key
-        result["counts"][key] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        total, count = db.execute(
+            f"SELECT count(*),count(*) FILTER (WHERE {_READABLE_RECORD}) FROM {table}"
+        ).fetchone()
+        unreadable += total - count
+        result["counts"][key] = count
         result[key] = [
             _clean(json.loads(row[0]))
             for row in db.execute(
-                f"SELECT document FROM {table} "
+                f"SELECT document FROM {table} WHERE {_READABLE_RECORD} "
                 "ORDER BY json_extract(document,'$.updated') DESC,id DESC LIMIT ?",
                 (limit,),
             )
@@ -684,6 +711,8 @@ def _overview(config, db) -> dict:
     ).fetchone()
     queued = db.execute("SELECT count(*) FROM studio_jobs WHERE status='queued'").fetchone()[0]
     result["worker"] = {
+        "settings_invalid": settings_invalid,
+        "unreadable_records": unreadable,
         "status": "running"
         if heartbeat and time.time() - heartbeat < 30
         else "stale"
@@ -814,7 +843,8 @@ class Studio:
             raise ValueError("Original failure evidence is unavailable for this incident.")
         row = self.db.execute(
             "SELECT document FROM studio_jobs WHERE status IN ('queued','running') "
-            "AND json_extract(document,'$.incident_ref')=? ORDER BY sequence DESC LIMIT 1",
+            "AND CASE WHEN json_valid(document) THEN json_extract(document,'$.incident_ref')=? END "
+            "ORDER BY sequence DESC LIMIT 1",
             (ref,),
         ).fetchone()
         if row:
@@ -850,7 +880,11 @@ class Studio:
                 raise ValueError("Message cursor does not belong to this session.")
             ceiling = row[0]
         rows = self.db.execute(
-            "SELECT * FROM studio_messages WHERE session_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?",
+            "SELECT * FROM studio_messages WHERE session_id=? AND sequence<? "
+            "AND CASE WHEN json_valid(document) THEN json_extract(document,'$.id')=id "
+            "AND json_extract(document,'$.session_id')=session_id "
+            "AND json_extract(document,'$.role') IN ('assistant','user') "
+            "AND json_type(document,'$.content')='text' END ORDER BY sequence DESC LIMIT ?",
             (session["id"], ceiling, payload["limit"] + 1),
         ).fetchall()
         messages, size = [], 0
@@ -867,23 +901,45 @@ class Studio:
         jobs = [
             _clean(json.loads(row[0]))
             for row in self.db.execute(
-                "SELECT document FROM studio_jobs WHERE json_extract(document,'$.session_id')=? "
+                "SELECT document FROM studio_jobs WHERE CASE WHEN json_valid(document) "
+                "THEN json_extract(document,'$.session_id')=? END "
                 "ORDER BY sequence DESC LIMIT 10",
                 (session["id"],),
             )
         ]
         for job in jobs:
-            if job["error"]:
-                job["error"] = job["error"][:400]
+            if job.get("error"):
+                job["error"] = str(job["error"])[:400]
         latest = self.db.execute(
-            "SELECT private FROM studio_jobs WHERE json_extract(document,'$.session_id')=? "
+            "SELECT private FROM studio_jobs WHERE CASE WHEN json_valid(document) "
+            "THEN json_extract(document,'$.session_id')=? END "
             "ORDER BY sequence DESC LIMIT 1",
             (session["id"],),
         ).fetchone()
-        context = (
-            json.loads(latest[0])["context"] if latest else _context(self.config, self.db, session["scope"])
-        )
-        if "pstack" not in context:
+        if latest:
+            try:
+                context = _context_summary(json.loads(latest[0])["context"])
+                scope_value(context["scope"])
+                _json(context).encode()
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+                context = None
+        elif rows:
+            context = None
+        else:
+            context = _context_summary(_context(self.config, self.db, session["scope"]))
+        if context is None:
+            # Never substitute current evidence for an unreadable historical snapshot.
+            context = {
+                "generated_at": None,
+                "scope": session["scope"],
+                "monitor": {"status": "unknown", "last_cycle": None},
+                "coverage": {"truncated": True, "counts": {}, "included": {}},
+                "sources": [],
+                "source_count": 0,
+                "notes": ["The saved evidence for this request is missing or damaged."],
+                "assumptions": [],
+            }
+        elif "pstack" not in context:
             context["pstack"] = _workflow_metadata(session.get("playbook", "investigation"))
         result = {
             "session": session,
@@ -891,7 +947,7 @@ class Studio:
             "jobs": jobs,
             "has_more": has_more,
             "next_before": messages[0]["id"] if has_more and messages else None,
-            "context": _context_summary(context),
+            "context": context,
         }
         while len(json.dumps(result).encode()) > 60000:
             if len(result["jobs"]) > 1:
@@ -913,12 +969,12 @@ class Studio:
             if cursor is None:
                 raise ValueError("The collection cursor was not found.")
             where = (
-                "WHERE json_extract(document,'$.updated')<? OR "
-                "(json_extract(document,'$.updated')=? AND id<?)"
+                "AND (json_extract(document,'$.updated')<? OR "
+                "(json_extract(document,'$.updated')=? AND id<?))"
             )
             parameters = (cursor["updated"], cursor["updated"], cursor["id"])
         rows = self.db.execute(
-            f"SELECT document FROM studio_{collection} {where} "
+            f"SELECT document FROM studio_{collection} WHERE {_READABLE_RECORD} {where} "
             "ORDER BY json_extract(document,'$.updated') DESC,id DESC LIMIT ?",
             (*parameters, payload["limit"] + 1),
         ).fetchall()
@@ -1066,7 +1122,7 @@ class Studio:
         feedback, existing, available_related = self._related_context(current_config, session["scope"])
         available_related["history"] = self.db.execute(
             "SELECT count(*) FROM studio_messages WHERE session_id=? "
-            "AND json_extract(document,'$.status')='complete'",
+            "AND CASE WHEN json_valid(document) THEN json_extract(document,'$.status')='complete' END",
             (session["id"],),
         ).fetchone()[0]
         if source_report:
@@ -1166,7 +1222,61 @@ class Studio:
         _save(self.db, "studio_sessions", session)
         return {"session": session, "message": assistant, "job": job} | ({"report": report} if report else {})
 
+    def _retry(self, job_id):
+        """An explicit retry pins fresh evidence. dispatch holds the write lock across both links."""
+        original = self._get("jobs", job_id, "Agent job")
+        if original.get("status") not in {"failed", "interrupted"}:
+            raise ValueError("Only failed or interrupted jobs can be retried.")
+        if not original.get("session_id") or original.get("kind") not in ROLES:
+            raise ValueError("The saved request is incomplete. Start a new session.")
+        session = self._get("sessions", original["session_id"], "Session")
+        # Two tabs can use different request UUIDs for the same button. Both
+        # must open the same retry, even after it has finished.
+        if original.get("retried_by"):
+            prior = self._get("jobs", original["retried_by"], "Agent job")
+            result = {"job": prior, "session": session}
+            if prior["report_id"]:
+                result["report"] = _report_summary(self._get("reports", prior["report_id"], "Report"))
+            return result
+        newer = self.db.execute(
+            "SELECT 1 FROM studio_jobs WHERE sequence>(SELECT sequence FROM studio_jobs WHERE id=?) "
+            "AND json_valid(document) AND (json_extract(document,'$.session_id')=? OR "
+            "(json_extract(document,'$.incident_ref')=? AND status IN ('queued','running','succeeded'))) "
+            "LIMIT 1",
+            (job_id, session["id"], original.get("incident_ref")),
+        ).fetchone()
+        if newer:
+            raise ValueError("A newer request already covers this work. Open the latest result.")
+        row = self.db.execute("SELECT private FROM studio_jobs WHERE id=?", (job_id,)).fetchone()
+        try:
+            private = json.loads(row[0])
+            scope = private["context"]["scope"]
+            question = text_value(private["question"], "Saved instructions", 8000)
+            source_id = private["report"]["id"] if private.get("report") else None
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+            raise ValueError("The saved request is incomplete. Start a new session.") from error
+        if session["role"] != original["kind"] or scope != session["scope"]:
+            raise ValueError("The original scope is unavailable. Start a new session.")
+        options = source = None
+        if original["kind"] == "report":
+            report = self._get("reports", original["report_id"], "Report")
+            if report["job_id"] != job_id or report["scope"] != session["scope"]:
+                raise ValueError("The original scope is unavailable. Start a new session.")
+            options = {k: report[k] for k in ("period", "title", "window_start", "window_end")}
+        elif original["kind"] == "improvement" and source_id:
+            source = self._get("reports", source_id, "Report")
+            if source["status"] != "succeeded" or source["scope"] != session["scope"]:
+                raise ValueError("The original scope is unavailable. Start a new session.")
+        result = self._enqueue(session, question, options, source)
+        result["job"]["retry_of"] = job_id
+        original["retried_by"] = result["job"]["id"]
+        _job_save(self.db, result["job"])
+        _job_save(self.db, original)
+        return result
+
     def _perform(self, action, payload):
+        if action == "job_retry":
+            return self._retry(payload["job_id"])
         if action == "incident_investigate":
             return self._incident_investigate(payload["incident_ref"])
         if action == "session_create":
@@ -1261,6 +1371,16 @@ class Studio:
         message = self._get("messages", job["message_id"], "Assistant message")
         row = self.db.execute("SELECT private FROM studio_jobs WHERE id=?", (job["id"],)).fetchone()
         context = json.loads(row[0])["context"]
+        if "agent_run_id" in job:
+            receipt = (
+                redact_text(content, 2500)
+                if status == "succeeded"
+                else (error if status == "failed" else status)
+            )
+            self.db.execute(
+                "UPDATE agent_runs SET response=? WHERE id=? AND response='pending'",
+                (receipt, job["agent_run_id"]),
+            )
         message.update(
             status="complete" if status == "succeeded" else status,
             content=content or (error if status == "failed" else "") or "",
@@ -1282,15 +1402,18 @@ class Studio:
             _save(self.db, "studio_reports", report)
 
 
+def _busy(error):
+    # The low byte of an extended SQLite result is its primary code.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
 @contextmanager
 def _retry_on_next_poll():
     """Let SQLite contention delay a poll without retrying an agent request."""
     try:
         yield
     except sqlite3.OperationalError as error:
-        # The low byte of an extended SQLite result is its primary code.
-        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
-        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        if not _busy(error):
             raise
         log.warning("Studio database busy. Retrying on the next worker poll.")
 
@@ -1301,13 +1424,134 @@ class StudioWorker:
     def __init__(self, config: Config):
         self.config = config
 
-    def _recover(self, studio):
-        for row in studio.db.execute("SELECT document FROM studio_jobs WHERE status='running'").fetchall():
-            studio._finish(
-                json.loads(row[0]),
-                "interrupted",
-                error="The worker stopped during this job. Submit a new request to retry.",
+    @contextmanager
+    def _isolate(self, studio, row):
+        """Roll back partial changes to a damaged job without masking storage failures."""
+        db = studio.db
+        db.execute("SAVEPOINT studio_job")
+        try:
+            yield
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+            db.execute("ROLLBACK TO studio_job")
+            now = time.time()
+            try:
+                job = json.loads(row["document"])
+                _json(job).encode()
+            except (ValueError, RecursionError, OverflowError):
+                job = None
+            if not isinstance(job, dict):
+                job = {}
+            error = "The saved job or a related record is missing or damaged."
+            identity = row["id"]
+            # Trust reverse links, not the damaged job's references. A missing
+            # document must not strand the session or clobber newer work.
+            session = db.execute(
+                "SELECT id, json_extract(document,'$.role') FROM studio_sessions "
+                "WHERE CASE WHEN json_valid(document) THEN json_extract(document,'$.id')=id "
+                "AND json_extract(document,'$.active_job_id')=? END LIMIT 1",
+                (identity,),
+            ).fetchone()
+            if session:
+                job.update(session_id=session[0], kind=session[1])
+                db.execute(
+                    "UPDATE studio_sessions SET document=json_set(document,'$.active_job_id',NULL,"
+                    "'$.updated',?,'$.last_message',?) WHERE id=?",
+                    (now, error, session[0]),
+                )
+            db.execute(
+                "UPDATE studio_messages SET document=json_set(document,'$.status','failed',"
+                "'$.updated',?,'$.content',?,'$.sources',json('[]')) "
+                "WHERE CASE WHEN json_valid(document) THEN json_extract(document,'$.id')=id "
+                "AND json_extract(document,'$.session_id')=session_id "
+                "AND json_extract(document,'$.role')='assistant' AND json_extract(document,'$.job_id')=? "
+                "AND json_extract(document,'$.status') IN ('queued','running') END",
+                (now, error, identity),
             )
+            db.execute(
+                "UPDATE studio_reports SET document=json_set(document,'$.status','failed',"
+                "'$.updated',?,'$.content',NULL,'$.error',?) "
+                "WHERE CASE WHEN json_valid(document) THEN json_extract(document,'$.id')=id "
+                "AND json_extract(document,'$.job_id')=? "
+                "AND json_extract(document,'$.status') IN ('queued','running') END",
+                (now, error, identity),
+            )
+            run_id = job.get("agent_run_id")
+            if (
+                row["status"] == "running"
+                and job.get("id") == identity
+                and type(run_id) is int
+                and 0 < run_id < 2**63
+            ):
+                db.execute(
+                    "UPDATE agent_runs SET response=? WHERE id=? AND response='pending'",
+                    (error, run_id),
+                )
+            job.update(
+                id=identity, created=row["created"], status="failed", updated=now, finished=now, error=error
+            )
+            _job_save(db, job)
+            db.execute(
+                "INSERT INTO audit(created,target,action,detail) VALUES (?,?,?,?)",
+                (now, "worker", "studio_job_quarantined", _json({"job_id": row["id"]})),
+            )
+        except BaseException:
+            # Storage failures and cancellation must escape the quarantine
+            # path. Some SQLite errors have already rolled back the transaction.
+            if db.in_transaction:
+                db.execute("ROLLBACK TO studio_job")
+            raise
+        finally:
+            if db.in_transaction:
+                db.execute("RELEASE studio_job")
+
+    def _load(self, studio, row):
+        job = json.loads(row["document"])
+        if job["id"] != row["id"] or job["status"] != row["status"] or job["kind"] not in ROLES:
+            raise ValueError
+        if not isinstance(job["created"], (float, int)) or not isinstance(job.get("incident_ref", ""), str):
+            raise ValueError
+        for table, key in (("sessions", "session_id"), ("messages", "message_id"), ("reports", "report_id")):
+            identity = job[key]
+            if table == "reports" and job["kind"] != "report" and identity is None:
+                continue
+            if not isinstance(identity, str):
+                raise ValueError
+            record = studio._get(table, identity, table)
+            if record["id"] != identity:
+                raise ValueError
+            if table == "sessions":
+                if record["role"] != job["kind"]:
+                    raise ValueError
+                if row["status"] in ACTIVE and record["active_job_id"] != row["id"]:
+                    raise ValueError
+            if table == "messages" and record["role"] != "assistant":
+                raise ValueError
+            if table != "sessions" and (
+                record["job_id"] != row["id"] or record["session_id"] != job["session_id"]
+            ):
+                raise ValueError
+        private = json.loads(row["private"])
+        _context_summary(private["context"])
+        scope_value(private["context"]["scope"])
+        if not isinstance(private["question"], str) or not private["question"].strip():
+            raise ValueError
+        if "agent_run_id" in job and (
+            row["status"] != "running"
+            or type(job["agent_run_id"]) is not int
+            or not 0 < job["agent_run_id"] < 2**63
+        ):
+            raise ValueError
+        return job, private
+
+    def _recover(self, studio):
+        for row in studio.db.execute("SELECT * FROM studio_jobs WHERE status='running'").fetchall():
+            with self._isolate(studio, row):
+                job, _ = self._load(studio, row)
+                studio._finish(
+                    job,
+                    "interrupted",
+                    error="The worker stopped during this job. Submit a new request to retry.",
+                )
 
     def _wait_for_budget(self, studio, job, budget):
         from .formatting import stamp
@@ -1348,99 +1592,116 @@ class StudioWorker:
         # Earlier versions failed before inference at the quota boundary. Resume those
         # exact requests, without retrying provider failures or archived conversations.
         rows = studio.db.execute(
-            "SELECT document FROM studio_jobs WHERE status='failed' ORDER BY sequence DESC"
+            "SELECT * FROM studio_jobs WHERE status='failed' AND CASE WHEN json_valid(document) "
+            "THEN json_extract(document,'$.error')=? AND json_type(document,'$.agent_run_id') IS NULL "
+            "END ORDER BY sequence DESC",
+            ("Agent execution failed. " + HOURLY_LIMIT,),
         ).fetchall()
         for row in rows:
-            job = json.loads(row[0])
-            if job.get("error") != "Agent execution failed. " + HOURLY_LIMIT:
-                continue
-            session = studio._get("sessions", job["session_id"], "Session")
-            if session["archived"]:
-                continue
-            newer = studio.db.execute(
-                "SELECT document FROM studio_jobs WHERE id!=? "
-                "AND status IN ('queued','running','succeeded') AND created>=? "
-                "AND (json_extract(document,'$.session_id')=? OR "
-                "(? IS NOT NULL AND json_extract(document,'$.incident_ref')=?)) LIMIT 1",
-                (
-                    job["id"],
-                    job["created"],
-                    job["session_id"],
-                    job.get("incident_ref"),
-                    job.get("incident_ref"),
-                ),
-            ).fetchone()
-            if newer:
-                text = (
-                    "A newer saved request already covers this investigation. No duplicate run was started."
+            with self._isolate(studio, row):
+                job, _ = self._load(studio, row)
+                session = studio._get("sessions", job["session_id"], "Session")
+                if session["archived"]:
+                    continue
+                newer = studio.db.execute(
+                    "SELECT document FROM studio_jobs WHERE id!=? "
+                    "AND status IN ('queued','running','succeeded') AND created>=? "
+                    "AND CASE WHEN json_valid(document) THEN (json_extract(document,'$.session_id')=? OR "
+                    "(? IS NOT NULL AND json_extract(document,'$.incident_ref')=?)) END LIMIT 1",
+                    (
+                        job["id"],
+                        job["created"],
+                        job["session_id"],
+                        job.get("incident_ref"),
+                        job.get("incident_ref"),
+                    ),
+                ).fetchone()
+                if newer:
+                    text = (
+                        "A newer saved request already covers this investigation. "
+                        "No duplicate run was started."
+                    )
+                    job.update(status="cancelled", error=None, summary=text, updated=time.time())
+                    _job_save(studio.db, job)
+                    message = studio._get("messages", job["message_id"], "Assistant message")
+                    message.update(status="cancelled", content=text, updated=time.time())
+                    _save(studio.db, "studio_messages", message)
+                    if job["report_id"]:
+                        report = studio._get("reports", job["report_id"], "Report")
+                        report.update(status="cancelled", error=None, updated=time.time())
+                        _save(studio.db, "studio_reports", report)
+                    if not session["active_job_id"]:
+                        session.update(last_message=text, updated=time.time())
+                        _save(studio.db, "studio_sessions", session)
+                    continue
+                # The next claim reserves real capacity; recovery never spends it itself.
+                budget = _agent_budget(self.config, studio.db)
+                budget["next_available_at"] = budget["next_available_at"] or time.time()
+                self._wait_for_budget(studio, job, budget)
+                studio.db.execute(
+                    "INSERT INTO audit(created,target,action,detail) VALUES (?,?,?,?)",
+                    (time.time(), "worker", "agent_budget_request_restored", _json({"job_id": job["id"]})),
                 )
-                job.update(status="cancelled", error=None, summary=text, updated=time.time())
-                _job_save(studio.db, job)
-                message = studio._get("messages", job["message_id"], "Assistant message")
-                message.update(status="cancelled", content=text, updated=time.time())
-                _save(studio.db, "studio_messages", message)
-                if job["report_id"]:
-                    report = studio._get("reports", job["report_id"], "Report")
-                    report.update(status="cancelled", error=None, updated=time.time())
-                    _save(studio.db, "studio_reports", report)
-                if not session["active_job_id"]:
-                    session.update(last_message=text, updated=time.time())
-                    _save(studio.db, "studio_sessions", session)
-                continue
-            # The next claim reserves real capacity; recovery never spends it itself.
-            budget = _agent_budget(self.config, studio.db)
-            budget["next_available_at"] = budget["next_available_at"] or time.time()
-            self._wait_for_budget(studio, job, budget)
-            studio.db.execute(
-                "INSERT INTO audit(created,target,action,detail) VALUES (?,?,?,?)",
-                (time.time(), "worker", "agent_budget_request_restored", _json({"job_id": job["id"]})),
-            )
 
     def _claim(self, studio):
         studio.db.execute("BEGIN IMMEDIATE")
-        try:
+        with studio.db:
             self._recover(studio)
             self._recover_budget_failures(studio)
             budget = _agent_budget(self.config, studio.db)
-            if not budget["available"]:
-                for queued in studio.db.execute(
-                    "SELECT document FROM studio_jobs WHERE status='queued'"
-                ).fetchall():
-                    self._wait_for_budget(studio, json.loads(queued[0]), budget)
-                studio.db.commit()
-                return None
-            row = studio.db.execute(
-                "SELECT document,private FROM studio_jobs WHERE status='queued' ORDER BY sequence LIMIT 1"
-            ).fetchone()
-            if row:
-                job, private = json.loads(row[0]), json.loads(row[1])
-                job.update(status="running", updated=time.time(), started=time.time())
-                job.pop("retry_at", None)
-                job.pop("wait_reason", None)
-                job.pop("summary", None)
-                _job_save(studio.db, job)
-                message = studio._get("messages", job["message_id"], "Assistant message")
-                message.update(status="running", content="", updated=time.time())
-                _save(studio.db, "studio_messages", message)
-                if job["report_id"]:
-                    report = studio._get("reports", job["report_id"], "Report")
-                    report.update(status="running", updated=time.time())
-                    _save(studio.db, "studio_reports", report)
-            studio.db.commit()
-            return (job, private) if row else None
-        except BaseException:
-            studio.db.rollback()
-            raise
+            rows = studio.db.execute(
+                "SELECT * FROM studio_jobs WHERE status='queued' ORDER BY sequence"
+            ).fetchall()
+            for row in rows:
+                with self._isolate(studio, row):
+                    job, private = self._load(studio, row)
+                    if not budget["available"]:
+                        self._wait_for_budget(studio, job, budget)
+                        continue
+                    private = _bounded_private(job["kind"], private)
+                    job.update(status="running", updated=time.time(), started=time.time())
+                    job.pop("retry_at", None)
+                    job.pop("wait_reason", None)
+                    job.pop("summary", None)
+                    _job_save(studio.db, job)
+                    message = studio._get("messages", job["message_id"], "Assistant message")
+                    message.update(status="running", content="", updated=time.time())
+                    _save(studio.db, "studio_messages", message)
+                    if job["report_id"]:
+                        report = studio._get("reports", job["report_id"], "Report")
+                        report.update(
+                            status="running",
+                            updated=time.time(),
+                            sources=_context_summary(private["context"])["sources"],
+                        )
+                        _save(studio.db, "studio_reports", report)
+                    studio.db.execute(
+                        "UPDATE studio_jobs SET private=? WHERE id=?", (_json(private), job["id"])
+                    )
+                    return job, private
+        return None
 
     def _reserve(self, studio):
         studio.db.execute("BEGIN IMMEDIATE")
         try:
+            # The worker lock and recovery guarantee at most one running job.
+            current = studio.db.execute("SELECT id FROM studio_jobs WHERE status='running'").fetchone()
+            if not current:
+                studio.db.rollback()
+                return None
             budget = _agent_budget(self.config, studio.db)
             if not budget["available"]:
-                raise AgentBudgetExhausted(budget)
+                job = studio._get("jobs", current[0], "Agent job")
+                self._wait_for_budget(studio, job, budget)
+                studio.db.commit()
+                return None
             cursor = studio.db.execute(
                 "INSERT INTO agent_runs(created,backend,model,response) VALUES (?,?,?,?)",
                 (time.time(), self.config.agent.backend, Agent(self.config, studio.store).model(), "pending"),
+            )
+            studio.db.execute(
+                "UPDATE studio_jobs SET document=json_set(document,'$.agent_run_id',?) WHERE id=?",
+                (cursor.lastrowid, current[0]),
             )
             studio.db.commit()
             return cursor.lastrowid
@@ -1448,8 +1709,34 @@ class StudioWorker:
             studio.db.rollback()
             raise
 
+    async def _reserve_when_ready(self, studio):
+        # A claim is already durable. Returning to the poll loop here would
+        # recover it as interrupted even though no provider has been called.
+        delay = 0.1
+        warned = False
+        while True:
+            try:
+                # Each attempt checks cancellation and the budget under the
+                # write lock. A failed transaction leaves no pending receipt.
+                return self._reserve(studio)
+            except sqlite3.OperationalError as error:
+                if not _busy(error):
+                    raise
+                if not warned:
+                    log.warning("Studio database busy. Retrying agent reservation.")
+                    warned = True
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 1)
+
     def _problems(self, text, job, private):
         try:
+            text = text_value(text, "Improvement response", IMPROVEMENT_LIMIT)
+            if text.startswith("```"):
+                opening, _, body = text.partition("\n")
+                body, _, closing = body.rpartition("\n")
+                if opening.strip().lower() not in {"```", "```json"} or closing.strip() != "```":
+                    raise ValueError
+                text = body
             value = json.loads(text)
             if not isinstance(value, dict) or set(value) != {"summary", "problems"}:
                 raise ValueError
@@ -1504,71 +1791,82 @@ class StudioWorker:
                 "No proposals were saved."
             ) from error
 
-    async def _execute(self, studio, job, private):
-        run_id, task = None, None
+    async def _persist(self, studio, job, status, **result):
+        # Keep the completed result in memory during contention. BEGIN IMMEDIATE
+        # serializes the terminal-state check and receipt write with job_cancel.
+        delay = 0.1
+        while True:
+            try:
+                with studio.db:
+                    studio.db.execute("BEGIN IMMEDIATE")
+                    studio._finish(job, status, **result)
+                return
+            except sqlite3.OperationalError as error:
+                if not _busy(error):
+                    raise
+                log.warning("Studio database busy. Retrying job save.")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2)
+
+    async def _invoke(self, studio, job, private):
+        prompt = _prompt(job["kind"], private)
+        agent = Agent(self.config, studio.store)
+
+        async def invoke():
+            async with asyncio.timeout(self.config.agent.timeout_seconds):
+                return await agent.invoke(prompt)
+
+        task = asyncio.create_task(invoke())
         try:
-            selected = _scope_targets(self.config, private["context"]["scope"])
-            if job.get("incident_ref") and not any(t.enabled for t in selected):
-                raise ValueError("The incident service is no longer monitored.")
-            private = _bounded_private(job["kind"], private)
-            with studio.db:
-                studio.db.execute("UPDATE studio_jobs SET private=? WHERE id=?", (_json(private), job["id"]))
-                if job["report_id"]:
-                    report = studio._get("reports", job["report_id"], "Report")
-                    report["sources"] = _context_summary(private["context"])["sources"]
-                    _save(studio.db, "studio_reports", report)
-            run_id = self._reserve(studio)
-            prompt = _prompt(job["kind"], private)
-            agent = Agent(self.config, studio.store)
-            task = asyncio.create_task(
-                asyncio.wait_for(agent.invoke(prompt), self.config.agent.timeout_seconds)
-            )
             while not task.done():
-                # Heartbeats are periodic. A missed write must not discard a live response.
                 with _retry_on_next_poll():
                     studio.store.set("studio_heartbeat", time.time())
-                current = studio._get("jobs", job["id"], "Agent job")
-                if current["status"] != "running":
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                    return
+                with _retry_on_next_poll():
+                    current = studio._get("jobs", job["id"], "Agent job")
+                    if current["status"] != "running":
+                        return None
                 await asyncio.wait({task}, timeout=0.25)
-            text = _reply(await task)
-            summary, problems = (
-                self._problems(text, job, private) if job["kind"] == "improvement" else (text, None)
-            )
-            with studio.db:
-                studio._finish(job, "succeeded", content=summary, problems=problems)
-                studio.db.execute(
-                    "UPDATE agent_runs SET response=? WHERE id=?", (redact_text(summary, 2500), run_id)
-                )
+            if task.cancelled():
+                raise RuntimeError("Agent invocation was cancelled.")
+            text = await task
+            if job["kind"] == "improvement":
+                return self._problems(text, job, private)
+            return _reply(text, 24000 if job["kind"] == "report" else 12000), None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _execute(self, studio, job, private):
+        try:
+            try:
+                selected = _scope_targets(self.config, private["context"]["scope"])
+                if job.get("incident_ref") and not any(t.enabled for t in selected):
+                    raise ValueError("The incident service is no longer monitored.")
+                if await self._reserve_when_ready(studio) is None:
+                    return
+                result = await self._invoke(studio, job, private)
+            except sqlite3.Error:
+                raise
+            except Exception as error:
+                detail = "Agent execution failed. " + redact_text(str(error) or type(error).__name__, 1000)
+                await self._persist(studio, job, "failed", error=detail)
+            else:
+                if result is not None:
+                    summary, problems = result
+                    await self._persist(studio, job, "succeeded", content=summary, problems=problems)
         except asyncio.CancelledError:
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            with studio.db:
+            # If still locked, startup recovery settles the run as interrupted.
+            with _retry_on_next_poll(), studio.db:
+                studio.db.execute("BEGIN IMMEDIATE")
                 studio._finish(
                     job,
                     "interrupted",
                     error="The worker stopped during this job. Submit a new request to retry.",
                 )
-                if run_id:
-                    studio.db.execute("UPDATE agent_runs SET response=? WHERE id=?", ("interrupted", run_id))
             raise
-        except AgentBudgetExhausted as error:
-            studio.db.execute("BEGIN IMMEDIATE")
-            with studio.db:
-                current = studio._get("jobs", job["id"], "Agent job")
-                if current["status"] == "running":
-                    self._wait_for_budget(studio, current, error.budget)
-        except Exception as error:
-            detail = "Agent execution failed. " + redact_text(str(error) or type(error).__name__, 1000)
-            with studio.db:
-                studio._finish(job, "failed", error=detail)
-                if run_id:
-                    studio.db.execute("UPDATE agent_runs SET response=? WHERE id=?", (detail, run_id))
         finally:
-            studio.store.set("studio_heartbeat", time.time())
+            with _retry_on_next_poll():
+                studio.store.set("studio_heartbeat", time.time())
 
     async def run_once(self) -> bool:
         path = Path(self.config.data_dir).resolve() / "opswatch.sqlite3"
@@ -1584,6 +1882,15 @@ class StudioWorker:
             except BlockingIOError:
                 return False
             with closing(Store(self.config.data_dir)) as store:
+                # Keep synchronous waits short even on the first heartbeat
+                # and claim so the host can process cancellation and shutdown.
+                store.db.execute("PRAGMA busy_timeout=100")
+                try:
+                    self.config = _scope_config(self.config)
+                except ValueError as error:
+                    # Retain the last valid budget. Scope validation still fails
+                    # closed before invoking an agent for an invalid workspace.
+                    log.warning("Studio settings reload failed. %s", error)
                 studio = Studio(self.config, store)
                 store.set("studio_heartbeat", time.time())
                 claimed = self._claim(studio)
@@ -1616,3 +1923,24 @@ class StudioWorker:
                     await asyncio.wait_for(stop.wait(), 2)
                 except TimeoutError:
                     pass
+
+    async def supervise(self, stop: asyncio.Event):
+        """Restart an embedded worker without exposing exception text in host logs."""
+        delay = 2
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                await self.serve(stop)
+            except Exception as error:
+                reason = type(error).__name__
+            else:
+                reason = "unexpected return"
+            if stop.is_set():
+                return
+            if time.monotonic() - started >= 60:
+                delay = 2
+            log.warning("Studio worker exited (%s). Restarting in %s seconds.", reason, delay)
+            try:
+                await asyncio.wait_for(stop.wait(), delay)
+            except TimeoutError:
+                delay = min(delay * 2, 60)

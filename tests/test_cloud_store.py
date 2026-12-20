@@ -39,7 +39,7 @@ class MemoryRelay(PostgresRelay):
         self.clock = clock or (lambda: self.now)
 
     @contextmanager
-    def _transaction(self, identities=()):
+    def _transaction(self, identities=(), *, include_snapshot=True):
         with self.lock:
             data = copy.deepcopy(self.data)
             yield data
@@ -85,7 +85,7 @@ def test_only_head_command_is_leased_and_retried_after_lease_expires(store):
     assert store.command(first)["result"] == {"enabled": False}
 
 
-def test_expired_head_never_runs_and_does_not_block_newer_command(store):
+def test_expired_lease_does_not_block_new_work_and_records_a_late_result_once(store):
     first = store.enqueue("fix", "OW-0001", {})
     store.now += 50
     store.sync({})
@@ -94,8 +94,42 @@ def test_expired_head_never_runs_and_does_not_block_newer_command(store):
     reply = store.sync({})
     assert reply["command"]["id"] == second
     assert store.command(first)["state"] == "expired"
-    assert store.sync({"results": [{"id": first, "result": {}, "error": None}]})["acknowledged"] == [first]
-    assert store.command(first)["state"] == "expired"
+    assert store.command(first)["awaiting_result"]
+    late = {"id": first, "result": {"status": "queued"}, "error": None}
+    assert store.sync({"results": [late]})["acknowledged"] == [first]
+    assert store.command(first) == {
+        "id": first,
+        "state": "done",
+        "result": {"status": "queued"},
+        "error": None,
+        "late": True,
+    }
+    assert store.enqueue("fix", "OW-0001", {}, first) == first
+    assert store.sync({"results": [{**late, "result": {}}]})["command"] is None
+    assert store.command(first)["result"] == late["result"]
+
+
+def test_expired_never_leased_command_cannot_appear_completed(store):
+    key = store.enqueue("fix", "OW-0001", {})
+    store.now += 125
+    store.sync({"results": [{"id": key, "result": {}, "error": None}]})
+    saved = store.command(key)
+    assert saved["state"] == "expired" and saved["result"] is None
+    assert not saved.get("awaiting_result")
+
+
+def test_first_late_failure_is_also_authoritative(store):
+    key = store.enqueue("services", "api", {"enabled": True})
+    assert store.sync({})["command"]["id"] == key
+    store.now += 122
+    store.sync({"results": [{"id": key, "result": None, "error": "Cannot select"}]})
+    assert store.command(key) == {
+        "id": key,
+        "state": "error",
+        "error": "Cannot select",
+        "result": None,
+        "late": True,
+    }
 
 
 def test_idempotency_key_returns_original_command_and_rejects_reuse(store):
@@ -259,6 +293,18 @@ def test_postgres_prunes_a_pending_read_after_a_long_idle_gap(postgres):
             ).fetchone()["count"]
             == 0
         )
+
+
+def test_late_results_and_idle_polls_keep_the_last_published_snapshot(postgres):
+    original = postgres.read_snapshot()
+    key = postgres.enqueue("fix", "OW-0001", {})
+    assert postgres.sync({})["command"]["id"] == key
+    postgres.clock = lambda: 1121
+    assert postgres.command(key)["awaiting_result"]
+    assert postgres.sync({})["command"] is None
+    postgres.sync({"results": [{"id": key, "result": {"status": "queued"}, "error": None}]})
+    assert postgres.command(key)["late"] and postgres.command(key)["state"] == "done"
+    assert postgres.read_snapshot() == original
 
 
 def test_postgres_rolls_back_snapshot_and_command_completion_on_storage_failure(postgres):

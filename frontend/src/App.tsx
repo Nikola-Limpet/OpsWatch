@@ -112,6 +112,14 @@ function Shell() {
   const data = query.data;
   const health = data ? healthFor(data, query.isError) : null;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [lateConfirmation, setLateConfirmation] = useState(false);
+  useEffect(() => {
+    function confirmed() {
+      setLateConfirmation(true);
+    }
+    window.addEventListener('opswatch:late-confirmation', confirmed);
+    return () => window.removeEventListener('opswatch:late-confirmation', confirmed);
+  }, []);
   const [actionTarget, setActionTarget] = useState<HTMLDivElement | null>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
@@ -282,6 +290,33 @@ function Shell() {
               <ThemeToggle />
             </div>
           </header>
+          {lateConfirmation ? (
+            <Alert role="status">
+              <AlertDescription className="flex items-center justify-between gap-2">
+                Your computer confirmed the request late. It was saved once.
+                <Button size="sm" variant="outline" onClick={() => setLateConfirmation(false)}>
+                  Dismiss
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          {data?.monitor.restart_required ? (
+            <Alert>
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>
+                Some saved monitoring settings are not active. Check the configuration and restart the
+                local monitor before relying on changed services.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          {data?.automation?.telegram_unavailable ? (
+            <Alert>
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>
+                Telegram commands are unavailable. OpsWatch will retry the connection while monitoring continues.
+              </AlertDescription>
+            </Alert>
+          ) : null}
           {query.isError && !data ? (
             <div className="connection-empty">
               <Mascot pose="disconnected" />

@@ -7,7 +7,9 @@ import httpx
 import pytest
 
 from opswatch import connectors
-from opswatch.config import Account
+from opswatch.config import Account, Config, Target
+from opswatch.railway_edge import RailwayEdge
+from opswatch.storage import Store
 
 
 def test_cli_backed_railway_account_refuses_a_different_logged_in_user(tmp_path, monkeypatch):
@@ -21,6 +23,72 @@ def test_cli_backed_railway_account_refuses_a_different_logged_in_user(tmp_path,
         connectors.account_env("railway", account)
     path.write_text(json.dumps({"user": {"id": "second-user"}}))
     assert "RAILWAY_API_TOKEN" not in connectors.account_env("railway", account)
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_monitoring_pin_is_scoped_to_selected_reads_and_preserves_the_edge_account(
+    tmp_path, monkeypatch, switch
+):
+    cli = tmp_path / ".railway" / "config.json"
+    cli.parent.mkdir()
+    cli.write_text(json.dumps({"user": {"id": "viewer"}}))
+    monkeypatch.setattr(connectors.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("RAILWAY_API_TOKEN", "unrelated")
+    monkeypatch.setenv("RAILWAY_TOKEN", "unrelated")
+    monkeypatch.setenv("TEST_ACCOUNT", "original")
+    selected = Target(
+        id="selected",
+        name="Selected",
+        kind="railway",
+        project="shop",
+        service="web",
+        logs=True,
+        railway_monitor_cli_user_id="viewer",
+    )
+    other = selected.model_copy(update={"id": "other", "railway_monitor_cli_user_id": None, "logs": False})
+    cfg = Config(
+        data_dir=str(tmp_path),
+        targets=[selected, other],
+        railway_accounts=[Account(name="default", token_env="TEST_ACCOUNT")],
+    )
+    calls = []
+
+    async def command(argv, env, **kwargs):
+        assert "RAILWAY_TOKEN" not in env
+        calls.append((argv[1], env.get("RAILWAY_API_TOKEN")))
+        if switch:
+            cli.write_text(json.dumps({"user": {"id": "another-user"}}))
+        return "[]"
+
+    def edge(request):
+        assert request.headers["Authorization"] == "Bearer original"
+        return httpx.Response(200, json={"data": {"read": True}})
+
+    monkeypatch.setattr(connectors, "run", command)
+    store = Store(cfg.data_dir)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(edge)) as client:
+            collector = connectors.Collector(cfg, store, client)
+            items, _ = await collector.railway(selected)
+            assert calls == [("deployment", None)] + ([] if switch else [("logs", None)] * 2)
+            if switch:
+                assert [i.healthy for i in items if i.key.endswith("-logs")] == [False, False]
+                with pytest.raises(ValueError, match="different account"):
+                    await collector.railway(selected)
+            await collector.railway(other)
+            assert calls[-1] == ("deployment", "original")
+            assert await RailwayEdge(cfg, client).query(selected, "query { read }", {}) == {"read": True}
+            assert cfg.account_for(selected).token_env == "TEST_ACCOUNT"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("value", ["", "viewer"])
+def test_monitoring_pin_rejects_blank_or_non_railway_settings(value):
+    with pytest.raises(ValueError, match="railway_monitor_cli_user_id"):
+        Target(
+            id="web", kind="http", name="Web", url="https://example.com", railway_monitor_cli_user_id=value
+        )
 
 
 async def test_saved_railway_account_is_used_instead_of_the_current_cli_login(tmp_path, monkeypatch):

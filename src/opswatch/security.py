@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -13,7 +14,7 @@ import httpx
 from .config import Config, Target, secret
 from .process import run
 from .railway_edge import RailwayEdge
-from .redact import redact_text
+from .redact import redact_text, sanitize
 from .storage import Store
 from .types import AccessEvent, Observation
 
@@ -53,6 +54,15 @@ class Security:
             return None
         if event.timestamp < now - policy.scan_window_seconds or event.timestamp > now + 30:
             return None
+        # Shared across live inspections, including ingestion in another
+        # process. Recovery takes the exclusive lock only to read saved rows.
+        # No database transaction spans the external request.
+        with (self.store.directory / f"security-{target.id}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return await self._detect(target, event, now, path)
+
+    async def _detect(self, target: Target, event: AccessEvent, now: float, path: str):
+        policy = self.config.policy
         unique = hashlib.sha256(f"{target.id}:{event.event_id}".encode()).hexdigest()
         with self.store.db:
             cursor = self.store.db.execute(
@@ -66,18 +76,26 @@ class Security:
                 WHERE target=? AND ip=? AND seen>=? AND trusted=?""",
                 (target.id, event.client_ip, now - policy.scan_window_seconds, event.trusted),
             ).fetchall()
-        distinct = sorted({row["path"] for row in rows})
-        if len(rows) < policy.scan_min_requests or len(distinct) < policy.scan_min_paths:
-            return None
-        evidence = {
-            "client_ip": event.client_ip or "unavailable; evidence is aggregated across this target",
-            "requests": len(rows),
-            "distinct_probe_paths": distinct[:10],
-            "window_seconds": policy.scan_window_seconds,
-            "trusted_source": event.trusted,
-            "first_request": min(row["seen"] for row in rows),
-            "last_request": max(row["seen"] for row in rows),
-        }
+            distinct = sorted({row["path"] for row in rows})
+            if len(rows) < policy.scan_min_requests or len(distinct) < policy.scan_min_paths:
+                return None
+            evidence = {
+                "client_ip": event.client_ip or "unavailable; evidence is aggregated across this target",
+                "requests": len(rows),
+                "distinct_probe_paths": distinct[:10],
+                "window_seconds": policy.scan_window_seconds,
+                "trusted_source": event.trusted,
+                "first_request": min(row["seen"] for row in rows),
+                "last_request": max(row["seen"] for row in rows),
+            }
+            if event.pushed or target.ingest_secret_env:
+                evidence["source"] = "ingest" if event.pushed else target.kind
+            # A collector can advance its cursor before the incident write.
+            # Save the detection alongside the dedup marker, before any I/O.
+            self.store.db.execute(
+                "INSERT INTO pending_security_alerts(event_id,target,created,ip,evidence) VALUES (?,?,?,?,?)",
+                (unique, target.id, now, event.client_ip or "", json.dumps(sanitize(evidence))),
+            )
         action = "Alert only. Automatic blocking is disabled."
         if policy.auto_block:
             if not event.client_ip:
@@ -101,17 +119,59 @@ class Security:
                 except Exception as error:
                     action = f"Blocking failed: {redact_text(str(error), 400)}"
                     self.store.audit(target.id, "block_failed", {"ip": event.client_ip, "error": str(error)})
+                # Save the confirmed outcome before another reader can
+                # recover this row, even if incident persistence later fails.
+                with self.store.db:
+                    self.store.db.execute(
+                        "UPDATE pending_security_alerts SET evidence=json_set(evidence,'$.action_receipt',?) "
+                        "WHERE event_id=?",
+                        (redact_text(action), unique),
+                    )
+        return self._alert(target.id, unique, event.client_ip, evidence, action)
+
+    def pending_alerts(self, target: Target):
+        """Recover only the incident. Never issue a firewall command during recovery."""
+        if not self.store.db.execute(
+            "SELECT 1 FROM pending_security_alerts WHERE target=? LIMIT 1", (target.id,)
+        ).fetchone():
+            return
+        with (self.store.directory / f"security-{target.id}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            rows = self.store.db.execute(
+                "SELECT * FROM pending_security_alerts WHERE target=? ORDER BY created,rowid LIMIT 100",
+                (target.id,),
+            ).fetchall()
+        for row in rows:
+            try:
+                evidence = json.loads(row["evidence"])
+                if not isinstance(evidence, dict) or type(evidence.get("requests")) is not int:
+                    raise ValueError
+            except (ValueError, TypeError, RecursionError):
+                evidence = {"notice": "Saved detection evidence was damaged. Inspect the local audit log."}
+                if target.ingest_secret_env:
+                    evidence["source"] = "unknown"
+            action = evidence.pop("action_receipt", None)
+            if not isinstance(action, str) or not action:
+                action = "Recovered a saved detection. Check the local audit log for any firewall action."
+            yield self._alert(target.id, row["event_id"], row["ip"], evidence, action)
+
+    @staticmethod
+    def _alert(target_id, event_id, ip, evidence, action):
         return Observation(
-            target.id,
-            "scan:" + (event.client_ip or "unattributed"),
+            target_id,
+            "scan:" + (ip or "unattributed"),
             "security",
             False,
             "Repeated vulnerability probes detected",
             evidence,
-            "critical" if event.client_ip else "warning",
+            "critical" if ip else "warning",
             True,
             action,
             "Review paths and IP evidence. Keep your own IPs and proxy ranges in allow_cidrs. Use /diagnose.",
+            security_event_id=event_id,
         )
 
     async def block(self, target: Target, ip: str) -> str:

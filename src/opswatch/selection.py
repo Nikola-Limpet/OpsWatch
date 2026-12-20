@@ -25,7 +25,9 @@ def refresh_selection(config: Config):
             return
         current = Config.model_validate(yaml.safe_load(path.read_text()) or {})
     except (OSError, ValueError, yaml.YAMLError):
+        config._monitor_restart_required = True
         return  # Keep the last valid selection during an incomplete manual edit.
+    config._monitor_restart_required = current.monitor_settings() != config._loaded_monitor_settings
     saved = {t.id: t for t in current.targets}
     for target in config.targets:
         if target.id in saved:

@@ -54,6 +54,99 @@ async def action_headers(client):
     return {"Origin": "http://localhost", "X-OpsWatch-CSRF": token[1]}
 
 
+def test_validation_error_survives_an_optimistic_agent_summary(repair_dashboard, monkeypatch):
+    from opswatch.dashboard import snapshot
+
+    config, store, item = repair_dashboard
+    monkeypatch.setenv("DEMO_PRIVATE_TOKEN", "secret-value-for-test")
+    jobs = Repairs(config, store)
+    job = jobs.enqueue(item["ref"], "test")
+    jobs.update(job["id"], "validating", summary="Fixed the error")
+    jobs.update(job["id"], "blocked", failed_check="Check 2 of 3", error="Test failed secret-value-for-test")
+    record = snapshot(config)["repairs"][0]
+    assert record["blocked_phase"] == "validating"
+    assert record["failed_check"] == "Check 2 of 3"
+    assert record["error"] == "Test failed [redacted]"
+    assert "secret-value-for-test" not in str(record)
+    assert "worktree" not in record and "checks" not in record
+
+
+@pytest.mark.parametrize("state", ["blocked", "cancelled", "interrupted"])
+def test_public_retry_hint_keeps_publication_data_private(repair_dashboard, state):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    job = Repairs(config, store).enqueue(item["ref"], "owner")
+    job.update(status=state, retry_of="RF-0001")
+    if state == "interrupted":
+        job["interrupted_phase"] = "preparing"
+    assert public_repair(job)["reviewable"]
+    for field in ("commit_sha", "retried_by"):
+        public = public_repair({**job, field: "uncertain"})
+        assert public["reviewable"] is False
+        assert "commit_sha" not in public and "destination" not in public
+
+
+@pytest.mark.parametrize("status", ["blocked", "cancelled"])
+@pytest.mark.parametrize("newer", [True, False])
+def test_older_unpublished_failures_do_not_hide_an_allowed_fix(repair_dashboard, status, newer):
+    from opswatch.dashboard import public_repair, snapshot
+
+    config, store, item = repair_dashboard
+    jobs = Repairs(config, store)
+    legacy = jobs.enqueue(item["ref"], "owner")
+    jobs.update(legacy["id"], status)
+    with store.db:
+        store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload, '$.destination')")
+    old = jobs.get(legacy["id"])
+    assert "destination" not in old
+    assert "legacy_destination" not in public_repair(old)
+    if newer:
+        next_job = jobs.enqueue(item["ref"], "owner")
+        jobs.update(next_job["id"], "blocked", blocked_phase="validating")
+    attempts = snapshot(config)["repairs"]
+    assert len(attempts) == (2 if newer else 1)
+    assert all("legacy_destination" not in row for row in attempts)
+    assert all("reviewable" not in row for row in attempts)
+    fresh = jobs.enqueue(item["ref"], "dashboard")
+    assert fresh["status"] == "queued"
+    assert fresh["id"] not in {row["id"] for row in attempts}
+
+
+@pytest.mark.parametrize("key", ["commit_sha", "retry_of", "prior_pr", "changed_files", "checks"])
+def test_uncertain_older_blocked_attempt_still_refuses_an_ordinary_fix(repair_dashboard, key):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    jobs = Repairs(config, store)
+    legacy = jobs.enqueue(item["ref"], "owner")
+    jobs.update(legacy["id"], "blocked", **{key: "previous"})
+    with store.db:
+        store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload, '$.destination')")
+    public = public_repair(jobs.get(legacy["id"]))
+    assert public["legacy_destination"]
+    assert public["reviewable"] is False
+    with pytest.raises(ValueError, match="locally"):
+        jobs.enqueue(item["ref"], "dashboard")
+
+
+def test_legacy_failure_diagnostics_stay_local(repair_dashboard):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    job = Repairs(config, store).enqueue(item["ref"], "owner")
+    job.pop("destination")
+    job.update(
+        status="interrupted",
+        failed_check="python /private/check --flag sensitive",
+        error="/private/check exited 42: sensitive",
+    )
+    public = public_repair(job)
+    assert public["legacy_destination"]
+    assert "sensitive" not in str(public) and "/private" not in str(public)
+    assert "inspect locally" in public["failed_check"]
+
+
 async def test_agent_work_includes_jobs_outside_incident_history(repair_dashboard):
     config, store, item = repair_dashboard
     jobs = Repairs(config, store)

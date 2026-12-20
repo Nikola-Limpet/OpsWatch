@@ -218,6 +218,9 @@ async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "run", command)
     await worker.execute(job)
     assert jobs.get(job["id"])["status"] == "blocked"
+    assert jobs.get(job["id"])["blocked_phase"] == "validating"
+    assert jobs.get(job["id"])["failed_check"] == "Check 1 of 1 (python3)"
+    assert jobs.get(job["id"])["error"] == "test failed"
     assert not any("push" in args or args[:3] == ["gh", "pr", "create"] for args in calls)
     s.close()
 

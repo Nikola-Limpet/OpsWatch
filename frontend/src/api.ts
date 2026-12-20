@@ -99,27 +99,36 @@ export async function request<T>(
   }
 }
 
-export async function action<T>(path: string, body: unknown): Promise<T> {
-  const deadline = Date.now() + ACTION_TIMEOUT_MS;
+export async function action<T>(path: string, body: unknown, readSignal?: AbortSignal): Promise<T> {
+  const studio = new URL(path, window.location.origin).pathname === '/api/studio/actions';
+  const read = studio && body && typeof body === 'object' && 'action' in body &&
+    ['session_read', 'report_read', 'collection_read'].includes(String(body.action));
+  // A read can be abandoned safely. Writes need the full relay retention window.
+  const parent = read ? readSignal : undefined;
+  const deadline = Date.now() + (read ? 60_000 : ACTION_TIMEOUT_MS);
+  const timedOut = () => read
+    ? new Error('Your computer did not return the saved record within a minute. Check the bridge and try this read again.')
+    : waitingForComputer();
   const headers = {
     'Content-Type': 'application/json',
     'X-OpsWatch-Request-ID': crypto.randomUUID(),
   };
   const serialized = JSON.stringify(body);
   // Both Studio backends deduplicate this UUID. Legacy local actions may not.
-  const retrySubmission =
-    new URL(path, window.location.origin).pathname === '/api/studio/actions';
-  const signal = () =>
-    AbortSignal.timeout(Math.min(HTTP_TIMEOUT_MS, deadline - Date.now()));
+  const signal = () => {
+    const timeout = AbortSignal.timeout(Math.max(0, Math.min(HTTP_TIMEOUT_MS, deadline - Date.now())));
+    return parent ? AbortSignal.any([parent, timeout]) : timeout;
+  };
   const pause = () =>
     new Promise((resolve) =>
       setTimeout(
         resolve,
-        Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())),
+        Math.min(read ? 2000 : POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())),
       ),
     );
   let result: T & { command_id?: string };
   while (true) {
+    parent?.throwIfAborted();
     try {
       result = await request<T & { command_id?: string }>(path, {
         method: 'POST',
@@ -129,17 +138,24 @@ export async function action<T>(path: string, body: unknown): Promise<T> {
       });
       break;
     } catch (error) {
-      if (!retrySubmission || !isTransportFailure(error)) throw error;
-      if (Date.now() >= deadline) throw waitingForComputer();
+      if (!studio || !isTransportFailure(error)) throw error;
+      if (Date.now() >= deadline) throw timedOut();
       await pause();
-      if (Date.now() >= deadline) throw waitingForComputer();
+      if (Date.now() >= deadline) throw timedOut();
     }
   }
   if (!result?.command_id) return result;
   while (Date.now() < deadline) {
     await pause();
+    parent?.throwIfAborted();
     if (Date.now() >= deadline) break;
-    let command: { state: string; result?: T; error?: string };
+    let command: {
+      state: string;
+      result?: T;
+      error?: string;
+      late?: boolean;
+      awaiting_result?: boolean;
+    };
     try {
       command = await request<typeof command>(
         `/api/commands/${encodeURIComponent(result.command_id)}`,
@@ -152,7 +168,11 @@ export async function action<T>(path: string, body: unknown): Promise<T> {
       ) continue;
       throw error;
     }
-    if (command.state === 'done') return command.result as T;
+    if (command.state === 'done') {
+      if (command.late && !read) window.dispatchEvent(new Event('opswatch:late-confirmation'));
+      return command.result as T;
+    }
+    if (command.state === 'expired' && command.awaiting_result) continue;
     if (['error', 'expired'].includes(command.state)) {
       throw new Error(
         command.error ||
@@ -160,7 +180,7 @@ export async function action<T>(path: string, body: unknown): Promise<T> {
       );
     }
   }
-  throw waitingForComputer();
+  throw timedOut();
 }
 
 function waitingForComputer(): Error {

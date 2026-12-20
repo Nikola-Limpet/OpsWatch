@@ -3,6 +3,7 @@ import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { snapshotFixture } from '../../test/fixtures';
+import { healthFor } from '../../components/monitoring-summary';
 import type { Snapshot } from '../../types';
 import {
   ProjectsPage,
@@ -30,6 +31,11 @@ function mount(page: React.ReactNode, data = snapshotFixture()) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('React project monitoring workspace', () => {
+  it('distinguishes a limited snapshot from an empty query history', () => {
+    mount(<QueriesPage />, { ...snapshotFixture(), history_limited: true });
+    expect(screen.getByText(/Cloud history is limited/)).toBeVisible();
+    expect(screen.queryByText(/No query samples recorded/)).toBeNull();
+  });
   it('collapses project rows without changing monitored totals', async () => {
     const user = userEvent.setup();
     mount(<ProjectsPage />);
@@ -454,8 +460,7 @@ describe('incident evidence and recorded queries', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('shows why validation blocked a fix while preserving the agent summary', async () => {
-    const user = userEvent.setup();
+  it('shows why validation blocked a fix while preserving the agent summary', () => {
     const data = snapshotFixture();
     data.repairs = [{
       id: 'RF-0009', incident: 'OW-0001', status: 'blocked',
@@ -467,7 +472,10 @@ describe('incident evidence and recorded queries', () => {
     expect(screen.getByText('Fixed relative logo URLs.')).toBeVisible();
     expect(screen.getByText('Validation failed')).toBeVisible();
     expect(screen.getByText('bun run test --run')).toBeVisible();
-    await user.click(screen.getByText('View failure details'));
+    expect(screen.getByText('Stopped during validation.')).toBeVisible();
+    expect(screen.getByText('52 tests failed across eight files.').compareDocumentPosition(
+      screen.getByText('Fixed relative logo URLs.'),
+    ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText('52 tests failed across eight files.')).toBeVisible();
     const progress = screen.getByRole('list', { name: 'Repair progress' });
     expect(within(progress).getByText('Validate').closest('li')).toHaveAttribute('aria-current', 'step');
@@ -517,5 +525,127 @@ describe('incident evidence and recorded queries', () => {
     expect(within(detail).getByText(/Covered by RF-0009/)).toBeVisible();
     expect(within(detail).getByRole('link', { name: 'Review PR' })).toHaveAttribute('href', data.repairs[0].pr_url);
     expect(within(detail).queryByRole('button', { name: /Start fix|Retry fix/ })).not.toBeInTheDocument();
+  });
+});
+
+describe('repair lifecycle', () => {
+  const job = {
+    id: 'RF-0012', incident: 'OW-0001', status: 'interrupted', updated: 20,
+    interrupted_phase: 'coding',
+  };
+  const url = 'https://github.com/example/store/pull/27';
+
+  it('shows the validation failure above unverified notes in the incident', () => {
+    const data = snapshotFixture();
+    data.repairs = [{
+      ...job, status: 'blocked', blocked_phase: 'validating', failed_check: 'npm test',
+      error: 'Integration tests failed', summary: 'Fixed it',
+    }];
+    mount(<IncidentsPage />, data);
+    const detail = within(screen.getByRole('complementary', { name: 'Selected incident' }));
+    expect(detail.getByText('npm test')).toBeVisible();
+    expect(detail.getByText('Integration tests failed').compareDocumentPosition(
+      detail.getByText('Fixed it'),
+    ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(detail.getByRole('button', { name: 'Retry fix' })).toBeEnabled();
+  });
+
+  it.each([
+    { ...job, status: 'closed', pr_url: url },
+    job,
+  ])('limits $status retries to explicit local review', (repair) => {
+    const data = snapshotFixture();
+    data.repairs = [repair];
+    mount(<IncidentsPage />, data);
+    expect(screen.getByText('opswatch retry-repair RF-0012 --reviewed')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Review PR' })).toBeNull();
+    expect(healthFor(data, false).review).toBe(0);
+  });
+
+  it.each([
+    { ...job, interrupted_phase: 'publishing' },
+    { ...job, legacy_destination: true },
+    { ...job, status: 'closed', pr_url: 'https://github.com.evil.invalid/example/app/pull/9' },
+    { ...job, status: 'pr_open', pr_url: 'https://user@github.com/example/app/pull/9' },
+    { ...job, status: 'blocked', prior_pr: 'RF-0001', retry_of: 'RF-0001' },
+    { ...job, status: 'cancel_requested' },
+  ])('does not suggest unsafe actions for $status', (repair) => {
+    const data = snapshotFixture();
+    data.repairs = [repair];
+    mount(<IncidentsPage />, data);
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Review PR|View PR/ })).toBeNull();
+  });
+
+  it.each([
+    ['blocked', false], ['blocked', true], ['cancelled', false], ['cancelled', true],
+  ] as const)('keeps a safe legacy %s retry available with newer failure %s', (status, newer) => {
+    const data = snapshotFixture();
+    // The server sends no review flags for ordinary unpublished attempts,
+    // including those saved before repository destinations were recorded.
+    data.repairs = [{ id: job.id, incident: job.incident, updated: 20, status }];
+    if (newer) data.repairs.push({
+      id: 'RF-0013', incident: job.incident, updated: 21, status: 'blocked', blocked_phase: 'validating',
+    });
+    mount(<IncidentsPage />, data);
+    expect(screen.getByRole('button', { name: 'Retry fix' })).toBeEnabled();
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+  });
+
+  it.each(['blocked', 'cancelled'])('offers only local review after a %s reviewed retry', (status) => {
+    const data = snapshotFixture();
+    data.repairs = [
+      { ...job, retried_by: 'RF-0013', reviewable: false },
+      { id: 'RF-0013', incident: job.incident, retry_of: job.id, status, reviewable: true, updated: 21 },
+    ];
+    mount(<IncidentsPage />, data);
+    expect(screen.getByText('opswatch retry-repair RF-0013 --reviewed')).toBeVisible();
+    expect(screen.queryByText('opswatch retry-repair RF-0012 --reviewed')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+  });
+
+  it.each([
+    { ...job, status: 'cancelled', retry_of: 'RF-0003', reviewable: false },
+    { ...job, status: 'blocked', blocked_phase: 'publishing', reviewable: false },
+    { ...job, status: 'interrupted', reviewable: false },
+  ])('keeps unverified $status publication out of both retry paths', (attempt) => {
+    const data = snapshotFixture();
+    data.repairs = [attempt];
+    mount(<IncidentsPage />, data);
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+    expect(screen.getByText(/Inspect the branch and GitHub PRs/)).toBeVisible();
+  });
+
+  it('counts cancellation as active and a retried interruption only as history', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.repairs = [
+      { ...job, retried_by: 'RF-0013' },
+      { ...job, id: 'RF-0013', retry_of: job.id, updated: 10, status: 'cancel_requested' },
+    ];
+    expect(healthFor(data, false)).toMatchObject({ active: 1, blocked: 0, review: 0 });
+    mount(<RepairsPage />, data);
+    const filter = screen.getByLabelText('Filter agent work');
+    await user.selectOptions(filter, 'active');
+    expect(screen.getByText('Stopping fix')).toBeVisible();
+    await user.selectOptions(filter, 'blocked');
+    expect(screen.getByText('No matching agent work')).toBeVisible();
+    await user.selectOptions(filter, 'completed');
+    expect(screen.getByText('Retried as RF-0013.')).toBeVisible();
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+  });
+
+  it('keeps a resolved closed PR in history without retry instructions', async () => {
+    const data = snapshotFixture();
+    data.incidents[0].status = 'resolved';
+    data.repairs = [{ ...job, status: 'closed', pr_url: url }];
+    mount(<RepairsPage />, data);
+    await userEvent.selectOptions(screen.getByLabelText('Filter agent work'), 'completed');
+    expect(screen.getByText('PR closed')).toBeVisible();
+    expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute('href', url);
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
   });
 });

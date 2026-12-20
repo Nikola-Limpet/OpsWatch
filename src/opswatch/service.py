@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import logging
 import signal
+import sqlite3
 import time
 from pathlib import Path
 
@@ -59,6 +60,13 @@ def poll_covers_source(target: Target, incident) -> bool:
     return target.kind != "sentry" and not target.ingest_secret_env
 
 
+def _database_busy(error: Exception) -> bool:
+    return isinstance(error, sqlite3.OperationalError) and getattr(error, "sqlite_errorcode", 0) & 0xFF in {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    }
+
+
 class Service:
     def __init__(self, config: Config, store: Store, client: httpx.AsyncClient):
         self.config, self.store, self.client = config, store, client
@@ -70,6 +78,7 @@ class Service:
         self.semaphore = asyncio.Semaphore(config.concurrency)
         self.auto_lock = asyncio.Lock()
         self.delivery_lock = asyncio.Lock()
+        self.daemon = False
         self.next_check = {}
         self.enabled_targets = {t.id for t in config.targets if t.enabled}
         self.background: set[asyncio.Task] = set()
@@ -79,6 +88,19 @@ class Service:
             refresh_selection(self.config)
             if not target.enabled:
                 return
+            for alert in self.security.pending_alerts(target):
+                refresh_selection(self.config)
+                if not target.enabled:
+                    return
+                # Apply the normal diagnosis rules to fresh polled detections.
+                # Ingest, stale or incomplete evidence stays alert-only.
+                last = alert.evidence.get("last_request")
+                fresh = (
+                    isinstance(last, (int, float))
+                    and time.time() - self.config.policy.scan_window_seconds <= last <= time.time() + 30
+                    and alert.evidence.get("source") not in ("ingest", "unknown")
+                )
+                self._record_item(alert, allow_diagnosis=fresh)
             poll_started = time.time()
             items, events = await self.collector.collect(target)
             refresh_selection(self.config)
@@ -95,9 +117,19 @@ class Service:
                 return
             self._confirm_quiet(target, items, poll_started)
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
-        if self.telegram:
+        if self.telegram and not self.daemon:
             async with self.delivery_lock:
                 await self.telegram.deliver()
+
+    def _record_item(self, item: Observation, *, allow_diagnosis: bool = True):
+        diagnose = allow_diagnosis and self.config.agent.auto_diagnose and self.telegram is not None
+        notification = self.store.observe(item, self.config, include_escalation=diagnose)
+        if notification:
+            log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
+            if diagnose and (notification["event"] == "opened" or notification.get("first_escalation")):
+                task = asyncio.create_task(self.auto_diagnose(notification))
+                self.background.add(task)
+                task.add_done_callback(self.background.discard)
 
     def _observe_items(self, target: Target, items: list[Observation]) -> bool:
         for item in items:
@@ -106,13 +138,7 @@ class Service:
                 return False
             if target.ingest_secret_env and item.kind in QUIET_KINDS:
                 item.evidence["source"] = target.kind
-            notification = self.store.observe(item, self.config)
-            if notification:
-                log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
-                if self.config.agent.auto_diagnose and notification["event"] == "opened" and self.telegram:
-                    task = asyncio.create_task(self.auto_diagnose(notification))
-                    self.background.add(task)
-                    task.add_done_callback(self.background.discard)
+            self._record_item(item)
         refresh_selection(self.config)
         if not target.enabled:
             return False
@@ -199,6 +225,9 @@ class Service:
                 refresh_selection(self.config)
                 if not target.enabled:
                     continue
+                if self.daemon and _database_busy(result):
+                    log.warning("Monitor database busy. Retrying %s next cycle.", target.id)
+                    continue
                 if isinstance(result, Exception):
                     self.next_check[target.id] = time.monotonic() + target.interval_seconds
                     log.error("%s collection failed: %s", target.id, redact_text(str(result), 300))
@@ -217,7 +246,7 @@ class Service:
                         ),
                         self.config,
                     )
-        if self.telegram:
+        if self.telegram and not self.daemon:
             await self.telegram.deliver()
 
     async def external_heartbeat(self):
@@ -237,6 +266,33 @@ class Service:
             self.store.set("last_external_heartbeat", time.time())
         except Exception as error:
             log.warning("External heartbeat failed: %s", type(error).__name__)
+
+    async def _serve_telegram(self, *, polling=False):
+        backoff = 2
+        while not self.stopped.is_set():
+            try:
+                if polling:
+                    await self.telegram.poll(self.stopped)
+                    if self.stopped.is_set():
+                        return
+                    raise RuntimeError("Telegram polling exited")
+                await self.telegram.deliver()
+                delay = backoff = 2
+            except Exception as error:
+                log.warning(
+                    "Telegram %s failed (%s)", "poll" if polling else "delivery", type(error).__name__
+                )
+                if polling:
+                    try:
+                        self.telegram.polling_unavailable(True)
+                    except sqlite3.Error as db_error:
+                        log.warning("Telegram status write failed (%s)", type(db_error).__name__)
+                delay = max(backoff, getattr(error, "retry_after", 0))
+                backoff = min(60, backoff * 2)
+            try:
+                await asyncio.wait_for(self.stopped.wait(), delay)
+            except TimeoutError:
+                pass
 
     async def run(self):
         # One local poller and monitor per data directory; MCP readers may coexist.
@@ -266,8 +322,11 @@ class Service:
                     )
                 )
                 tasks.append(asyncio.create_task(server.serve()))
-            if self.telegram and self.config.telegram.mode == "standalone":
-                tasks.append(asyncio.create_task(self.telegram.poll(self.stopped)))
+            self.daemon = True
+            if self.telegram:
+                tasks.append(asyncio.create_task(self._serve_telegram()))
+                if self.config.telegram.mode == "standalone":
+                    tasks.append(asyncio.create_task(self._serve_telegram(polling=True)))
             log.info(
                 "Monitoring %s targets; policy dry_run=%s",
                 sum(t.enabled for t in self.config.targets),
@@ -278,24 +337,33 @@ class Service:
                 for task in tasks:
                     if task.done():
                         task.result()
-                now = time.monotonic()
-                # Resume a sleeping laptop with immediate checks, and record the monitoring gap.
-                if now - previous > MONITOR_TIMEOUT:
-                    self.next_check.clear()
-                    self.store.audit("monitor", "monitoring_gap", {"seconds": round(now - previous)})
-                previous = now
-                await self.cycle()
-                # A one-shot check also collects observations but cannot establish loop liveness.
-                self.store.set("heartbeat", time.time())
-                await self.external_heartbeat()
-                if self.store.get("last_prune", 0) < time.time() - 3600:
-                    self.store.prune(self.config.retention_days)
-                    self.store.set("last_prune", time.time())
+                try:
+                    now = time.monotonic()
+                    # Resume a sleeping laptop with immediate checks, and record the monitoring gap.
+                    if now - previous > MONITOR_TIMEOUT:
+                        self.next_check.clear()
+                        self.store.audit("monitor", "monitoring_gap", {"seconds": round(now - previous)})
+                    previous = now
+                    await self.cycle()
+                    needs_restart = self.config._monitor_restart_required
+                    if needs_restart != self.store.get("monitor_restart_required", False):
+                        self.store.set("monitor_restart_required", needs_restart)
+                    # A one-shot check also collects observations but cannot establish loop liveness.
+                    self.store.set("heartbeat", time.time())
+                    await self.external_heartbeat()
+                    if self.store.get("last_prune", 0) < time.time() - 3600:
+                        self.store.prune(self.config.retention_days)
+                        self.store.set("last_prune", time.time())
+                except sqlite3.OperationalError as error:
+                    if not _database_busy(error):
+                        raise
+                    log.warning("Monitor database busy. Retrying on the next cycle.")
                 try:
                     await asyncio.wait_for(self.stopped.wait(), 2)
                 except TimeoutError:
                     pass
         finally:
+            self.daemon = False
             for task in [*tasks, *self.background]:
                 task.cancel()
             await asyncio.gather(*tasks, *self.background, return_exceptions=True)

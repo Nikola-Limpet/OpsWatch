@@ -182,6 +182,7 @@ def parse_logs(
                     str(path),
                     status,
                     bool(ip) and (platform_http or target.trusted_access_log),
+                    pushed=pushed,
                 )
             )
         level = str(nested.get("level", record.get("level", ""))).lower()
@@ -220,6 +221,8 @@ def parse_logs(
                     "message": redact_text(message, 1200),
                     "path": urlsplit(str(path)).path if path else None,
                     "status": status,
+                    "request_id": record.get("requestId") or nested.get("request_id"),
+                    "deployment_id": record.get("deploymentId") or nested.get("deployment_id"),
                 },
                 "critical" if level in {"fatal", "critical"} else "warning",
                 True,
@@ -228,6 +231,33 @@ def parse_logs(
             )
         )
     return observations, events
+
+
+def _collection_failure(target, error):
+    detail = str(error)
+    text = detail.lower()
+    next_step = "Check CLI login, permissions, network, and this target's settings."
+    if target.kind == "railway" and "different account" in text:
+        detail = "The Railway CLI is signed into a different account."
+        next_step = "Reconnect the configured Railway account. Verify its identity before resuming checks."
+    elif target.kind == "railway" and ("session refresh failed" in text or "session has expired" in text):
+        detail = "The saved Railway session could not be refreshed."
+        next_step = "Check connectivity and reconnect this Railway account if its session has expired."
+    elif target.kind == "sentry" and re.search(r"\b403\b", text):
+        detail = "Sentry denied issue access (HTTP 403)."
+        next_step = "Verify Sentry organization membership and read access to this project's issues."
+    elif target.kind == "vercel" and "not a valid project name" in text:
+        detail = "The Vercel project could not be found in the selected team."
+        next_step = "Check the Vercel team and project name against the configured production domain."
+    return Observation(
+        target.id,
+        "collector",
+        "monitoring",
+        False,
+        "Monitor cannot collect data",
+        {"error": redact_text(detail, 800)},
+        next_step=next_step,
+    )
 
 
 class Collector:
@@ -277,20 +307,34 @@ class Collector:
         try:
             observations, events = await method(target)
         except Exception as error:
-            return [
-                Observation(
-                    target.id,
-                    "collector",
-                    "monitoring",
-                    False,
-                    "Monitor cannot collect data",
-                    {"error": redact_text(str(error), 800)},
-                    "warning",
-                    False,
-                    next_step="Check CLI login, permissions, network, and this target's settings.",
+            observations, events = [_collection_failure(target, error)], []
+            # Provider access may have changed. Never send private headers or
+            # credentials to a host we could not verify through that provider.
+            if target.kind not in {"vercel", "railway"} or not target.url or target.headers_env:
+                return observations, events
+            url = urlsplit(target.url)
+            if "@" in url.netloc or url.query:
+                return observations, events
+        else:
+            observations.append(
+                Observation(target.id, "collector", "monitoring", True, "Collector connected")
+            )
+        # Keep HTTP availability separate from deploy and log coverage. A
+        # reachable endpoint does not authorize resolving an unobserved error.
+        if target.kind in {"vercel", "railway"} and target.url:
+            try:
+                observations.extend(await self.health(target))
+            except (ValueError, TypeError, OSError, httpx.HTTPError):
+                observations.append(
+                    Observation(
+                        target.id,
+                        "http-probe",
+                        "monitoring",
+                        False,
+                        "Health probe could not run",
+                        next_step="Check the configured URL and HTTP headers.",
+                    )
                 )
-            ], []
-        observations.append(Observation(target.id, "collector", "monitoring", True, "Collector connected"))
         return observations, events
 
     async def health(self, target: Target) -> list[Observation]:
@@ -317,6 +361,12 @@ class Collector:
                     "http_status": response.status_code,
                     "latency_ms": elapsed,
                     "body_check": bool(target.body_contains),
+                    "observed_at": time.time(),
+                    "response_headers": {
+                        key: redact_text(response.headers[key], 160)
+                        for key in ("x-vercel-id", "x-request-id", "x-vercel-cache")
+                        if key in response.headers
+                    },
                 }
                 challenged = response.headers.get("x-vercel-mitigated") == "challenge"
                 if challenged:
@@ -353,7 +403,7 @@ class Collector:
                 else "Health endpoint latency within threshold"
                 if healthy
                 else "No latency sample",
-                {"latency_ms": elapsed, "threshold_ms": target.slow_ms},
+                {**evidence, "latency_ms": elapsed, "threshold_ms": target.slow_ms},
             )
         )
         observations.append(
@@ -377,7 +427,12 @@ class Collector:
         return await self.health(target), []
 
     async def railway(self, target: Target):
-        env = await railway_account_env(self.config.account_for(target), self.client)
+        # A monitoring-only login must never become the edge firewall identity.
+        # Keep the configured account and the target's project grouping intact.
+        account = self.config.account_for(target)
+        if target.railway_monitor_cli_user_id:
+            account = Account(name=account.name, cli_user_id=target.railway_monitor_cli_user_id)
+        env = await railway_account_env(account, self.client)
         context = [
             "--project",
             target.project,
@@ -417,13 +472,14 @@ class Collector:
             )
         ]
         events = []
-        if target.url:
-            observations.extend(await self.health(target))
         if target.logs:
             for http in (False, True):
                 log_key = "http-logs" if http else "runtime-logs"
                 collected, oldest, since = self.log_window(target, log_key)
                 try:
+                    if account.cli_user_id and not account.credentials_path and not account.token_env:
+                        # Each command reads the active CLI profile independently.
+                        env = account_env("railway", account)
                     records, incomplete = parse_log_page(
                         await run(
                             [
@@ -495,6 +551,7 @@ class Collector:
                 {
                     "state": state,
                     "deployment_url": latest.get("url"),
+                    "deployment_id": latest.get("uid") or latest.get("id"),
                     "project": target.project,
                     "account": target.account,
                 },
@@ -517,8 +574,6 @@ class Collector:
                 "Deployment and log checks remain active.",
             )
         )
-        if target.url:
-            observations.extend(await self.health(target))
         events = []
         if target.logs:
             collected, oldest, since = self.log_window(target, "runtime-logs")

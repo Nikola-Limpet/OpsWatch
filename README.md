@@ -25,7 +25,9 @@ This is my personal side project. The source is public so others can explore and
 
 Repairs do **not** merge, deploy, or run production migrations. Automatic diagnosis, automatic repairs, and firewall blocking are separate settings and are disabled in the example configuration.
 
-Use the [incident response guide](docs/configuration.md) to check coverage, choose when to start a repair, and verify the result in production.
+Use the [workflow and recovery guide](docs/workflows.md) to see who handles each step and what to do
+when a job stops. The [incident response guide](docs/configuration.md) covers monitoring setup,
+repair eligibility and verification in production.
 
 ## Dashboard
 
@@ -125,8 +127,9 @@ not refresh this heartbeat. Collection and processing results expire after three
 intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
 coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
 Vercel health URLs, unavailable query statistics, the repair worker when enabled
-(60 seconds), and Telegram alerts
-that failed delivery or have waited over three minutes. It cannot verify that a person
+(60 seconds), and the Studio heartbeat when work is queued or running (60 seconds).
+It flags saved monitor settings that need a restart, unavailable standalone Telegram
+commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
 
 If the monitor's machine sleeps or loses power, a local command cannot alert you. To use
@@ -179,6 +182,11 @@ with the reference from `opswatch repairs`. A queued job stops immediately. For 
 job, wait for `cancelled` before retrying. Once publication starts, inspect the branch
 and draft PR directly. Cancellation cannot undo a push.
 
+The worker checks one recorded PR per minute in rotation. It can record a merge, closure
+or reopening after checking the GitHub repository, URL, base and head branch. Read failures
+leave the existing state in place. For an interrupted repair or a closed, unmerged PR,
+follow the [reviewed retry procedure](docs/workflows.md#review-a-repair-before-retrying).
+
 The worker checks the saved target selection, repository destination and cancellation state between
 phases. Automatic work also requires current, repeated error evidence. A queued job created before
 destination tracking is cancelled on upgrade. Confirm the mapping and queue it again if needed.
@@ -202,14 +210,17 @@ reference and check count. Review the detailed summary and command list locally 
 **Agent Studio** has persistent, scoped sessions. Choose the whole workspace, a project, or an
 individual service, then use the investigator, report, or improvement role. Each run records its
 redacted application context, source references, workflow preference revision, and job status.
-Conversations survive navigation and worker restarts. Failed or interrupted runs stay visible;
-they are not replaced with simulated answers. The engine uses the configured Hermes or Codex backend.
+Conversations survive navigation and worker restarts. **Retry job** creates one new request
+with fresh evidence for a failed or interrupted job. A report keeps its original date range.
+The engine uses the configured Hermes or Codex backend.
 
 ### Investigation credentials
 
 Diagnoses and Studio jobs start with a limited environment. Codex uses its saved CLI login
 or `CODEX_API_KEY` and starts in an empty temporary directory. See the
 [Codex authentication guide](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
+Hermes must support `chat --quiet --query-file -` to receive prompts through standard input.
+OpsWatch does not fall back to putting a prompt in the process arguments.
 Hermes uses its saved provider login or the selected provider's supported environment
 variables. For custom OpenAI-compatible endpoints it receives `OPENAI_BASE_URL` and
 `OPENAI_API_KEY`. OpsWatch rewrites its dedicated Hermes profile's `config.yaml` on

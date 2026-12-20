@@ -23,6 +23,9 @@ export function QueriesPage() {
           <p>
             Recorded interval averages. Viewing this page does not execute SQL.
           </p>
+          {data.history_limited ? (
+            <p>Cloud history is limited. Open the local dashboard for all recorded samples.</p>
+          ) : null}
         </div>
       </div>
       {data.queries.slice(0, limit).map((query, index) => (
@@ -66,7 +69,7 @@ export function QueriesPage() {
           </details>
         </article>
       ))}
-      {!data.queries.length ? (
+      {!data.queries.length && !data.history_limited ? (
         <Empty title="No query samples recorded">
           Enabled database targets report interval averages once enough query
           calls have been observed.

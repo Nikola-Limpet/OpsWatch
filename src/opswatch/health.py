@@ -13,6 +13,7 @@ from .config import Config, Target
 # The monitor runs its loop even between infrequent target checks.
 MONITOR_TIMEOUT = 180
 REPAIR_TIMEOUT = 60
+STUDIO_TIMEOUT = 60
 
 
 def recent(timestamp: float | None, now: float, limit: int) -> bool:
@@ -75,11 +76,11 @@ def _coverage_keys(target: Target, checks: dict):
         yield key
 
 
-def _read_health_data(config: Config) -> tuple[dict, dict, int]:
+def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
     """Read only heartbeat timestamps, monitoring results and delivery counts."""
     database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
     state, checks = {}, {}
-    delivery_problems = 0
+    delivery_problems = studio_work = 0
     if database.exists():
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.execute("BEGIN")
@@ -87,7 +88,8 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int]:
                 name: json.loads(value)
                 for name, value in db.execute(
                     "SELECT name, value FROM state WHERE name IN "
-                    "('heartbeat', 'repair_heartbeat', 'last_external_heartbeat')"
+                    "('heartbeat', 'repair_heartbeat', 'studio_heartbeat', 'last_external_heartbeat', "
+                    "'telegram_unavailable', 'monitor_restart_required')"
                 )
             }
             checks = {
@@ -96,13 +98,18 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int]:
                     "SELECT target, key, healthy, checked FROM checks WHERE kind='monitoring'"
                 )
             }
+            # Studio is optional and its tables are created on the first use.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_jobs'").fetchone():
+                studio_work = db.execute(
+                    "SELECT count(*) FROM studio_jobs WHERE status IN ('queued','running')"
+                ).fetchone()[0]
             if config.telegram.enabled:
                 delivery_problems = db.execute(
                     "SELECT count(*) FROM outbox WHERE attempts > 0 OR created < ?",
                     (time.time() - MONITOR_TIMEOUT,),
                 ).fetchone()[0]
 
-    return state, checks, delivery_problems
+    return state, checks, delivery_problems, studio_work
 
 
 def _coverage_problems(targets: list[Target], checks: dict, now: float) -> list[dict]:
@@ -123,7 +130,7 @@ def _coverage_problems(targets: list[Target], checks: dict, now: float) -> list[
 
 
 def health_report(config: Config) -> dict:
-    state, checks, delivery_problems = _read_health_data(config)
+    state, checks, delivery_problems, studio_work = _read_health_data(config)
     now = time.time()
     monitor = monitor_status(state.get("heartbeat"), now)
     problems = []
@@ -139,6 +146,13 @@ def health_report(config: Config) -> dict:
     ):
         if enabled and not recent(state.get(key), now, limit):
             problems.append({"check": key, "status": "stale" if state.get(key) else "missing"})
+    if studio_work and not recent(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT):
+        status = "stale" if state.get("studio_heartbeat") else "missing"
+        problems.append({"check": "studio_heartbeat", "status": status, "count": studio_work})
+    if state.get("monitor_restart_required"):
+        problems.append({"check": "monitor_settings", "status": "restart_required"})
+    if config.telegram.enabled and config.telegram.mode == "standalone" and state.get("telegram_unavailable"):
+        problems.append({"check": "telegram", "status": "unavailable"})
     if delivery_problems:
         problems.append({"check": "telegram", "status": "delayed", "count": delivery_problems})
     return {

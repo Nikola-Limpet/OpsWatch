@@ -130,9 +130,16 @@ class PostgresRelay:
             """)
 
     @contextmanager
-    def _transaction(self, identities=()):
+    def _transaction(self, identities=(), *, include_snapshot=True):
         with self._connect() as db:
-            row = db.execute("SELECT * FROM opswatch_relay_state WHERE id=1 FOR UPDATE").fetchone()
+            # Receipt polling and bridge acknowledgements only need the lock
+            # and timestamps. Never load or rewrite a full snapshot for them.
+            query = (
+                "SELECT snapshot,last_seen,published_at FROM opswatch_relay_state WHERE id=1 FOR UPDATE"
+                if include_snapshot
+                else "SELECT last_seen,published_at FROM opswatch_relay_state WHERE id=1 FOR UPDATE"
+            )
+            row = db.execute(query).fetchone()
             if not row:
                 raise RuntimeError("Relay schema is not initialized")
             db.execute(
@@ -143,7 +150,7 @@ class PostgresRelay:
                 (sorted(READ_ACTIONS), self.clock() - READ_RESULT_RETENTION),
             )
             data = RelayData(
-                snapshot=row["snapshot"],
+                snapshot=row.get("snapshot"),
                 last_seen=row["last_seen"],
                 published_at=row["published_at"],
                 commands=[
@@ -158,14 +165,15 @@ class PostgresRelay:
             )
             before = copy.deepcopy(data)
             yield data
-            if (data.snapshot, data.last_seen, data.published_at) != (
-                before.snapshot,
-                before.last_seen,
-                before.published_at,
-            ):
+            if data.snapshot != before.snapshot:
                 db.execute(
                     "UPDATE opswatch_relay_state SET snapshot=%s,last_seen=%s,published_at=%s WHERE id=1",
                     (Jsonb(data.snapshot), data.last_seen, data.published_at),
+                )
+            elif (data.last_seen, data.published_at) != (before.last_seen, before.published_at):
+                db.execute(
+                    "UPDATE opswatch_relay_state SET last_seen=%s,published_at=%s WHERE id=1",
+                    (data.last_seen, data.published_at),
                 )
             old_commands = {c["id"]: c for c in before.commands}
             removed = old_commands.keys() - {c["id"] for c in data.commands}
@@ -263,13 +271,21 @@ class PostgresRelay:
             return command_id
 
     def command(self, identity: str):
-        with self._transaction([identity]) as data:
+        with self._transaction([identity], include_snapshot=False) as data:
             expire(data.commands, self.clock())
             command = next((c for c in data.commands if c["id"] == identity), None)
-            return {key: command[key] for key in ("id", "state", "result", "error")} if command else None
+            if not command:
+                return None
+            receipt = {key: command[key] for key in ("id", "state", "result", "error")}
+            if command.get("late"):
+                receipt["late"] = True
+            if command["state"] == "expired" and command["lease_until"]:
+                receipt["awaiting_result"] = True
+            return receipt
 
     def sync(self, payload: dict):
-        with self._transaction([result["id"] for result in payload.get("results", [])]) as data:
+        ids = [result["id"] for result in payload.get("results", [])]
+        with self._transaction(ids, include_snapshot=False) as data:
             now = self.clock()
             data.last_seen = now
             if "snapshot" in payload:
@@ -284,12 +300,17 @@ class PostgresRelay:
                 command = commands.get(result["id"])
                 if not command or command["state"] == "pending":
                     continue
-                if command["state"] == "running":
+                # Expiry prevents a new lease. It cannot undo a mutation that
+                # the bridge already performed. Accept the first receipt only.
+                late = command["state"] == "expired" and bool(command["lease_until"])
+                if command["state"] == "running" or late:
                     command.update(
                         state="error" if result.get("error") is not None else "done",
                         result=copy.deepcopy(result.get("result")),
                         error=result.get("error"),
                     )
+                    if late:
+                        command["late"] = True
                 if command["id"] not in acknowledged:
                     acknowledged.append(command["id"])
             head = next((c for c in data.commands if c["state"] in {"pending", "running"}), None)

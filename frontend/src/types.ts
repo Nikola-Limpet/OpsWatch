@@ -73,7 +73,13 @@ export interface Repair {
   summary?: string;
   error?: string | null;
   blocked_phase?: string | null;
+  interrupted_phase?: string | null;
+  retry_of?: string | null;
+  retried_by?: string | null;
+  prior_pr?: string | null;
   failed_check?: string | null;
+  legacy_destination?: boolean;
+  reviewable?: boolean;
   superseded_by?: string | null;
   pr_url?: string | null;
   updated: number;
@@ -88,7 +94,7 @@ export interface QuerySample extends Check {
 export interface Snapshot {
   generated_at: number;
   timezone: string;
-  monitor: { status: string; last_cycle: number | null };
+  monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
   repair_worker?: { status: string; last_cycle?: number | null };
   summary: {
     total: number;
@@ -102,6 +108,7 @@ export interface Snapshot {
   selection_editable: boolean;
   incidents: Incident[];
   incidents_limit?: number;
+  history_limited?: boolean;
   queries: QuerySample[];
   repairs: Repair[];
   investigations?: Investigation[];
@@ -109,6 +116,9 @@ export interface Snapshot {
   automation?: {
     auto_fix?: boolean;
     daily_limit?: number;
-    notifications?: boolean;
+    notifications?: 'all' | 'important';
+    telegram_enabled?: boolean;
+    telegram_unavailable?: boolean;
+    warning_after_seconds?: number;
   };
 }

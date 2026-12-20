@@ -6,7 +6,13 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { Mascot } from '../brand';
-import { age, jobPresentation, number } from '../components';
+import {
+  age,
+  jobPresentation,
+  latestRepairs,
+  repairBlocked,
+  number,
+} from '../components';
 import type { Service, Snapshot } from '../types';
 import { Alert, AlertDescription } from './ui/alert';
 import { Badge } from './ui/badge';
@@ -32,9 +38,7 @@ export function healthFor(data: Snapshot, failed: boolean) {
         .length,
     review: data.repairs.filter((job) => job.status === 'pr_open').length,
     blocked:
-      data.repairs.filter((job) =>
-        ['blocked', 'interrupted'].includes(job.status),
-      ).length +
+      [...latestRepairs(data.repairs).values()].filter(repairBlocked).length +
       investigations.filter((job) =>
         ['failed', 'interrupted'].includes(job.status),
       ).length,

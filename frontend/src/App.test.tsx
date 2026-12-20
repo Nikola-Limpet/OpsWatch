@@ -7,6 +7,30 @@ import { App, createAppRouter, redirectLegacyHash } from './App';
 import { snapshotFixture } from './test/fixtures';
 
 describe('React dashboard routing and freshness', () => {
+  it('keeps local service warnings visible when a late confirmation is dismissed', async () => {
+    const client = new QueryClient();
+    const data = snapshotFixture();
+    data.monitor.restart_required = true;
+    data.automation = { telegram_unavailable: true };
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/projects'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    await screen.findByText(/Some saved monitoring settings are not active/);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('opswatch:late-confirmation'));
+    });
+    expect(screen.getByText(/confirmed the request late/)).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(/confirmed the request late/)).toBeNull();
+    expect(screen.getByText(/Telegram commands are unavailable/)).toBeVisible();
+    expect(screen.getByText(/Some saved monitoring settings are not active/)).toBeVisible();
+  });
   it('keeps the current navigation destination selected for saved detail URLs', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },

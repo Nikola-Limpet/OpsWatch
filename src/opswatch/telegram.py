@@ -26,6 +26,10 @@ class PlainText(HTMLParser):
         self.parts.append(data)
 
 
+class TelegramTransportError(RuntimeError):
+    """A failed connection or an unreadable response affects the entire batch."""
+
+
 class TelegramError(RuntimeError):
     def __init__(self, message: str, code: int = 0, retry_after: float = 0):
         super().__init__(message)
@@ -60,7 +64,9 @@ class Telegram:
             )
             result = response.json()
         except (httpx.HTTPError, ValueError) as error:
-            raise RuntimeError(f"Telegram {method} transport failed: {type(error).__name__}") from None
+            raise TelegramTransportError(
+                f"Telegram {method} transport failed: {type(error).__name__}"
+            ) from None
         if not result.get("ok"):
             raise TelegramError(
                 "Telegram rejected " + method + ": " + redact_text(result.get("description", "error")),
@@ -121,12 +127,18 @@ class Telegram:
                         "telegram_delivery_error",
                         {"time": time.time(), "error": redact_text(str(error), 500)},
                     )
+                    if isinstance(error, (TelegramTransportError, httpx.TransportError, OSError)):
+                        delay = max(8, delay)
                     if delay:
                         self.store.set("telegram_retry_at", time.time() + delay)
                         break
                     continue
                 self.store.delivered(row["id"], item)
                 self.store.set("telegram_last_delivery", time.time())
+
+    def polling_unavailable(self, unavailable: bool):
+        if self.store.get("telegram_unavailable", False) != unavailable:
+            self.store.set("telegram_unavailable", unavailable)
 
     async def poll(self, stopped: asyncio.Event):
         info = await self.api("getWebhookInfo", {})
@@ -162,6 +174,7 @@ class Telegram:
                         "allowed_updates": ["message"],
                     },
                 )
+                self.polling_unavailable(False)
                 for update in updates:
                     message = update.get("message", {})
                     allowed = (
@@ -172,6 +185,7 @@ class Telegram:
                         await self.command(message.get("text", ""), str(message["from"]["id"]))
                     self.store.set("telegram_offset", update["update_id"] + 1)
             except Exception as error:
+                self.polling_unavailable(True)
                 self.store.set("telegram_error", {"time": time.time(), "error": redact_text(str(error), 500)})
                 try:
                     await asyncio.wait_for(stopped.wait(), 5)

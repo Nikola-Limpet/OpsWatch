@@ -7,7 +7,9 @@ import {
 } from "@/components/ui/native-select";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
-import { useState, type FormEvent } from "react";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useSnapshot } from "../../api";
+import { useEffect, useState, type FormEvent } from "react";
 import { useForm } from "@tanstack/react-form";
 import {
   ArrowUpRight,
@@ -532,8 +534,17 @@ function ProblemStack({
   hasMore: boolean;
 }) {
   const savedProblems = useStudioCollection("problems", problems, hasMore);
-  const [filter, setFilter] = useState("open");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState(() =>
+    new URLSearchParams(window.location.search).get("problem"),
+  );
+  const [filter, setFilter] = useState(selected ? "all" : "open");
+  useEffect(() => {
+    if (window.location.hash === "#problems") {
+      document.getElementById("problems")?.scrollIntoView?.();
+    }
+  }, []);
+  const missing =
+    selected && !savedProblems.items.some((problem) => problem.id === selected);
   const weight = { high: 0, medium: 1, low: 2 };
   const visible = savedProblems.items
     .filter(
@@ -548,9 +559,10 @@ function ProblemStack({
         weight[a.priority] - weight[b.priority] || b.updated - a.updated,
     );
   const current =
-    visible.find((problem) => problem.id === selected) ?? visible[0];
+    visible.find((problem) => problem.id === selected) ??
+    (missing ? undefined : visible[0]);
   return (
-    <section className="panel studio-problem-stack">
+    <section id="problems" className="panel studio-problem-stack">
       <div className="studio-section-heading">
         <div className="studio-section-title">
           <h2>Problem stack</h2>
@@ -559,6 +571,11 @@ function ProblemStack({
         <p className="muted">
           Review proposals before accepting work. Status changes record your
           decision.
+          {missing
+            ? savedProblems.hasMore
+              ? " Load older problems to find the linked proposal."
+              : " The linked proposal is unavailable."
+            : null}
         </p>
         <Field className="studio-problem-filter" orientation="horizontal">
           <FieldLabel htmlFor="problem-filter">Show</FieldLabel>
@@ -630,6 +647,92 @@ function ProblemStack({
     </section>
   );
 }
+const stages = {
+  evidence: {
+    owner: "Monitor",
+    result: "Check when the service last reported. Open the incident to see which checks failed and whether the collector could reach the service.",
+    action: "Inspect incidents",
+    href: "/incidents",
+  },
+  hypothesis: {
+    owner: "Investigator",
+    result: "Ask for a likely cause and the evidence behind it. The investigator saves its findings in the conversation and cannot change code.",
+    action: "Open Agent Studio",
+    href: "/studio",
+  },
+  plan: {
+    owner: "Repair worker",
+    result: "For eligible incidents with a mapped repository, the worker tests a change in isolation. Review the checks and any draft pull request before merging.",
+    action: "Review agent work",
+    href: "/agents",
+  },
+  verify: {
+    owner: "Project owner and monitor",
+    result: "After deployment, compare fresh checks with the original failure. A quiet interval alone cannot confirm recovery.",
+    action: "Check projects",
+    href: "/projects",
+  },
+  report: {
+    owner: "Report agent",
+    result: "Choose a project and time window. The agent saves a report with recorded incidents, actions and gaps in the evidence.",
+    action: "Open reports",
+    href: "/reports",
+  },
+  learn: {
+    owner: "Improvement agent",
+    result: "Review recurring problems and the evidence for each proposal. Accepting a proposal records your decision without starting a repair.",
+    action: "Review proposals",
+    href: "#problems",
+  },
+};
+
+function WorkflowGuide({ steps }: { steps: string[] }) {
+  const policy = useSnapshot().data?.automation;
+  const delay = policy?.warning_after_seconds;
+  const showDelay =
+    policy?.telegram_enabled && policy.notifications === "important" &&
+    delay !== undefined && delay > 0;
+  const known = steps.filter(
+    (step): step is keyof typeof stages => Object.hasOwn(stages, step),
+  );
+  if (!known.length) return null;
+  return (
+    <Tabs defaultValue={known[0]} className="panel studio-workflow-intro">
+      <TabsList aria-label="Engineering workflow">
+        {known.map((step) => (
+          <TabsTrigger key={step} value={step}>
+            {step[0].toUpperCase() + step.slice(1)}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      {known.map((step) => {
+        const stage = stages[step];
+        return (
+          <TabsContent key={step} value={step}>
+            <div className="studio-section-heading">
+              <h2>{stage.owner}</h2>
+              <p className="muted">{stage.result}</p>
+              {step === "evidence" && showDelay ? (
+                <p className="muted">
+                  Telegram skips warnings that clear in under{" "}
+                  {delay % 60 === 0
+                    ? `${delay / 60} minute${delay === 60 ? "" : "s"}`
+                    : `${delay} second${delay === 1 ? "" : "s"}`}.
+                </p>
+              ) : null}
+            </div>
+            <Button asChild variant="outline" size="sm">
+              <a href={stage.href}>
+                {stage.action}<ArrowUpRight data-icon="inline-end" />
+              </a>
+            </Button>
+          </TabsContent>
+        );
+      })}
+    </Tabs>
+  );
+}
+
 export function WorkflowPage() {
   const query = useStudio();
   const data = query.data;
@@ -637,7 +740,7 @@ export function WorkflowPage() {
     <div className="studio-page">
       <PageHeading
         title="Workflow"
-        action={data ? <WorkerState worker={data.worker} /> : null}
+        action={data ? <WorkerState compact worker={data.worker} /> : null}
       >
         Your engineering preferences and reviewable improvement work.
       </PageHeading>
@@ -647,17 +750,13 @@ export function WorkflowPage() {
         <ErrorNotice error={query.error} retry={() => void query.refetch()} />
       ) : data ? (
         <>
-          <div className="studio-workflow-intro">
-            <ol className="studio-workflow-ribbon">
-              {data.preferences.workflow.map((step) => (
-                <li key={step}>{humanize(step)}</li>
-              ))}
-            </ol>
-            <p className="studio-small muted">
-              Saved preferences guide agent behavior. Review recurring problems
-              before accepting work.
-            </p>
-          </div>
+          {query.error ? (
+            <ErrorNotice
+              error={query.error}
+              retry={() => void query.refetch()}
+            />
+          ) : null}
+          <WorkflowGuide steps={data.preferences.workflow} />
           {data.pstack ? <PstackGuide catalog={data.pstack} /> : null}
           <div className="studio-workflow-grid">
             <PreferenceEditor preferences={data.preferences} />

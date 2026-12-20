@@ -125,6 +125,7 @@ class Target(Model):
     kind: Literal["http", "railway", "vercel", "sentry", "postgres", "server", "logfile"]
     interval_seconds: int = Field(60, ge=10, le=86400)
     account: str = "default"
+    railway_monitor_cli_user_id: str | None = Field(default=None, min_length=1, max_length=256)
     url: str | None = None
     expected_status: list[int] = Field(default_factory=lambda: list(range(200, 400)))
     body_contains: str | None = None
@@ -155,6 +156,8 @@ class Target(Model):
 
     @model_validator(mode="after")
     def required_fields(self):
+        if self.railway_monitor_cli_user_id is not None and self.kind != "railway":
+            raise ValueError("railway_monitor_cli_user_id requires a Railway target")
         if self.blocker.kind == "railway-edge" and self.kind != "railway":
             raise ValueError("railway-edge blocking requires a Railway target")
         required = {

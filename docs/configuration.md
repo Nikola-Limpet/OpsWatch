@@ -23,6 +23,16 @@ For an alert when the host goes offline, set `heartbeat_url_env` to the **name**
 private environment variable holding an independent heartbeat URL. Configure a
 missed-ping alert at the receiver and test it in a separate workspace.
 
+### Restore Railway monitoring separately
+
+A Railway target can set `railway_monitor_cli_user_id` to the verified ID of the local
+Railway CLI user. This applies only to deployment, runtime log and HTTP log reads on
+that target. The configured account still controls discovery and any existing edge
+firewall integration. OpsWatch refuses the reads if the CLI switches accounts.
+Keep the ID in the private configuration. Restart the monitor after changing it.
+Remove this optional setting before returning to an older release that does not
+recognize it.
+
 ## Review unattended settings
 
 Run `uv run opswatch safety --json` for the configured repair, ingestion and firewall

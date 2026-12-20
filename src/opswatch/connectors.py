@@ -427,7 +427,12 @@ class Collector:
         return await self.health(target), []
 
     async def railway(self, target: Target):
-        env = await railway_account_env(self.config.account_for(target), self.client)
+        # A monitoring-only login must never become the edge firewall identity.
+        # Keep the configured account and the target's project grouping intact.
+        account = self.config.account_for(target)
+        if target.railway_monitor_cli_user_id:
+            account = Account(name=account.name, cli_user_id=target.railway_monitor_cli_user_id)
+        env = await railway_account_env(account, self.client)
         context = [
             "--project",
             target.project,
@@ -472,6 +477,9 @@ class Collector:
                 log_key = "http-logs" if http else "runtime-logs"
                 collected, oldest, since = self.log_window(target, log_key)
                 try:
+                    if account.cli_user_id and not account.credentials_path and not account.token_env:
+                        # Each command reads the active CLI profile independently.
+                        env = account_env("railway", account)
                     records, incomplete = parse_log_page(
                         await run(
                             [

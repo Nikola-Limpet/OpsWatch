@@ -1,7 +1,8 @@
 import { External, safeURL } from '../../components';
-import type { Incident, Repair } from '../../types';
+import type { Incident, PullRequestReview, Repair } from '../../types';
+import { ReviewFindings } from './review-findings';
 
-function trustedPullRequest(job: Repair) {
+export function trustedPullRequest(job: Repair | PullRequestReview) {
   const url = safeURL(job.pr_url);
   return url &&
     /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*\/?$/.test(url)
@@ -9,7 +10,11 @@ function trustedPullRequest(job: Repair) {
     : null;
 }
 
-export function PullRequestLink({ job }: { job: Repair }) {
+export function PullRequestLink({
+  job,
+}: {
+  readonly job: Repair | PullRequestReview;
+}) {
   const href = trustedPullRequest(job);
   if (!href) return null;
   const review = ['pr_open', 'superseded'].includes(job.status);
@@ -54,7 +59,9 @@ function reviewedRetry(job: Repair, incident?: Incident) {
   return (
     job.status === 'interrupted' &&
     !job.pr_url &&
-    ['preparing', 'coding', 'validating'].includes(job.interrupted_phase ?? '')
+    ['preparing', 'coding', 'validating', 'reviewing'].includes(
+      job.interrupted_phase ?? '',
+    )
   );
 }
 
@@ -70,6 +77,7 @@ export function RepairOutcome({
     preparing: 'workspace setup',
     coding: 'coding',
     validating: 'validation',
+    reviewing: 'code review',
     publishing: 'PR publication',
   };
   const failed = ['blocked', 'interrupted'].includes(job.status);
@@ -103,7 +111,8 @@ export function RepairOutcome({
       ) : null}
       {job.legacy_destination ? (
         <p className="agent-summary">
-          This older repair has no verified destination. Inspect the branch and PR before deciding what to do next.
+          This older repair has no verified destination. Inspect the branch and
+          PR before deciding what to do next.
         </p>
       ) : review ? (
         <p className="agent-summary wrap-anywhere">
@@ -123,6 +132,23 @@ export function RepairOutcome({
           <span>{job.summary}</span>
         </p>
       ) : null}
+      {job.check_count ? (
+        <p className="agent-summary">
+          {job.check_count} required{' '}
+          {job.check_count === 1 ? 'check' : 'checks'} passed
+        </p>
+      ) : null}
+      {job.reviews?.length && job.commit_sha ? (
+        <p className="agent-summary">
+          Reviews apply to the original repair commit{' '}
+          <code title={job.commit_sha}>{job.commit_sha.slice(0, 8)}</code>.
+        </p>
+      ) : null}
+      <ReviewFindings
+        reviews={job.reviews}
+        reviewing={job.status === 'reviewing'}
+        round={job.review_round}
+      />
     </>
   );
 }

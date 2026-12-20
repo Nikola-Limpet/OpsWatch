@@ -57,6 +57,10 @@ def parser() -> argparse.ArgumentParser:
     repair.add_argument("id")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
+    review = commands.add_parser("review-pr", help="Queue two read-only reviews for a mapped GitHub PR")
+    review.add_argument("number", type=int, help="Pull request number")
+    review.add_argument("--repo", required=True, help="Configured repository ID")
+    commands.add_parser("reviews", help="List recent PR reviews and findings")
     retry = commands.add_parser(
         "retry-repair", help="Retry an eligible interrupted, blocked, cancelled or closed unmerged repair"
     )
@@ -155,6 +159,15 @@ WantedBy=default.target
 """,
         )
         print(f"Installed {unit}")
+        return
+    if args.command in {"review-pr", "reviews"}:
+        from .reviews import PullRequests, review_snapshot
+
+        if args.command == "review-pr":
+            result = PullRequests(config, store).enqueue(args.repo, args.number)
+        else:
+            result = review_snapshot(config, store.db)["pr_reviews"]
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return
     agent = Agent(config, store)
     if args.command in {"repair-worker", "fix", "repairs", "retry-repair", "cancel-repair"}:

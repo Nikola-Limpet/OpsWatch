@@ -9,6 +9,7 @@ The synchronous public methods are intended for Starlette's worker thread pool.
 from __future__ import annotations
 
 import copy
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -21,6 +22,19 @@ from psycopg.types.json import Jsonb
 from .studio_protocol import READ_ACTIONS, validate_action
 
 READ_RESULT_RETENTION = 600
+REPOSITORY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}")
+
+
+def valid_review_command(target, payload) -> bool:
+    """Only a configured repository ID and a PR number can cross the relay."""
+    return (
+        isinstance(target, str)
+        and REPOSITORY_ID.fullmatch(target) is not None
+        and isinstance(payload, dict)
+        and set(payload) == {"number"}
+        and type(payload["number"]) is int
+        and 1 <= payload["number"] <= 999_999_999
+    )
 
 
 class RelayError(Exception):
@@ -57,6 +71,10 @@ def expire(commands: list[dict], now: float):
 
 
 def validate_target(snapshot: dict, kind: str, target: str):
+    if kind == "review":
+        if not any(repo.get("id") == target for repo in snapshot.get("review_repositories", [])):
+            raise RelayError(404, "Review repository not found.")
+        return
     if kind == "studio":
         if target != "workspace":
             raise RelayError(404, "Agent workspace not found.")
@@ -225,9 +243,12 @@ class PostgresRelay:
             return (bytes(row["data"]), row["content_type"]) if row else None
 
     def enqueue(self, kind: str, target: str, payload: dict, request_id: str | None = None):
-        if kind not in {"fix", "services", "projects", "studio"}:
+        if kind not in {"fix", "services", "projects", "studio", "review"}:
             raise RelayError(400, "Unknown command kind.")
-        if kind == "studio":
+        if kind == "review":
+            if not valid_review_command(target, payload):
+                raise RelayError(400, "Invalid pull request review.")
+        elif kind == "studio":
             try:
                 if not isinstance(payload, dict) or set(payload) != {"action", "payload"}:
                     raise ValueError

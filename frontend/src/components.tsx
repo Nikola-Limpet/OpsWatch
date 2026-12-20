@@ -16,6 +16,7 @@ import { useEffect, useId, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { Mascot, type MascotPose } from './brand';
+import { workActive } from './features/monitoring/work-status';
 import type { Health, Incident, Repair, Service, Snapshot } from './types';
 
 export function number(value: number, digits = 0) {
@@ -151,88 +152,85 @@ export function incidentState(item: Incident): Health {
       : 'resolved'
     : item.severity;
 }
+
+const blockedPhaseLabels = new Map([
+  ['preparing', 'Workspace setup failed'],
+  ['coding', 'Investigation blocked'],
+  ['validating', 'Validation failed'],
+  ['reviewing', 'Review blocked'],
+  ['publishing', 'Publication blocked'],
+]);
+
 export function jobPresentation(job?: Repair) {
-  const states: Record<string, [string, Health, number, boolean]> = {
-    queued: ['Queued', 'unknown', 0, true],
-    preparing: ['Preparing workspace', 'unknown', 0, true],
-    coding: ['Investigating & fixing', 'unknown', 1, true],
-    validating: ['Running checks', 'unknown', 2, true],
-    publishing: ['Preparing PR', 'unknown', 3, true],
-    pr_open: ['PR ready', 'healthy', 3, false],
-    closed: ['PR closed', 'unknown', 4, false],
-    merged: ['PR merged', 'healthy', 4, false],
-    superseded: ['Covered by PR', 'healthy', 3, false],
-    blocked: ['Fix blocked', 'warning', -1, false],
-    interrupted: ['Interrupted', 'warning', -1, false],
-    cancelled: ['Cancelled', 'unknown', -1, false],
-    cancel_requested: ['Stopping fix', 'warning', -1, true],
+  // Older published jobs never went through a review. Do not mark that step as passed.
+  const hasReview = Boolean(
+    job?.reviews?.length ||
+    job?.review_round ||
+    job?.status === 'reviewing' ||
+    job?.blocked_phase === 'reviewing' ||
+    job?.interrupted_phase === 'reviewing' ||
+    (job &&
+      ['queued', 'preparing', 'coding', 'validating'].includes(job.status)),
+  );
+  const publication = hasReview ? 4 : 3;
+  const states: Record<string, [string, Health, number]> = {
+    queued: ['Queued', 'unknown', 0],
+    preparing: ['Preparing workspace', 'unknown', 0],
+    coding: ['Investigating & fixing', 'unknown', 1],
+    validating: ['Running checks', 'unknown', 2],
+    reviewing: ['Reviewing code', 'unknown', 3],
+    publishing: ['Preparing PR', 'unknown', publication],
+    pr_open: ['PR ready', 'healthy', publication],
+    closed: ['PR closed', 'unknown', publication + 1],
+    merged: ['PR merged', 'healthy', publication + 1],
+    superseded: ['Covered by PR', 'healthy', publication],
+    blocked: ['Fix blocked', 'warning', -1],
+    interrupted: ['Interrupted', 'warning', -1],
+    cancelled: ['Cancelled', 'unknown', -1],
+    cancel_requested: ['Stopping fix', 'warning', -1],
   };
-  let [label, tone, phase, active] = states[job?.status || ''] || [
+  let [label, tone, phase] = states[job?.status || ''] || [
     'Unknown status',
     'unknown',
     -1,
-    false,
   ];
+  if (job?.status === 'coding' && job.reviews?.length)
+    label = 'Addressing review findings';
   if (job?.status === 'blocked' && job.blocked_phase) {
-    const blocked = states[job.blocked_phase];
-    if (blocked) phase = blocked[2];
-    if (job.blocked_phase === 'validating') label = 'Validation failed';
-    else if (job.blocked_phase === 'coding') label = 'Investigation blocked';
-    else if (job.blocked_phase === 'preparing')
-      label = 'Workspace setup failed';
-    else if (job.blocked_phase === 'publishing') label = 'Publication blocked';
+    phase = states[job.blocked_phase]?.[2] ?? phase;
+    label = blockedPhaseLabels.get(job.blocked_phase) ?? label;
   }
+  if (job?.status === 'superseded')
+    phase = states[job.blocked_phase || job.interrupted_phase || '']?.[2] ?? -1;
   if (job?.status === 'interrupted' && job.interrupted_phase)
     phase = states[job.interrupted_phase]?.[2] ?? -1;
-  return { label, tone, phase, active };
+  return { label, tone, phase, active: workActive(job), hasReview };
 }
-// PR reconciliation can update an old attempt after its replacement was
-// queued. Repair references follow insertion order, unlike updated timestamps.
-export function latestRepairs(jobs: Repair[]) {
-  const latest = new Map<string, Repair>();
-  const rank = (job: Repair) => Number(/^RF-(\d+)$/.exec(job.id)?.[1]);
-  for (const job of jobs) {
-    const previous = latest.get(job.incident);
-    if (
-      !previous ||
-      (rank(job) - rank(previous) || job.updated - previous.updated) > 0
-    )
-      latest.set(job.incident, job);
-  }
-  return latest;
-}
-export function repairBlocked(job: Repair) {
-  return (
-    !job.retried_by &&
-    !job.superseded_by &&
-    ['blocked', 'interrupted'].includes(job.status)
-  );
-}
-
 export function RepairProgress({ job }: { job: Repair }) {
   const status = jobPresentation(job);
+  const steps = ['Workspace', 'Investigate & fix', 'Validate'];
+  if (status.hasReview) steps.push('Code review');
+  steps.push('Pull request');
   return (
     <ol className="repair-progress" aria-label="Repair progress">
-      {['Workspace', 'Investigate & fix', 'Validate', 'Pull request'].map(
-        (label, index) => (
-          <li
-            key={label}
-            className={
-              index < status.phase
-                ? 'is-complete'
-                : index === status.phase
-                  ? 'is-current'
-                  : ''
-            }
-            aria-current={index === status.phase ? 'step' : undefined}
-          >
-            <span className="step-number">
-              {index < status.phase ? '✓' : index + 1}
-            </span>
-            <span>{label}</span>
-          </li>
-        ),
-      )}
+      {steps.map((label, index) => (
+        <li
+          key={label}
+          className={
+            index < status.phase
+              ? 'is-complete'
+              : index === status.phase
+                ? 'is-current'
+                : ''
+          }
+          aria-current={index === status.phase ? 'step' : undefined}
+        >
+          <span className="step-number">
+            {index < status.phase ? '✓' : index + 1}
+          </span>
+          <span>{label}</span>
+        </li>
+      ))}
     </ol>
   );
 }

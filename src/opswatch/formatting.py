@@ -257,7 +257,7 @@ def repair_markup(job: dict, config: Config | None = None) -> dict | None:
     rows = []
     if config is None or config.telegram.interactive_controls:
         actions = [{"text": "Refresh progress", "callback_data": f"ow:repair:{job['id']}"}]
-        if job["status"] in {"queued", "preparing", "coding", "validating"}:
+        if job["status"] in {"queued", "preparing", "coding", "validating", "reviewing"}:
             actions.append({"text": "Cancel fix", "callback_data": f"ow:cancelfix:{job['id']}"})
         rows = [actions, [{"text": "Incident evidence", "callback_data": f"ow:incident:{job['incident']}"}]]
     if config and (dashboard := dashboard_link(config, "/agents")):

@@ -268,6 +268,12 @@ async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(
         argv = list(argv)
         if argv[:3] == ["gh", "repo", "view"]:
             return json.dumps({"nameWithOwner": "owner/web", "viewerPermission": "WRITE"})
+        if argv[0] == "codex" and "read-only" in argv:
+            assert "+value = 2" in kwargs["stdin"]
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(
+                json.dumps({"verdict": "pass", "summary": "Reviewed", "findings": []})
+            )
+            return ""
         if argv[0] == "codex":
             tree = Path(kwargs["cwd"])
             assert (tree / ".git").is_file()

@@ -27,7 +27,6 @@ import {
   External,
   incidentState,
   jobPresentation,
-  latestRepairs,
   number,
   RepairProgress,
   timestamp,
@@ -53,6 +52,7 @@ import {
 } from '@/components/ui/native-select';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
+import { latestRepairs } from './work-status';
 
 type IncidentGroup = { id: string; items: Incident[] };
 function groupsFor(items: Incident[], data: Snapshot): IncidentGroup[] {

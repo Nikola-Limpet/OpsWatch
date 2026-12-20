@@ -21,6 +21,7 @@ repair:
   auto_fix_delay_seconds: 120
   auto_fix_cooldown_seconds: 21600
   max_per_day: 4
+  max_reviews_per_day: 4  # Separate rolling limit for explicitly requested PR reviews.
 agent:
   backend: hermes
   provider: openai-codex

@@ -85,6 +85,7 @@ class Repair(Model):
     timeout_seconds: int = Field(1800, ge=60, le=7200)
     check_timeout_seconds: int = Field(900, ge=10, le=3600)
     max_per_day: int = Field(4, ge=1, le=100)
+    max_reviews_per_day: int = Field(4, ge=1, le=100)
     repositories: list[RepairRepository] = Field(default_factory=list)
 
 

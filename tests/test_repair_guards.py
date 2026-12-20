@@ -59,10 +59,31 @@ def worker(tmp_path):
     store.close()
 
 
-async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None, view_pr=None):
+PASS = {"verdict": "pass", "summary": "No issues", "findings": []}
+CHANGE = {
+    "verdict": "changes_requested",
+    "summary": "Missing error path",
+    "findings": ["app.py:8 Missing customer throws. Add a regression test. token=private-value"],
+}
+
+
+async def run_job(
+    worker,
+    monkeypatch,
+    job,
+    during=None,
+    change=None,
+    observe=None,
+    view_pr=None,
+    *,
+    review_results=None,
+    revised=False,
+):
     calls = []
+    tree = "b" * 40
 
     async def command(argv, **kwargs):
+        nonlocal tree
         calls.append(argv)
         if observe:
             observe(argv, kwargs)
@@ -74,9 +95,20 @@ async def run_job(worker, monkeypatch, job, during=None, change=None, observe=No
             return json.dumps({"nameWithOwner": argv[3], "viewerPermission": "WRITE"})
         if argv[0] == "codex":
             report = Path(argv[argv.index("--output-last-message") + 1])
-            report.write_text(json.dumps({"outcome": "fixed", "summary": "Check missing customer"}))
+            if "read-only" in argv:
+                review = next(review_results) if review_results else PASS
+                if isinstance(review, Exception):
+                    raise review
+                report.write_text(json.dumps(review))
+            else:
+                if revised and report.name == "correction.json":
+                    tree = "d" * 40
+                report.write_text(json.dumps({"outcome": "fixed", "summary": "Check missing customer"}))
+        if "--unified=8" in argv:
+            assert tree in argv
+            return f"diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-foo\n+{tree}\n"
         if "write-tree" in argv:
-            return "b" * 40
+            return tree
         if "commit-tree" in argv:
             return "c" * 40
         if "rev-parse" in argv:
@@ -197,7 +229,7 @@ async def test_publishing_supersedes_only_blocked_attempts_for_this_incident(wor
     assert worker.jobs.get(other["id"])["status"] == "blocked"
 
 
-@pytest.mark.parametrize("during", ["clone", "setup", "codex", "lint", "test", "update-ref"])
+@pytest.mark.parametrize("during", ["clone", "setup", "codex", "lint", "test", "read-only", "update-ref"])
 async def test_recovery_stops_automatic_repair_at_phase_boundary(worker, monkeypatch, during):
     worker.jobs.enqueue_automatic()
     job = worker.jobs.claim()
@@ -281,7 +313,7 @@ async def test_saved_changes_during_validation_prevent_publication(worker, monke
     assert not any("push" in args or "create" in args for args in calls)
 
 
-@pytest.mark.parametrize("during", ["codex", "lint", "update-ref"])
+@pytest.mark.parametrize("during", ["codex", "lint", "read-only", "update-ref"])
 async def test_operator_can_cancel_manual_repair_from_another_connection(worker, monkeypatch, during):
     worker.jobs.enqueue(worker.store.incidents()[0]["ref"], "owner")
     job = worker.jobs.claim()
@@ -404,6 +436,11 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
             assert credentials <= env.keys()
         else:
             assert credentials.isdisjoint(env)
+        if "read-only" in argv:
+            assert env["HOME"] == kwargs["cwd"]
+            assert "CODEX_HOME" in env
+            assert "--add-dir" not in argv
+            return
         if argv[0] in {"setup", "lint", "test", "codex"}:
             assert env["HOME"] == str(root / "task-home")
             assert ("CODEX_HOME" in env) == (argv[0] == "codex")
@@ -1076,3 +1113,87 @@ async def test_standalone_failed_attempt_allows_manual_fix_or_reviewed_retry(wor
     retry = await worker.retry_reviewed(second["id"])
     assert retry["retry_of"] == second["id"]
     assert jobs.claim()["id"] == retry["id"]
+
+
+async def test_review_correction_rechecks_new_tree_and_repeats_both_reviews(worker, monkeypatch):
+    jobs = worker.jobs
+    jobs.enqueue("OW-0001", "owner")
+    prompts = []
+
+    def observe(argv, options):
+        if argv[0] == "codex":
+            prompts.append(options["stdin"])
+            if "read-only" in argv:
+                assert jobs.get("RF-0001")["status"] == "reviewing"
+
+    result, calls = await run_job(
+        worker,
+        monkeypatch,
+        jobs.claim(),
+        observe=observe,
+        revised=True,
+        review_results=iter([CHANGE, PASS, PASS, PASS]),
+    )
+    assert result["status"] == "pr_open", result
+    assert result["reviewed_tree"] == "d" * 40
+    assert [r["round"] for r in result["reviews"]] == [1, 1, 2, 2]
+    assert result["review_round"] == 2
+    assert [argv[0] for argv in calls if argv[0] in {"lint", "test"}] == ["lint", "test"] * 2
+    assert len(prompts) == 6
+    assert prompts[1] != prompts[2]
+    assert prompts[4] != prompts[5]
+    assert "b" * 40 in prompts[1]
+    assert "d" * 40 in prompts[4]
+    assert "app.py:8" in prompts[3]
+    assert "private-value" not in str(result)
+    assert "app.py:8" not in prompts[4]
+    assert "app.py:8" not in prompts[5]
+    assert sum("push" in argv for argv in calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reports", "revised", "rounds", "writers"),
+    [
+        ([PASS, CHANGE, PASS, CHANGE], True, 2, 2),
+        ([CHANGE, PASS], False, 1, 2),
+        ([PASS, {"verdict": "pass"}], False, 1, 1),
+        ([PASS, TimeoutError()], False, 1, 1),
+        (
+            [PASS, {"verdict": "blocked", "summary": "Cannot verify the behavior", "findings": []}],
+            False,
+            1,
+            1,
+        ),
+    ],
+)
+async def test_review_never_publishes_incomplete_or_unresolved_findings(
+    worker, monkeypatch, reports, revised, rounds, writers
+):
+    worker.jobs.enqueue("OW-0001", "owner")
+    result, calls = await run_job(
+        worker, monkeypatch, worker.jobs.claim(), revised=revised, review_results=iter(reports)
+    )
+    assert result["status"] == "blocked", result
+    assert result["review_round"] == rounds
+    assert sum("workspace-write" in argv for argv in calls) == writers
+    assert sum("read-only" in argv for argv in calls) == rounds * 2
+    assert not any("push" in argv or "commit-tree" in argv or "create" in argv for argv in calls)
+
+
+def test_publication_checkpoint_requires_two_current_reviews_of_this_tree(worker):
+    jobs = worker.jobs
+    jobs.enqueue("OW-0001", "owner")
+    job = jobs.claim()
+    good = [dict(PASS, role=role, round=1) for role in ("bugs", "quality")]
+    for reports, attempt, tree in [
+        (good[:1], 1, "a"),
+        (good, 2, "a"),
+        (good, 1, "b"),
+        ([good[0]] * 2, 1, "a"),
+    ]:
+        jobs.update(job["id"], "reviewing", reviews=reports, review_round=attempt, reviewed_tree=tree)
+        with pytest.raises(ValueError, match="Both reviews"):
+            jobs.checkpoint(job, publish={"reviewed_tree": "a"})
+    assert jobs.get(job["id"])["status"] == "reviewing"
+    jobs.recover_interrupted()
+    assert jobs.get(job["id"])["interrupted_phase"] == "reviewing"

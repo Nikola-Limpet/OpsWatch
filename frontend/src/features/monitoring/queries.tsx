@@ -2,7 +2,30 @@ import { Button } from '@/components/ui/button';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
 import { Badge, Empty, number, timestamp } from '../../components';
-import type { Health, QuerySample } from '../../types';
+import type { Health, Incident, QuerySample } from '../../types';
+
+function latestQueryIncidents(incidents: Incident[]) {
+  const latest = new Map<string, Incident>();
+  for (const item of incidents) {
+    if (item.kind !== 'query performance' || !item.key) continue;
+    const id = JSON.stringify([item.target, item.key]);
+    const previous = latest.get(id);
+    if (!previous || previous.updated < item.updated) latest.set(id, item);
+  }
+  return latest;
+}
+
+function queryIncident(query: QuerySample, incidents: Map<string, Incident>) {
+  const match = incidents.get(JSON.stringify([query.target, query.key]));
+  return match ? (
+    <a
+      className="text-link"
+      href={`/incidents?ref=${encodeURIComponent(match.ref)}`}
+    >
+      Inspect incident {match.ref}
+    </a>
+  ) : null;
+}
 
 function queryHealth(query: QuerySample, fresh: boolean): Health {
   if (!fresh || query.stale) return 'stale';
@@ -15,6 +38,10 @@ export function QueriesPage() {
   const [limit, setLimit] = useState(20);
   if (!data) return null;
   const fresh = !isError && data.monitor.status === 'running';
+  const incidents = latestQueryIncidents([
+    ...data.incidents,
+    ...(data.repair_incidents ?? []),
+  ]);
   return (
     <section className="panel">
       <div className="panel-header">
@@ -24,7 +51,10 @@ export function QueriesPage() {
             Recorded interval averages. Viewing this page does not execute SQL.
           </p>
           {data.history_limited ? (
-            <p>Cloud history is limited. Open the local dashboard for all recorded samples.</p>
+            <p>
+              Cloud history is limited. Open the local dashboard for all
+              recorded samples.
+            </p>
           ) : null}
         </div>
       </div>
@@ -55,6 +85,7 @@ export function QueriesPage() {
               </strong>
             </span>
             <span>Recorded {timestamp(query.checked, data.timezone)}</span>
+            {queryIncident(query, incidents)}
           </div>
           <details>
             <summary>

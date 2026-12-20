@@ -758,3 +758,34 @@ async def test_push_between_batches_stops_before_more_paid_calls(workspace, comm
     assert result["status"] == "blocked"
     assert not result["reviews"]
     assert result["comment_status"] == "skipped"
+
+
+async def test_single_batch_minified_window_explains_elided_edges_in_prompt(workspace, commands):
+    prefix = "a" * 10000
+    suffix = "b" * 150000
+    commands.diff = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n+{prefix}.new-rule{{color:red}}{suffix}\n"
+    )
+    commands.metadata.update(changedFiles=1, additions=1, deletions=1, isDraft=False)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert result["review_progress"]["batches"] == 1
+    assert len(commands.prompts) == 2
+    for prompt in commands.prompts:
+        assert "identical prefix/suffix" in prompt
+        assert ".new-rule{color:red}" in prompt
+
+
+async def test_ordinary_diff_mentioning_fragment_label_gets_no_elision_instructions(workspace, commands):
+    commands.diff = (
+        "diff --git a/tests/example.py b/tests/example.py\n"
+        "--- a/tests/example.py\n+++ b/tests/example.py\n"
+        "@@ -1 +1 @@ [paired fragments at UTF-8 bytes -0 +0]\n"
+        "-old = ''\n+label = '[paired fragments at UTF-8 bytes -0 +0]'\n"
+    )
+    commands.metadata.update(changedFiles=1, additions=1, deletions=1, isDraft=False)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    for prompt in commands.prompts:
+        assert "identical prefix/suffix" not in prompt

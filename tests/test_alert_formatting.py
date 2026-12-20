@@ -80,6 +80,8 @@ def test_large_unicode_error_fits_one_telegram_message(tmp_path):
 
 
 async def test_bot_honors_rate_limit_and_keeps_outage_before_recovery(tmp_path, monkeypatch):
+    now = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "100")
     monkeypatch.setenv("TELEGRAM_USER_ID", "1")
@@ -98,8 +100,16 @@ async def test_bot_honors_rate_limit_and_keeps_outage_before_recovery(tmp_path, 
         await bot.deliver()
     rows = store.db.execute("SELECT id,retry_at FROM outbox ORDER BY id").fetchall()
     assert len(rows) == 2
-    assert rows[0]["retry_at"] >= time.time() + 119
+    assert rows[0]["retry_at"] == now + 120
+    assert store.get("telegram_retry_at") == now + 120
+    now += 119
     assert store.pending() == []
+    now += 1
+    (outage,) = store.pending()
+    assert outage["id"] == rows[0]["id"]
+    store.delivered(outage["id"])
+    (recovery,) = store.pending()
+    assert recovery["id"] == rows[1]["id"]
     store.close()
 
 

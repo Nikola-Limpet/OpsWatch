@@ -740,7 +740,7 @@ export function WorkflowPage() {
     <div className="studio-page">
       <PageHeading
         title="Workflow"
-        action={data ? <WorkerState worker={data.worker} /> : null}
+        action={data ? <WorkerState compact worker={data.worker} /> : null}
       >
         Your engineering preferences and reviewable improvement work.
       </PageHeading>

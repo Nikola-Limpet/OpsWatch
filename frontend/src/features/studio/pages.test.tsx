@@ -1176,6 +1176,23 @@ it("loads saved history with a stale worker and retries only on request", async 
   expect(screen.queryByText(/Working with recorded context/)).toBeNull();
 });
 
+it("never offers to cancel a completed retry while the old conversation refreshes", async () => {
+  api.action.mockImplementation(async (_, body) => body.action === "session_read"
+    ? {
+        session, context, messages: [], has_more: false,
+        jobs: [{ id: messageId, status: "interrupted", updated: 1, error: "Lost heartbeat" }],
+      }
+    : {
+        session: { ...session, updated: 3 },
+        job: { id: "retry", session_id: sessionId, status: "succeeded" },
+      });
+  mount(<StudioPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Retry job" }));
+  await screen.findByRole("button", { name: "Retry saved" });
+  expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
 it.each(["report", "improvement"])("opens the saved %s output from its assistant reply", async kind => {
   api.action.mockResolvedValue({
     session: { ...session, role: kind }, context, has_more: false,

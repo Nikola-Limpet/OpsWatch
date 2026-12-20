@@ -293,7 +293,9 @@ export function Conversation({
   );
   const receipt = [send.data, retry].find(
     (work) =>
-      work?.job && work.session.updated > (latest?.session.updated ?? 0),
+      work?.job &&
+      isActive(work.job.status) &&
+      work.session.updated > (latest?.session.updated ?? 0),
   );
   const activeJob =
     receipt?.job ?? latest?.jobs.find((job) => isActive(job.status));

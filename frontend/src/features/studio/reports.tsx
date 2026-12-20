@@ -486,7 +486,7 @@ export function ReportsPage() {
     <div className="studio-page">
       <PageHeading
         title="Reports"
-        action={data ? <WorkerState worker={data.worker} /> : null}
+        action={data ? <WorkerState compact worker={data.worker} /> : null}
       >
         Saved operational reports, grounded in recorded evidence.
       </PageHeading>

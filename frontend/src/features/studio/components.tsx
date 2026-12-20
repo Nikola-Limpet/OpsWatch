@@ -225,21 +225,32 @@ export function ScopeLabel({ scope }: { scope: Scope }) {
   const snapshot = useSnapshot();
   return <>{scopeName(scope, snapshot.data)}</>;
 }
-export function WorkerState({ worker }: { worker: StudioOverview["worker"] }) {
+export function WorkerState({
+  worker,
+  compact = false,
+}: {
+  worker: StudioOverview["worker"];
+  compact?: boolean;
+}) {
   const labels = {
     running: "Worker online",
     stale: "Worker heartbeat stale",
     not_started: worker.queued ? "Waiting for first heartbeat" : "Worker idle",
   };
-  return (
-    <span
-      className={`studio-worker studio-worker-${worker.status}`}
-      title={`Last cycle: ${formatTime(worker.last_cycle)}${worker.budget?.next_available_at ? `. Budget resumes ${formatTime(worker.budget.next_available_at)}` : ""}`}
-    >
+  const className = `studio-worker studio-worker-${worker.status}`;
+  const label = (
+    <>
       <span className="studio-worker-label">
         <span className="studio-state-dot" />
         {labels[worker.status]}
       </span>
+      {worker.queued > 0 ? <span>{worker.queued} queued</span> : null}
+    </>
+  );
+  const limited = worker.budget?.available === 0;
+  const warning = worker.settings_invalid || worker.unreadable_records;
+  const details = (
+    <>
       {worker.last_cycle ? (
         <span>Last heartbeat {formatTime(worker.last_cycle)}</span>
       ) : null}
@@ -258,19 +269,33 @@ export function WorkerState({ worker }: { worker: StudioOverview["worker"] }) {
           Check the local Studio worker. Saved work is still available.
         </span>
       ) : null}
-      {worker.queued > 0 || worker.budget?.available === 0 ? (
-        <span className="muted studio-worker-counts">
-          {worker.queued > 0 ? <span>{worker.queued} queued</span> : null}
-          {worker.budget?.available === 0 ? (
-            <span>
-              {worker.budget.used}/{worker.budget.limit} hourly runs used
-              {worker.budget.next_available_at
-                ? ` · Next slot ${formatTime(worker.budget.next_available_at)}`
-                : ""}
-            </span>
-          ) : null}
+      {limited && worker.budget ? (
+        <span className="muted">
+          {worker.budget.used}/{worker.budget.limit} hourly runs used
+          {worker.budget.next_available_at
+            ? ` · Next slot ${formatTime(worker.budget.next_available_at)}`
+            : ""}
         </span>
       ) : null}
+    </>
+  );
+  if (compact && (worker.last_cycle || worker.status === "stale" || limited || warning)) {
+    return (
+      <details className={`${className} studio-worker-compact`}>
+        <summary>
+          {label}
+          {limited ? <span>Hourly limit reached</span> : null}
+          {warning ? <span>Needs attention</span> : null}
+          <ChevronDown size={14} aria-hidden />
+        </summary>
+        <div>{details}</div>
+      </details>
+    );
+  }
+  return (
+    <span className={className}>
+      {label}
+      {details}
     </span>
   );
 }

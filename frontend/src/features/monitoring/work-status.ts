@@ -158,19 +158,24 @@ export function reviewWork(data: Snapshot) {
     const key = prKey(job.pr_url);
     const linked = key ? linkedRepairs.get(key) : undefined;
     const current = !!key && latest.get(key) === job;
+    // A newer verdict supersedes findings, but each GitHub delivery has
+    // its own lifecycle, even after the PR is closed or merged.
     const open = current && (!linked || linked.status === 'pr_open');
-    const attention =
-      open &&
-      (job.comment_status === 'failed' ||
-        ['partial', 'changes_requested', 'blocked', 'interrupted'].includes(
-          job.status,
-        ));
+    const pending = job.comment_status === 'pending';
+    const failed = job.comment_status === 'failed';
+    const needsReview = [
+      'partial',
+      'changes_requested',
+      'blocked',
+      'interrupted',
+    ].includes(job.status);
     return {
       job,
       current,
       linked,
-      active: open && reviewInProgress(job),
-      attention,
+      active: pending || (open && workActive(job)),
+      attention: failed || (open && needsReview),
+      deliveryOnly: !open && (pending || failed),
     };
   });
 }

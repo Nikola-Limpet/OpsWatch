@@ -127,12 +127,15 @@ export function ReviewsPage({
         initialNumber={initialNumber}
         onQueued={() => setFilter('all')}
       />
-      {jobs.map(({ job, current, linked }) => (
+      {jobs.map(({ job, current, linked, deliveryOnly }) => (
         <PullRequestReviewRow
           key={job.id}
           data={data}
           job={job}
           current={current}
+          deliveryOnly={
+            deliveryOnly && (filter === 'active' || filter === 'attention')
+          }
           linked={linked}
         />
       ))}

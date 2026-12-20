@@ -89,7 +89,7 @@ def review_snapshot(config, db):
         # One JSON parameter also supports accounts with thousands of repositories.
         mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
         columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
-        pending = "OR comment_status='pending'" if "comment_status" in columns else ""
+        outstanding = "OR comment_status IN ('pending','failed')" if "comment_status" in columns else ""
         rows = db.execute(
             f"""WITH mapped(repository,github,base) AS (
                  SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
@@ -101,7 +101,7 @@ def review_snapshot(config, db):
                      (m.repository=r.repository AND m.base=r.base))
                  WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
                )
-               SELECT * FROM visible WHERE status IN ('queued','reviewing') {pending}
+               SELECT * FROM visible WHERE status IN ('queued','reviewing') {outstanding}
                OR id IN (SELECT id FROM visible ORDER BY id DESC LIMIT 20) ORDER BY id DESC""",
             (json.dumps(mapped), MANUAL_WITHDRAWN if not scope else None),
         )
@@ -210,35 +210,38 @@ class PullRequests:
             )
         }
 
-    def _reserve_existing(self, values, since, head, publish):
-        _, github, _, number = values
-        if since is not None:
-            if self.store.get(AUTO_SINCE) != since:
-                return True, None
-            seen = self.db.execute(
+    def recorded(self, github, number, head):
+        return (
+            self.db.execute(
                 "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
                 "AND (? IS NULL OR (expected_head=? AND (status!='interrupted' OR started IS NOT NULL))) "
                 "LIMIT 1",
                 (github, number, head, head),
             ).fetchone()
-            if seen:
-                return True, None
+            is not None
+        )
+
+    def _reserve_existing(self, values, since, head):
+        repository, github, base, number = values
+        if since is not None and (self.store.get(AUTO_SINCE) != since or self.recorded(github, number, head)):
+            return True, None
+        if since is None and base:
+            # A changed mapping cannot authorize an older queued target.
+            self.db.execute(
+                "UPDATE pr_reviews SET status='interrupted',updated=?,error='Review base changed.' "
+                "WHERE repository=? AND github=? COLLATE NOCASE AND number=? AND base!=? AND status='queued'",
+                (time.time(), repository, github, number, base),
+            )
         existing = self.db.execute(
             "SELECT * FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-            "AND status IN ('queued','reviewing') ORDER BY id DESC LIMIT 1",
-            (github, number),
+            "AND (?='' OR base=?) AND status IN ('queued','reviewing') ORDER BY id DESC LIMIT 1",
+            (github, number, base, base),
         ).fetchone()
         if not existing:
             return False, None
-        if head is None:
-            return True, _public(existing)
-        if existing["status"] == "queued" and existing["expected_head"]:
-            self.db.execute(
-                "UPDATE pr_reviews SET expected_head=?,base=?,publish=?,updated=?,error=NULL WHERE id=?",
-                (head, values[2], int(publish), time.time(), existing["id"]),
-            )
-        # Revisit a newer push on the next scan if another job is executing.
-        return True, None
+        # Discovery reconciles queued heads under the inventory lock. Revisit
+        # a new push on the next scan if another job is already executing.
+        return True, _public(existing) if head is None else None
 
     def enqueue(self, repository, number, *, auto_since=None, expected_head=None, base=None, approval=None):
         if not isinstance(repository, str) or type(number) is not int or not 1 <= number <= 999999999:
@@ -254,7 +257,7 @@ class PullRequests:
                 and approval == self.store.get(ACCOUNT)
             )
             values = (repo.id, repo.github, repo.base or base or "", number)
-            handled, request = self._reserve_existing(values, auto_since, expected_head, publish)
+            handled, request = self._reserve_existing(values, auto_since, expected_head)
             if handled:
                 return request
             # An outstanding reservation survives downtime. Once the reviewers start,

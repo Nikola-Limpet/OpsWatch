@@ -256,64 +256,43 @@ function reviewLinks(job: PullRequestReview, github?: string) {
   return { pr, comment: job.comment_url };
 }
 
-export function PullRequestReviewRow({
+function ReviewMetadata({
   job,
-  current,
-  data,
-  linked,
+  deliveryOnly,
 }: {
   readonly job: PullRequestReview;
-  readonly current: boolean;
-  readonly data: Snapshot;
-  readonly linked?: Repair;
+  readonly deliveryOnly: boolean;
 }) {
-  const github = data.review_repositories?.find(
-    (repo) => repo.id === job.repository,
-  )?.github;
-  const { pr, comment } = reviewLinks(job, github);
+  return (
+    <div className="agent-row-meta">
+      <span className="mono">{job.id}</span>
+      <span>
+        {job.automatic ? 'Queued automatically' : 'Manual review · Local only'}
+      </span>
+      {!deliveryOnly && job.comment_status ? (
+        <span
+          className={job.comment_status === 'failed' ? 'warning' : undefined}
+        >
+          {commentLabels[job.comment_status]}
+        </span>
+      ) : null}
+      {job.head_sha ? (
+        <span>
+          Commit{' '}
+          <Hint label={job.head_sha}>
+            <code>{job.head_sha.slice(0, 8)}</code>
+          </Hint>
+        </span>
+      ) : null}
+      <span>Updated {age(job.updated)}</span>
+    </div>
+  );
+}
+
+function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   const limited = job.status === 'partial' || job.coverage_limited;
   return (
-    <article className="agent-row">
-      <div className="agent-row-heading">
-        <div className="agent-identity">
-          <Mascot pose={workPose(job.status)} size={44} />
-          <div>
-            <span className="agent-service">
-              {current ? 'Local PR review' : 'Earlier PR review'}
-              {linked?.status === 'merged' ? ' · PR merged' : null}
-              {linked?.status === 'closed' ? ' · PR closed' : null}
-            </span>
-            <h3 className="wrap-anywhere">
-              {github || job.repository} #{job.number}
-            </h3>
-          </div>
-        </div>
-        <Badge status={reviewTone(job)} label={labels[job.status]} />
-      </div>
-      <div className="agent-row-meta">
-        <span className="mono">{job.id}</span>
-        <span>
-          {job.automatic
-            ? 'Queued automatically'
-            : 'Manual review · Local only'}
-        </span>
-        {job.comment_status ? (
-          <span
-            className={job.comment_status === 'failed' ? 'warning' : undefined}
-          >
-            {commentLabels[job.comment_status]}
-          </span>
-        ) : null}
-        {job.head_sha ? (
-          <span>
-            Commit{' '}
-            <Hint label={job.head_sha}>
-              <code>{job.head_sha.slice(0, 8)}</code>
-            </Hint>
-          </span>
-        ) : null}
-        <span>Updated {age(job.updated)}</span>
-      </div>
+    <>
       {limited ? (
         <p className="agent-summary">
           <span className="warning">
@@ -332,6 +311,53 @@ export function PullRequestReviewRow({
         reviews={job.reviews}
         reviewing={job.status === 'reviewing'}
       />
+    </>
+  );
+}
+
+export function PullRequestReviewRow({
+  job,
+  current,
+  deliveryOnly,
+  data,
+  linked,
+}: {
+  readonly job: PullRequestReview;
+  readonly current: boolean;
+  readonly deliveryOnly: boolean;
+  readonly data: Snapshot;
+  readonly linked?: Repair;
+}) {
+  const github = data.review_repositories?.find(
+    (repo) => repo.id === job.repository,
+  )?.github;
+  const { pr, comment } = reviewLinks(job, github);
+  const delivery = deliveryOnly ? job.comment_status : null;
+  const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
+  return (
+    <article className="agent-row">
+      <div className="agent-row-heading">
+        <div className="agent-identity">
+          <Mascot pose={workPose(delivery || job.status)} size={44} />
+          <div>
+            <span className="agent-service">
+              {current ? 'Local PR review' : 'Earlier PR review'}
+              {linked?.status === 'merged' ? ' · PR merged' : null}
+              {linked?.status === 'closed' ? ' · PR closed' : null}
+            </span>
+            <h3 className="wrap-anywhere">
+              {github || job.repository} #{job.number}
+            </h3>
+          </div>
+        </div>
+        {delivery ? (
+          <Badge status={deliveryTone} label={commentLabels[delivery]} />
+        ) : (
+          <Badge status={reviewTone(job)} label={labels[job.status]} />
+        )}
+      </div>
+      <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
+      {!delivery ? <ReviewDetails job={job} /> : null}
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">

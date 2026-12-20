@@ -132,6 +132,52 @@ describe('React dashboard routing and freshness', () => {
     expect(screen.getByLabelText('Repository')).toHaveTextContent('example/store');
     expect(screen.getByRole('button', { name: 'Queue review' })).toBeDisabled();
   });
+  it('counts outstanding comment deliveries even after a newer manual pass', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const data = snapshotFixture();
+    const review = {
+      repository: 'store',
+      number: 8,
+      status: 'changes_requested' as const,
+      automatic: true,
+      pr_url: 'https://github.com/example/store/pull/8',
+      updated: 20,
+    };
+    const latest = {
+      ...review, id: 'PR-0003', automatic: false, status: 'passed' as const,
+    };
+    data.pr_reviews = [
+      latest,
+      { ...review, id: 'PR-0002', comment_status: 'pending' },
+      { ...review, id: 'PR-0001', comment_status: 'failed' },
+    ];
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/reviews'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    const reviews = await screen.findByRole('link', { name: 'Agent reviews' });
+    expect(reviews.parentElement).toHaveTextContent(/^Agent reviews2$/);
+    await act(async () => {
+      client.setQueryData(['snapshot'], {
+        ...data,
+        pr_reviews: [
+          latest,
+          { ...review, id: 'PR-0002', comment_status: 'posted', updated: 50 },
+          { ...review, id: 'PR-0001', comment_status: 'skipped', updated: 60 },
+        ],
+      });
+    });
+    await waitFor(() =>
+      expect(reviews.parentElement).toHaveTextContent(/^Agent reviews$/),
+    );
+  });
   it('retains the last snapshot while reporting refresh failure and disabling changes', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },

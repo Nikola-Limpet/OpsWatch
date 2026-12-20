@@ -98,15 +98,17 @@ export function byUrgency(a: Task, b: Task) {
   );
 }
 
-function reviewDecision(job: PullRequestReview) {
-  if (job.status === "partial")
+function reviewDecision(job: PullRequestReview, deliveryOnly: boolean) {
+  if (!deliveryOnly && job.status === "partial")
     return {
       state: "Partial review",
+      action: "Inspect review",
       detail: "Check the hidden changes manually before you merge.",
     };
-  if (job.status === "changes_requested")
+  if (!deliveryOnly && job.status === "changes_requested")
     return {
       state: "Agents suggest changes",
+      action: "Read findings",
       detail: job.coverage_limited
         ? "Read the findings and check the hidden changes manually."
         : "Read the findings before you merge.",
@@ -114,10 +116,12 @@ function reviewDecision(job: PullRequestReview) {
   if (job.comment_status === "failed")
     return {
       state: "GitHub comment failed",
-      detail: "Read the local review. GitHub did not confirm delivery.",
+      action: "Check delivery",
+      detail: `GitHub did not confirm delivery of review ${job.id}.`,
     };
   return {
     state: "Review did not finish",
+    action: "Inspect review",
     detail: job.error || "Check why the review stopped.",
   };
 }
@@ -129,7 +133,9 @@ function reviewTasks(data: Snapshot, criticalRefs: Set<string>) {
   const repositories = new Map(
     data.review_repositories?.map(({ id, github }) => [id, github]),
   );
-  for (const { job, linked, active, attention } of reviewWork(data)) {
+  for (const entry of reviewWork(data)) {
+    const { job, active, attention, deliveryOnly } = entry;
+    const linked = deliveryOnly ? undefined : entry.linked;
     if (active) running += 1;
     // Don't ask the owner to merge a fix while its PR is being reviewed,
     // or show a second decision when the agents have findings for that PR.
@@ -140,13 +146,12 @@ function reviewTasks(data: Snapshot, criticalRefs: Set<string>) {
       id: job.id,
       stage: "review",
       title: `${repository} #${job.number}`,
-      ...reviewDecision(job),
+      ...reviewDecision(job, deliveryOnly),
       critical: !!linked && criticalRefs.has(linked.incident),
       service: linked?.service,
       ref: linked?.incident,
       updated: job.updated,
       href: "/reviews",
-      action: job.status === "partial" ? "Inspect review" : "Read findings",
     });
   }
   return { tasks, inReview, running };

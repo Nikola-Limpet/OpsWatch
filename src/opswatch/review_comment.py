@@ -104,19 +104,29 @@ async def _actor_id(env, account: str) -> int:
     return actor["id"]
 
 
-def _published_id(review, actor_id, head):
-    if not isinstance(review, dict) or type(review.get("id")) is not int or review["id"] <= 0:
+def _required_id(record) -> int:
+    if not isinstance(record, dict) or type(record.get("id")) is not int or record["id"] <= 0:
         raise RuntimeError("Invalid GitHub review response")
-    author = review.get("user") or {}
-    if (
-        isinstance(author, dict)
-        and author.get("id") == actor_id
-        and review.get("commit_id") == head
-        and review.get("state") == "COMMENTED"
-        and str(review.get("body")).rstrip().endswith(_marker(head))
-    ):
-        return review["id"]
-    return None
+    return record["id"]
+
+
+def _published_id(review, actor_id, head):
+    identity = _required_id(review)
+    state = review.get("state")
+    # A missing field is safe only if another field rules out our receipt.
+    if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED", "PENDING"):
+        return None
+    if _required_id(review.get("user")) != actor_id:
+        return None
+    commit = review.get("commit_id")
+    if not isinstance(commit, str) or not re.fullmatch("[a-fA-F0-9]{40}", commit):
+        raise RuntimeError("Invalid GitHub review commit")
+    if commit.lower() != head:
+        return None
+    body = review.get("body")
+    if state != "COMMENTED" or not isinstance(body, str):
+        raise RuntimeError("Incomplete GitHub review receipt")
+    return identity if body.rstrip().endswith(_marker(head)) else None
 
 
 async def _existing(env, endpoint, actor_id, head):

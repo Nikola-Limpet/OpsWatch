@@ -131,6 +131,28 @@ describe("workflow pipeline", () => {
     expect(result.tasks[1].detail).toBe("Could not load diff.");
   });
 
+  it.each(["closed", "merged", "pr_open"])(
+    "tracks delivery separately from earlier findings on a %s repair PR",
+    (status) => {
+      const earlier = review(1, {
+        automatic: true, comment_status: "failed", updated: 60,
+      });
+      const latest = review(1, { id: "PR-0002", status: "passed" });
+      const repairs = [repair(1, status, { pr_url: earlier.pr_url })];
+      const result = run({ repairs, pr_reviews: [latest, earlier] });
+      expect(result.tasks.filter((task) => task.id === earlier.id)).toMatchObject([
+        { state: "GitHub comment failed", href: "/reviews", action: "Check delivery" },
+      ]);
+      expect(result.tasks.some((task) => task.state === "Pull request ready"))
+        .toBe(status === "pr_open");
+      const resolved = run({
+        repairs,
+        pr_reviews: [latest, { ...earlier, comment_status: "posted" }],
+      });
+      expect(resolved.tasks.some((task) => task.id === earlier.id)).toBe(false);
+    },
+  );
+
   it("requires a manual check instead of suggesting a merge for a partially reviewed fix", () => {
     const partial = review(1, { status: "partial", coverage_limited: true });
     const result = run({

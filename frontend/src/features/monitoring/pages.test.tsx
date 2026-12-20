@@ -961,7 +961,46 @@ describe('Local code reviews', () => {
       expect(screen.queryByRole('link', { name: 'View PR' })).toBeNull();
   });
 
-  it('uses the review heartbeat and keeps late comment receipts in history', async () => {
+  it.each([
+    ['pending', 'Active', '1 active · 0 need attention', 'posted'],
+    ['failed', 'Needs attention', '0 active · 1 need attention', 'skipped'],
+  ] as const)(
+    'tracks a %s GitHub delivery after a later manual pass until it resolves',
+    async (delivery, filterName, counts, resolved) => {
+      const data = snapshotFixture();
+      const earlier = {
+        ...request,
+        automatic: true,
+        status: 'changes_requested' as const,
+        comment_status: delivery,
+        reviews: [finding],
+        updated: 60,
+      };
+      const latest = { ...request, id: 'PR-0002', status: 'passed' as const };
+      data.pr_reviews = [earlier, latest];
+      const { client } = mount(<ReviewsPage />, data);
+      expect(screen.getByText(/Review worker online/)).toHaveTextContent(counts);
+      const filter = screen.getByLabelText('Filter agent reviews');
+      await choose(filter, filterName);
+      const row = within(screen.getByRole('article'));
+      expect(row.getByText('PR-0001')).toBeVisible();
+      expect(row.getByText(`GitHub comment ${delivery}`)).toBeVisible();
+      expect(row.queryByText('Changes requested')).toBeNull();
+      expect(row.queryByText('Missing empty-list guard.')).toBeNull();
+      client.setQueryData(['snapshot'], {
+        ...data,
+        pr_reviews: [{ ...earlier, comment_status: resolved }, latest],
+      });
+      await waitFor(() => expect(screen.queryByRole('article')).toBeNull());
+      expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+        '0 active · 0 need attention',
+      );
+      await choose(filter, 'Earlier reviews');
+      expect(screen.getByText('Missing empty-list guard.')).toBeVisible();
+    },
+  );
+
+  it('shows failed deliveries for each attempt even if a newer review is pending', async () => {
     const data = snapshotFixture();
     data.auto_reviews = { ...automatic, account: 'example', post_comments: true };
     data.review_worker = { status: 'stale' };
@@ -986,7 +1025,9 @@ describe('Local code reviews', () => {
     await choose(filter, 'Active');
     expect(screen.getByText('GitHub comment pending')).toBeVisible();
     await choose(filter, 'Needs attention');
-    expect(screen.getByText('GitHub comment failed').closest('article')).toHaveTextContent('PR-0003');
+    expect(screen.getAllByText('GitHub comment failed')).toHaveLength(2);
+    expect(screen.getByText('PR-0001')).toBeVisible();
+    expect(screen.getByText('PR-0003')).toBeVisible();
     await choose(filter, 'Earlier reviews');
     expect(screen.getByText('GitHub comment failed').closest('article')).toHaveTextContent('PR-0001');
   });

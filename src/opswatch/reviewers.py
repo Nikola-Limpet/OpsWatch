@@ -66,6 +66,7 @@ async def review_patch(
         coverage = (
             "This is a partial review. Some lines or files were omitted locally. "
             "Evaluate only visible changes. Never infer or reproduce omitted text. "
+            "Omitted files may contain tests. Report a test gap only when visible evidence demonstrates it. "
             "A pass only means no findings in the visible changes. "
             "Do not claim to have verified the whole PR. "
         )

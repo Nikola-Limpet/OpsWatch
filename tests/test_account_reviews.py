@@ -437,5 +437,77 @@ async def test_pending_delivery_stays_visible_outside_recent_history(account, re
         )
     assert public(jobs)["pr_reviews"][-1]["comment_status"] == "pending"
     assert len(public(jobs)["pr_reviews"]) == 21
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET comment_status='failed' WHERE number=10")
+    assert public(jobs)["pr_reviews"][-1]["comment_status"] == "failed"
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET comment_status='pending' WHERE number=10")
     await deliver_one(jobs)
     assert len(public(jobs)["pr_reviews"]) == 20
+
+
+async def test_reopening_preexisting_pr_only_queues_changed_head(account):
+    jobs, repos, _ = account
+    repos[FIRST] = []
+    await scan(jobs)
+    set_head(repos, OLD)
+    await scan(jobs)
+    assert jobs.claim() is None
+    repos[FIRST] = []
+    await scan(jobs)
+    set_head(repos, NEW)
+    await scan(jobs)
+    assert jobs.claim()["expected_head"] == NEW
+    assert jobs.claim() is None
+
+
+async def test_force_push_back_to_reviewed_head_releases_obsolete_slot(account, reviewer):
+    jobs, repos, _ = account
+    jobs.config.repair.max_reviews_per_day = 1
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET started=started-86401")
+    set_head(repos, "d" * 40)
+    await scan(jobs)
+    assert public(jobs)["pr_reviews"][0]["status"] == "queued"
+    set_head(repos, NEW)
+    repos[OTHER] = [head(51)]
+    await scan(jobs)
+    assert jobs.claim()["number"] == 51
+    assert jobs.claim() is None
+    reviewer.assert_awaited_once()
+
+
+async def test_retargeting_queued_pull_refreshes_base_without_restoring_publication(account):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    first_id = public(jobs)["pr_reviews"][0]["id"]
+    await enable_account(jobs, "owner", False)
+    await enable_account(jobs, "owner", True)
+    repos[FIRST] = [Pull(10, time.time() - 600, False, NEW, "release/other")]
+    await scan(jobs)
+    job = jobs.claim()
+    assert job["id"] == first_id
+    assert job["base"] == "release/other"
+    assert job["publish"] == 0
+    assert jobs.claim() is None
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_interrupted_review_retries_only_before_inference(account, started):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    with jobs.db:
+        jobs.db.execute(
+            "UPDATE pr_reviews SET status='interrupted',started=?",
+            (time.time() if started else None,),
+        )
+    await scan(jobs)
+    if started:
+        assert jobs.claim() is None
+    else:
+        assert jobs.claim()["expected_head"] == NEW

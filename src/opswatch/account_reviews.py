@@ -122,45 +122,67 @@ def _pending_since(pull, old, since, now):
 
 def _eligible(repos, previous, since, now):
     """Keep the current open heads and their original place in the backlog."""
-    observed, candidates = {}, []
+    # Only PRs created before activation need a baseline after closing. A
+    # newer PR qualifies by creation time if it reopens. Old entries have
+    # no creation timestamp until we next observe them.
+    owners = {name.casefold() for name in repos}
+    observed = {
+        key: value
+        for key, value in previous.items()
+        if key.rpartition("#")[0] in owners and (len(value) < 3 or value[2] < since)
+    }
+    candidates = []
     for github, pulls in repos.items():
         for pull in pulls:
             key = _key(github, pull.number)
             queued_at = _pending_since(pull, previous.get(key), since, now)
-            observed[key] = [pull.head, queued_at]
+            observed[key] = [pull.head, queued_at, pull.created]
             if queued_at is not None and not pull.draft:
                 candidates.append((queued_at, github, pull))
     return observed, sorted(candidates, key=lambda item: (item[0], item[1], item[2].number))
 
 
-def _release_unready(db, candidates, since):
-    # A queued PR can close or return to draft while the machine is offline.
-    # Retain its history but release the reservation until it is ready again.
-    ready = {_key(name, pr.number) for _, name, pr in candidates}
+def _refresh_reservations(requests, candidates, since, scope):
+    # Reconcile the whole reservation while the inventory transaction holds
+    # the write lock. A reverted push must not leave an obsolete job to claim.
+    ready = {_key(name, pr.number): pr for _, name, pr in candidates}
+    db = requests.db
     queued = db.execute(
-        "SELECT id,github,number FROM pr_reviews WHERE auto_since=? AND status='queued'",
+        "SELECT id,github,number,expected_head,base FROM pr_reviews WHERE auto_since=? AND status='queued'",
         (since,),
     ).fetchall()
-    db.executemany(
-        "UPDATE pr_reviews SET status='interrupted',expected_head=NULL,updated=?,"
-        "error='PR is no longer ready for automatic review.' WHERE id=?",
-        [(time.time(), row[0]) for row in queued if _key(row[1], row[2]) not in ready],
-    )
+    for identity, github, number, head, base in queued:
+        pull = ready.get(_key(github, number))
+        if pull and pull.head == head:
+            if pull.base != base:
+                db.execute(
+                    "UPDATE pr_reviews SET base=?,updated=?,error=NULL WHERE id=?",
+                    (pull.base, time.time(), identity),
+                )
+        elif pull and not requests.recorded(github, number, pull.head):
+            db.execute(
+                "UPDATE pr_reviews SET expected_head=?,base=?,publish=?,updated=?,error=NULL,"
+                "comment_status=NULL WHERE id=?",
+                (pull.head, pull.base, int(scope["post_comments"]), time.time(), identity),
+            )
+        else:
+            db.execute(
+                "UPDATE pr_reviews SET status='interrupted',expected_head=NULL,updated=?,"
+                "error='PR revision is no longer eligible for automatic review.' WHERE id=?",
+                (time.time(), identity),
+            )
 
 
 def _reserve(requests, candidates, since, scope):
-    # The latest push replaces an obsolete waiting head. An in-flight job
-    # still rechecks its pinned revision before publishing.
     queued = 0
-    reviewed, reserved = set(), set()
-    for github, number, head, status in requests.db.execute(
-        "SELECT github,number,expected_head,status FROM pr_reviews WHERE auto_since=?", (since,)
-    ):
-        reviewed.add((github.casefold(), number, head))
-        if status == "queued":
-            reserved.add((github.casefold(), number))
-    # Refresh stale reservations even if the oldest unreserved PR would hit the quota.
-    candidates.sort(key=lambda entry: (entry[1].casefold(), entry[2].number) not in reserved)
+    reviewed = {
+        (github.casefold(), number, head)
+        for github, number, head in requests.db.execute(
+            "SELECT github,number,expected_head FROM pr_reviews WHERE auto_since=? "
+            "AND (status!='interrupted' OR started IS NOT NULL)",
+            (since,),
+        )
+    }
     for index, (_, github, pull) in enumerate(candidates):
         if (github.casefold(), pull.number, pull.head) in reviewed:
             continue
@@ -209,7 +231,7 @@ async def scan_account(requests, scope, since):
         scope["repositories"] = sorted(repos)
         _write(db, ACCOUNT, scope)
         _write(db, "review_heads", observed)
-        _release_unready(db, candidates, since)
+        _refresh_reservations(requests, candidates, since, scope)
     queued, pending = _reserve(requests, candidates, since, scope)
     if requests.store.get(AUTO_SINCE) == since:
         requests.store.set(

@@ -167,7 +167,8 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
             "pr_reviews": lambda item: (
-                item.get("status") in {"queued", "reviewing"} or item.get("comment_status") == "pending"
+                item.get("status") in {"queued", "reviewing"}
+                or item.get("comment_status") in {"pending", "failed"}
             ),
             "queries": lambda item: False,
         }

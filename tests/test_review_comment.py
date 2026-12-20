@@ -293,7 +293,13 @@ async def test_repeated_history_page_cannot_trigger_a_duplicate_write(github):
 
 
 async def test_unrelated_comments_never_suppress_an_eligible_review(github):
-    existing = [dict(POSTED, body="ordinary conversation"), dict(POSTED, state="PENDING")]
+    existing = [
+        dict(POSTED, id=1, body="ordinary conversation"),
+        dict(POSTED, id=2, state="PENDING"),
+        dict(POSTED, id=3, body=None, state="APPROVED"),
+        dict(POSTED, id=4, body=None, user={"id": 88}),
+        dict(POSTED, id=5, body=None, commit_id="b" * 40),
+    ]
     respond(github, ACTOR, existing, ACTOR, PULL, POSTED)
     assert await publish() == URL
     assert "--method" in github.await_args.args[0]
@@ -305,6 +311,45 @@ async def test_invalid_delivery_history_prevents_writes(github, invalid):
     with pytest.raises(RuntimeError) as caught:
         await publish()
     assert "private" not in str(caught.value)
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+@pytest.mark.parametrize("missing", ["user", "commit_id", "state", "body"])
+async def test_short_history_page_with_missing_receipt_field_defers_delivery(github, missing):
+    incomplete = POSTED.copy()
+    del incomplete[missing]
+    respond(github, ACTOR, [dict(POSTED, id=1, state="APPROVED", body=None), incomplete])
+    with pytest.raises(RuntimeError, match="GitHub review"):
+        await publish()
+    assert github.await_count == 2
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"user": None},
+        {"user": []},
+        {"user": {}},
+        {"user": {"id": True}},
+        {"user": {"id": "7"}},
+        {"user": {"id": 0}},
+        {"commit_id": None},
+        {"commit_id": [HEAD]},
+        {"commit_id": HEAD[:8]},
+        {"commit_id": "z" * 40},
+        {"state": None},
+        {"state": []},
+        {"state": "unknown"},
+        {"body": None},
+        {"body": [MARKER]},
+    ],
+)
+async def test_malformed_receipt_on_later_page_defers_delivery(github, changed):
+    respond(github, ACTOR, history_page(), [POSTED | changed])
+    with pytest.raises(RuntimeError, match="GitHub review"):
+        await publish()
+    assert github.await_args.args[0][-1].endswith("&page=2")
     assert all("--method" not in call.args[0] for call in github.await_args_list)
 
 

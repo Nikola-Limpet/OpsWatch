@@ -587,3 +587,14 @@ def test_existing_review_queue_migrates_without_losing_manual_jobs(workspace):
     after = PullRequests(config, store).claim()
     assert after["id"] == before["id"]
     assert after["auto_since"] is None
+
+
+def test_changed_mapping_does_not_reuse_old_base_or_its_reservation(workspace):
+    config, _, jobs = workspace
+    config.repair.max_reviews_per_day = 1
+    old = jobs.enqueue("web", 17)
+    config.repair.repositories[0].base = "next"
+    new = jobs.enqueue("web", 17)
+    assert new["id"] != old["id"]
+    assert jobs.claim()["base"] == "next"
+    assert jobs.claim() is None

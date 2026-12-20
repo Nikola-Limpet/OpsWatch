@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -34,7 +35,6 @@ class Security:
     def __init__(self, config: Config, store: Store, client: httpx.AsyncClient):
         self.config, self.store, self.client = config, store, client
         self.locks: dict[str, asyncio.Lock] = {}
-        self.responding: set[str] = set()
         self.railway_edge = RailwayEdge(config, client)
 
     def permitted(self, ip: str) -> bool:
@@ -54,6 +54,15 @@ class Security:
             return None
         if event.timestamp < now - policy.scan_window_seconds or event.timestamp > now + 30:
             return None
+        # Shared across live inspections, including ingestion in another
+        # process. Recovery takes the exclusive lock only to read saved rows.
+        # No database transaction spans the external request.
+        with (self.store.directory / f"security-{target.id}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return await self._detect(target, event, now, path)
+
+    async def _detect(self, target: Target, event: AccessEvent, now: float, path: str):
+        policy = self.config.policy
         unique = hashlib.sha256(f"{target.id}:{event.event_id}".encode()).hexdigest()
         with self.store.db:
             cursor = self.store.db.execute(
@@ -105,31 +114,49 @@ class Security:
                 else:
                     action = f"Dry run. Would block {event.client_ip} for {policy.block_ttl_seconds} seconds."
             else:
-                self.responding.add(unique)
                 try:
                     action = await self.block(target, event.client_ip)
                 except Exception as error:
                     action = f"Blocking failed: {redact_text(str(error), 400)}"
                     self.store.audit(target.id, "block_failed", {"ip": event.client_ip, "error": str(error)})
-                finally:
-                    self.responding.discard(unique)
+                # Save the confirmed outcome before another reader can
+                # recover this row, even if incident persistence later fails.
+                with self.store.db:
+                    self.store.db.execute(
+                        "UPDATE pending_security_alerts SET evidence=json_set(evidence,'$.action_receipt',?) "
+                        "WHERE event_id=?",
+                        (redact_text(action), unique),
+                    )
         return self._alert(target.id, unique, event.client_ip, evidence, action)
 
     def pending_alerts(self, target: Target):
         """Recover only the incident. Never issue a firewall command during recovery."""
-        rows = self.store.db.execute(
-            "SELECT * FROM pending_security_alerts WHERE target=? ORDER BY created,rowid LIMIT 100",
-            (target.id,),
-        ).fetchall()
+        if not self.store.db.execute(
+            "SELECT 1 FROM pending_security_alerts WHERE target=? LIMIT 1", (target.id,)
+        ).fetchone():
+            return
+        with (self.store.directory / f"security-{target.id}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            rows = self.store.db.execute(
+                "SELECT * FROM pending_security_alerts WHERE target=? ORDER BY created,rowid LIMIT 100",
+                (target.id,),
+            ).fetchall()
         for row in rows:
-            if row["event_id"] not in self.responding:
-                yield self._alert(
-                    target.id,
-                    row["event_id"],
-                    row["ip"],
-                    json.loads(row["evidence"]),
-                    "Recovered a saved detection. Check the local audit log for any firewall action.",
-                )
+            try:
+                evidence = json.loads(row["evidence"])
+                if not isinstance(evidence, dict) or type(evidence.get("requests")) is not int:
+                    raise ValueError
+            except (ValueError, TypeError, RecursionError):
+                evidence = {"notice": "Saved detection evidence was damaged. Inspect the local audit log."}
+                if target.ingest_secret_env:
+                    evidence["source"] = "unknown"
+            action = evidence.pop("action_receipt", None)
+            if not isinstance(action, str) or not action:
+                action = "Recovered a saved detection. Check the local audit log for any firewall action."
+            yield self._alert(target.id, row["event_id"], row["ip"], evidence, action)
 
     @staticmethod
     def _alert(target_id, event_id, ip, evidence, action):

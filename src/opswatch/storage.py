@@ -18,6 +18,7 @@ QUIET_SECONDS = 15 * 60
 class Store:
     def __init__(self, data_dir: str):
         directory = Path(data_dir)
+        self.directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
         self.db = sqlite3.connect(directory / "opswatch.sqlite3", timeout=10)

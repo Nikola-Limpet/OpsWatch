@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import time
 
@@ -91,9 +92,103 @@ async def test_failed_alert_write_does_not_lose_a_seen_scan_or_repeat_a_block(
         assert len(incidents) == 1
         assert incidents[0]["kind"] == "security" and incidents[0]["occurrences"] == 1
         assert incidents[0]["evidence"]["requests"] == 3
+        assert incidents[0]["action"] == "Synthetic action recorded"
         assert len(store.pending()) == 1
         assert blocks == ["8.8.4.4"]
     store.close()
+
+
+async def test_other_reader_waits_for_the_action_receipt(tmp_path, target, monkeypatch):
+    cfg = Config(
+        data_dir=str(tmp_path),
+        targets=[target],
+        policy=Policy(auto_block=True, dry_run=False, scan_min_requests=3, scan_min_paths=3),
+    )
+    store, second = Store(cfg.data_dir), Store(cfg.data_dir)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle(_target, _ip):
+        started.set()
+        await finish.wait()
+        return "Synthetic result"
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: pytest.fail("unexpected IO"))
+        ) as c:
+            detector, reader = Security(cfg, store, c), Security(cfg, second, c)
+            monkeypatch.setattr(detector, "block", handle)
+            for i in range(2):
+                await detector.inspect(target, event(i))
+            task = asyncio.create_task(detector.inspect(target, event(2)))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                assert not list(reader.pending_alerts(target))
+            finally:
+                finish.set()
+                original = await task
+            (recovered,) = reader.pending_alerts(target)
+            assert recovered.action == "Synthetic result"
+            assert "action_receipt" not in recovered.evidence
+            assert second.observe(recovered, cfg)
+            assert store.observe(original, cfg) is None
+            assert store.incidents()[0]["action"] == "Synthetic result"
+    finally:
+        second.close()
+        store.close()
+
+
+@pytest.mark.parametrize("case", ["polled", "ingested", "stale", "damaged"])
+async def test_recovery_preserves_diagnosis_rules_and_never_stops_collection(
+    tmp_path, target, monkeypatch, case
+):
+    cfg = Config(
+        data_dir=str(tmp_path),
+        targets=[target],
+        policy=Policy(scan_min_requests=3, scan_min_paths=3),
+    )
+    cfg.agent.auto_diagnose = True
+    store = Store(cfg.data_dir)
+    diagnoses, collections = [], []
+
+    async def diagnose(incident):
+        diagnoses.append(incident["ref"])
+
+    async def collect(t):
+        collections.append(t.id)
+        return [], []
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: pytest.fail("unexpected IO"))
+        ) as c:
+            service = Service(cfg, store, c)
+            service.daemon = True
+            service.telegram = object()
+            monkeypatch.setattr(service, "auto_diagnose", diagnose)
+            monkeypatch.setattr(service.collector, "collect", collect)
+            for i in range(3):
+                e = event(i)
+                e.pushed = case == "ingested"
+                await service.security.inspect(target, e)
+            with store.db:
+                if case == "damaged":
+                    store.db.execute("UPDATE pending_security_alerts SET evidence='{'")
+                if case == "stale":
+                    store.db.execute(
+                        "UPDATE pending_security_alerts SET evidence=json_set(evidence,'$.last_request',1)"
+                    )
+            await service.cycle()
+            await asyncio.gather(*service.background)
+            await service.cycle(all_targets=True)
+            assert collections == ["web", "web"]
+            assert diagnoses == (["OW-0001"] if case == "polled" else [])
+            assert len(store.incidents()) == 1
+            assert not list(service.security.pending_alerts(target))
+            if case == "damaged":
+                assert "damaged" in store.incidents()[0]["evidence"]["notice"]
+    finally:
+        store.close()
 
 
 async def test_only_one_writer_consumes_a_deferred_ingest_alert(tmp_path, target):

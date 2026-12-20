@@ -92,9 +92,15 @@ class Service:
                 refresh_selection(self.config)
                 if not target.enabled:
                     return
-                # The original detector may have performed an external action.
-                # Recover local evidence and its notification only.
-                self.store.observe(alert, self.config)
+                # Apply the normal diagnosis rules to fresh polled detections.
+                # Ingest, stale or incomplete evidence stays alert-only.
+                last = alert.evidence.get("last_request")
+                fresh = (
+                    isinstance(last, (int, float))
+                    and time.time() - self.config.policy.scan_window_seconds <= last <= time.time() + 30
+                    and alert.evidence.get("source") not in ("ingest", "unknown")
+                )
+                self._record_item(alert, allow_diagnosis=fresh)
             poll_started = time.time()
             items, events = await self.collector.collect(target)
             refresh_selection(self.config)
@@ -115,6 +121,16 @@ class Service:
             async with self.delivery_lock:
                 await self.telegram.deliver()
 
+    def _record_item(self, item: Observation, *, allow_diagnosis: bool = True):
+        diagnose = allow_diagnosis and self.config.agent.auto_diagnose and self.telegram is not None
+        notification = self.store.observe(item, self.config, include_escalation=diagnose)
+        if notification:
+            log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
+            if diagnose and (notification["event"] == "opened" or notification.get("first_escalation")):
+                task = asyncio.create_task(self.auto_diagnose(notification))
+                self.background.add(task)
+                task.add_done_callback(self.background.discard)
+
     def _observe_items(self, target: Target, items: list[Observation]) -> bool:
         for item in items:
             refresh_selection(self.config)
@@ -122,14 +138,7 @@ class Service:
                 return False
             if target.ingest_secret_env and item.kind in QUIET_KINDS:
                 item.evidence["source"] = target.kind
-            diagnose = self.config.agent.auto_diagnose and self.telegram is not None
-            notification = self.store.observe(item, self.config, include_escalation=diagnose)
-            if notification:
-                log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
-                if diagnose and (notification["event"] == "opened" or notification.get("first_escalation")):
-                    task = asyncio.create_task(self.auto_diagnose(notification))
-                    self.background.add(task)
-                    task.add_done_callback(self.background.discard)
+            self._record_item(item)
         refresh_selection(self.config)
         if not target.enabled:
             return False

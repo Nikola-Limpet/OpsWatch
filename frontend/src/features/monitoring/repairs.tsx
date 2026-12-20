@@ -5,6 +5,7 @@ import {
 } from '@/components/ui/native-select';
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
+import { PullRequestLink, RepairOutcome } from './repair-outcome';
 import { useSnapshot } from '../../api';
 import { Mascot, workPose } from '../../brand';
 import {
@@ -16,7 +17,8 @@ import {
   age,
   Badge,
   Empty,
-  External,
+  latestRepairs,
+  repairBlocked,
   jobPresentation,
   RepairProgress,
 } from '../../components';
@@ -26,6 +28,7 @@ export function RepairsPage() {
   const data = query.data;
   const [filter, setFilter] = useState('all');
   if (!data) return null;
+  const latest = latestRepairs(data.repairs);
   const jobs = data.repairs.filter(
     (job) =>
       filter === 'all' ||
@@ -34,9 +37,9 @@ export function RepairsPage() {
         : filter === 'review'
           ? job.status === 'pr_open'
           : filter === 'blocked'
-            ? ['blocked', 'interrupted'].includes(job.status)
+            ? latest.get(job.incident) === job && repairBlocked(job)
             : [
-                'pr_open',
+                'closed',
                 'merged',
                 'blocked',
                 'interrupted',
@@ -66,8 +69,8 @@ export function RepairsPage() {
           <p>
             {jobs.length + investigations.length} matching attempts ·{' '}
             {workerOnline
-              ? 'Worker heartbeat is current'
-              : 'Worker is not confirmed online'}{' '}
+              ? 'Repair worker heartbeat is current'
+              : 'Repair worker is not confirmed online'}{' '}
             · Active attempts and the latest 100 outcomes
           </p>
         </div>
@@ -148,27 +151,19 @@ export function RepairsPage() {
               <span className="mono">{job.incident}</span>
               <span>Updated {age(job.updated)}</span>
             </div>
-            <p className="agent-summary">
-              {job.superseded_by
-                ? `Covered by ${job.superseded_by}. Original attempt: `
-                : ''}
-              {job.summary || 'The worker has not recorded an outcome yet.'}
-            </p>
-            {job.failed_check ? (
-              <p className="agent-summary">
-                Required check failed: <code>{job.failed_check}</code>
-              </p>
-            ) : null}
-            {job.error ? (
-              <details className="agent-failure">
-                <summary>
-                  {job.superseded_by
-                    ? 'View original failure details'
-                    : 'View failure details'}
-                </summary>
-                <pre>{job.error}</pre>
-              </details>
-            ) : null}
+            <RepairOutcome
+              job={job}
+              incident={
+                fresh &&
+                latest.get(job.incident) === job &&
+                !data.investigations?.some(
+                  (item) =>
+                    item.incident === job.incident && investigationActive(item),
+                )
+                  ? data.incidents.find((item) => item.ref === job.incident)
+                  : undefined
+              }
+            />
             <RepairProgress job={job} />
             <div className="agent-actions">
               <Button asChild variant="outline">
@@ -177,9 +172,7 @@ export function RepairsPage() {
                   <ArrowRight data-icon="inline-end" />
                 </a>
               </Button>
-              <External primary href={job.pr_url}>
-                Review PR
-              </External>
+              <PullRequestLink job={job} />
             </div>
           </article>
         );

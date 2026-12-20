@@ -157,12 +157,13 @@ export function jobPresentation(job?: Repair) {
     preparing: ['Preparing workspace', 'unknown', 0, true],
     coding: ['Investigating & fixing', 'unknown', 1, true],
     validating: ['Running checks', 'unknown', 2, true],
-    publishing: ['Preparing PR', 'unknown', 2, true],
+    publishing: ['Preparing PR', 'unknown', 3, true],
     pr_open: ['PR ready', 'healthy', 3, false],
+    closed: ['PR closed', 'unknown', 4, false],
     merged: ['PR merged', 'healthy', 4, false],
     superseded: ['Covered by PR', 'healthy', 3, false],
     blocked: ['Fix blocked', 'warning', -1, false],
-    interrupted: ['Needs manual review', 'warning', -1, false],
+    interrupted: ['Interrupted', 'warning', -1, false],
     cancelled: ['Cancelled', 'unknown', -1, false],
     cancel_requested: ['Stopping fix', 'warning', -1, true],
   };
@@ -177,10 +178,37 @@ export function jobPresentation(job?: Repair) {
     if (blocked) phase = blocked[2];
     if (job.blocked_phase === 'validating') label = 'Validation failed';
     else if (job.blocked_phase === 'coding') label = 'Investigation blocked';
-    else label = 'Workspace setup failed';
+    else if (job.blocked_phase === 'preparing')
+      label = 'Workspace setup failed';
+    else if (job.blocked_phase === 'publishing') label = 'Publication blocked';
   }
+  if (job?.status === 'interrupted' && job.interrupted_phase)
+    phase = states[job.interrupted_phase]?.[2] ?? -1;
   return { label, tone, phase, active };
 }
+// PR reconciliation can update an old attempt after its replacement was
+// queued. Repair references follow insertion order, unlike updated timestamps.
+export function latestRepairs(jobs: Repair[]) {
+  const latest = new Map<string, Repair>();
+  const rank = (job: Repair) => Number(/^RF-(\d+)$/.exec(job.id)?.[1]);
+  for (const job of jobs) {
+    const previous = latest.get(job.incident);
+    if (
+      !previous ||
+      (rank(job) - rank(previous) || job.updated - previous.updated) > 0
+    )
+      latest.set(job.incident, job);
+  }
+  return latest;
+}
+export function repairBlocked(job: Repair) {
+  return (
+    !job.retried_by &&
+    !job.superseded_by &&
+    ['blocked', 'interrupted'].includes(job.status)
+  );
+}
+
 export function RepairProgress({ job }: { job: Repair }) {
   const status = jobPresentation(job);
   return (
@@ -307,6 +335,9 @@ export function ServiceEvidence({
       ) : null}
       <section className="detail-section">
         <h3>Recorded checks</h3>
+        {snapshot.history_limited ? (
+          <p className="muted">Some history is only available on the local dashboard.</p>
+        ) : null}
         {service.checks.map((check, index) => (
           <article
             className="check-item"

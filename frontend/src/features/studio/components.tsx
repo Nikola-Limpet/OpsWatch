@@ -8,7 +8,7 @@ import {
   NativeSelectOptGroup,
 } from "@/components/ui/native-select";
 import { Field, FieldLabel } from "@/components/ui/field";
-import { useContext, type ReactNode } from "react";
+import { useEffect, useState, useContext, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { PageActions } from "@/components/page-actions";
 import {
@@ -28,6 +28,7 @@ import {
   formatTime,
   humanize,
   scopeName,
+  type CreatedWork,
   type FeedbackRating,
   type InputCoverage,
   type Scope,
@@ -70,10 +71,21 @@ export function Loading({
 }: {
   children?: ReactNode;
 }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSlow(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, []);
   return (
     <div className="studio-loading" role="status">
       <Mascot pose="waiting" size={64} />
-      {children}
+      <span>{children}</span>
+      {slow ? (
+        <span className="studio-small muted">
+          Waiting for your computer to return saved work. This read can take up
+          to a minute and won’t start an agent.
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -102,7 +114,6 @@ export function StatusBadge({ status }: { status: string }) {
       variant="secondary"
       className={`studio-status studio-status-${status}`}
     >
-      {status === "running" ? <Spinner aria-hidden="true" /> : null}
       {humanize(status)}
     </Badge>
   );
@@ -218,7 +229,7 @@ export function WorkerState({ worker }: { worker: StudioOverview["worker"] }) {
   const labels = {
     running: "Worker online",
     stale: "Worker heartbeat stale",
-    not_started: "Worker not started",
+    not_started: worker.queued ? "Waiting for first heartbeat" : "Worker idle",
   };
   return (
     <span
@@ -229,12 +240,33 @@ export function WorkerState({ worker }: { worker: StudioOverview["worker"] }) {
         <span className="studio-state-dot" />
         {labels[worker.status]}
       </span>
+      {worker.last_cycle ? (
+        <span>Last heartbeat {formatTime(worker.last_cycle)}</span>
+      ) : null}
+      {worker.settings_invalid ? (
+        <span role="alert">
+          Check the local configuration. Studio is showing the last valid settings.
+        </span>
+      ) : null}
+      {worker.unreadable_records ? (
+        <span role="alert">
+          Some history could not be read. Inspect the local database before retrying.
+        </span>
+      ) : null}
+      {worker.status === "stale" ? (
+        <span>
+          Check the local Studio worker. Saved work is still available.
+        </span>
+      ) : null}
       {worker.queued > 0 || worker.budget?.available === 0 ? (
         <span className="muted studio-worker-counts">
           {worker.queued > 0 ? <span>{worker.queued} queued</span> : null}
           {worker.budget?.available === 0 ? (
             <span>
               {worker.budget.used}/{worker.budget.limit} hourly runs used
+              {worker.budget.next_available_at
+                ? ` · Next slot ${formatTime(worker.budget.next_available_at)}`
+                : ""}
             </span>
           ) : null}
         </span>
@@ -498,7 +530,10 @@ export function ContextPanel({
       <section className="studio-context-section">
         <div className="studio-context-time">
           <Clock3 size={14} />
-          <span>Built {formatTime(context.generated_at)}</span>
+          <span>
+            {context.generated_at ? `Built ${formatTime(context.generated_at)} · ` : null}
+            {evidenceAge(context.generated_at)}
+          </span>
         </div>
         <dl className="studio-count-list">
           {Object.entries(labels).map(([key, label]) => (
@@ -577,5 +612,49 @@ export function ContextPanel({
         </p>
       </section>
     </aside>
+  );
+}
+
+function evidenceAge(timestamp: number | null) {
+  if (!timestamp || !Number.isFinite(timestamp)) return "Evidence age unknown";
+  const minutes = Math.floor((Date.now() / 1000 - timestamp) / 60);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} hr ago`;
+  return `${Math.floor(minutes / 1440)} days ago`;
+}
+
+export function RetryJob({
+  id,
+  onSaved,
+}: {
+  id: string;
+  onSaved?: (work: CreatedWork) => void;
+}) {
+  const retry = useStudioAction<CreatedWork>();
+  return (
+    <div className="studio-retry">
+      <Button
+        variant="outline"
+        disabled={retry.isPending || retry.isSuccess}
+        onClick={() =>
+          retry.mutate(
+            { name: "job_retry", payload: { job_id: id } },
+            { onSuccess: onSaved },
+          )
+        }
+      >
+        {retry.isPending
+          ? "Saving retry…"
+          : retry.isSuccess
+            ? "Retry saved"
+            : "Retry job"}
+      </Button>
+      <span className="studio-small muted">
+        Uses one agent request with fresh evidence and the saved instructions.
+        No repairs will run.
+      </span>
+      {retry.error ? <ErrorNotice error={retry.error} /> : null}
+    </div>
   );
 }

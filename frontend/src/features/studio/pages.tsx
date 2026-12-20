@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   FileText,
   MessageSquare,
@@ -51,8 +51,15 @@ const roleIcons = { chat: Search, report: FileText, improvement: WandSparkles };
 export function StudioPage() {
   const query = useStudio();
   const create = useStudioAction<{ session: StudioSession }>();
-  const { selected, mobileDetail, stage, select, back } =
-    useStudioSelection("session");
+  const {
+    selected,
+    mobileDetail,
+    visible,
+    stage,
+    select,
+    selectCreated,
+    back,
+  } = useStudioSelection("session");
   const [role, setRole] = useState<StudioRole>("chat");
   const [playbook, setPlaybook] = useState<PlaybookId>("investigation");
   const [scope, setScope] = useState<Scope>(WORKSPACE);
@@ -64,10 +71,12 @@ export function StudioPage() {
     data?.sessions,
     data?.has_more.sessions,
   );
-  const currentId =
-    selected ??
-    savedSessions.items.find((session) => !session.archived)?.id ??
-    null;
+  const [initialId, setInitialId] = useState<string>();
+  const first = savedSessions.items.find((session) => !session.archived)?.id;
+  useEffect(() => {
+    if (first && !initialId) setInitialId(first);
+  }, [first, initialId]);
+  const currentId = selected ?? initialId ?? first;
   const sessions =
     savedSessions.items.filter(
       (session) =>
@@ -79,7 +88,7 @@ export function StudioPage() {
   function newSession() {
     create.mutate(
       { name: "session_create", payload: { role, scope, playbook } },
-      { onSuccess: (result) => select(result.session.id) },
+      { onSuccess: (result) => selectCreated(result.session.id) },
     );
   }
   return (
@@ -102,7 +111,8 @@ export function StudioPage() {
           </Button>
         }
       >
-        Investigate with your application context.
+        Choose a role for a new session. Saved conversations keep their original
+        role and scope.
       </PageHeading>
       {query.isPending ? (
         <Loading />
@@ -214,7 +224,16 @@ export function StudioPage() {
                       <span className="studio-session-title">
                         <strong>{session.title}</strong>
                         {session.active_job_id ? (
-                          <Spinner aria-label="Active job" />
+                          <span className="studio-small muted">
+                            {data.worker.status === "stale"
+                              ? "Saved"
+                              : data.worker.active_job_id ===
+                                  session.active_job_id
+                                ? "Running"
+                                : data.worker.budget?.available === 0
+                                  ? "Budget wait"
+                                  : "Queued"}
+                          </span>
                         ) : null}
                       </span>
                       <span className="studio-session-preview">
@@ -260,6 +279,7 @@ export function StudioPage() {
             {currentId ? (
               <Conversation
                 key={currentId}
+                visible={visible}
                 sessionId={currentId}
                 overview={data}
                 onBack={back}

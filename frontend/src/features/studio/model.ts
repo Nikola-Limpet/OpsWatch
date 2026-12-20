@@ -77,6 +77,7 @@ export interface StudioMessage {
   sources: (Source | string)[];
 }
 export interface StudioJob {
+  retry_at?: number;
   id: string;
   kind: StudioRole;
   session_id: string;
@@ -154,7 +155,7 @@ export interface InputCoverage {
 export interface StudioContext {
   pstack?: PinnedPstack;
   source_count?: number;
-  generated_at: number;
+  generated_at: number | null;
   scope: Scope;
   monitor?: { status: string; last_cycle: number | null };
   coverage?: {
@@ -175,6 +176,8 @@ export interface StudioOverview {
   problems: Problem[];
   preferences: Preferences;
   worker: {
+    settings_invalid?: boolean;
+    unreadable_records?: number;
     status: "running" | "stale" | "not_started";
     last_cycle: number | null;
     active_job_id: string | null;
@@ -288,4 +291,19 @@ export function validatePreferenceLines(value: string): string | undefined {
   if (lines.some((line) => line.length > 300))
     return "Each line must be 300 characters or fewer.";
   return undefined;
+}
+
+export function jobProgress(
+  worker: StudioOverview["worker"],
+  status: string,
+  retryAt?: number,
+) {
+  if (worker.status === "stale")
+    return "Saved. Waiting for a fresh Studio heartbeat. No need to send again.";
+  if (status === "running") return "The local worker is running this job.";
+  if (retryAt || worker.budget?.available === 0) {
+    const next = retryAt ?? worker.budget?.next_available_at;
+    return `Saved. Waiting for the hourly budget${next ? ` until ${formatTime(next)}` : ""}. The worker retries automatically.`;
+  }
+  return "Saved. Waiting for the local worker.";
 }

@@ -25,6 +25,7 @@ import {
   ContextPanel,
   ErrorNotice,
   Feedback,
+  RetryJob,
   ScopeLabel,
   Loading,
   Sources,
@@ -34,6 +35,9 @@ import {
   errorMessage,
   formatTime,
   isActive,
+  jobProgress,
+  type CreatedWork,
+  type StudioJob,
   mergeMessages,
   ROLE_LABELS,
   type StudioMessage,
@@ -86,9 +90,13 @@ function ChatMarkdown() {
 }
 function ConversationMessage({
   record,
+  job,
+  worker,
   role,
 }: {
   record?: StudioMessage;
+  job?: StudioJob;
+  worker: StudioOverview["worker"];
   role: string;
 }) {
   return (
@@ -114,13 +122,13 @@ function ConversationMessage({
           record?.status === "running" ||
           !record) ? (
           <div className="studio-pending-message" role="status">
-            <Mascot
-              pose={record?.status === "queued" ? "waiting" : "investigating"}
-              size={44}
-            />
-            {record?.status === "queued"
-              ? "Waiting for the local worker"
-              : "Working with recorded context"}
+            {!record
+              ? "Waiting for the saved message…"
+              : worker.status === "stale"
+                ? "Last recorded status shown above."
+                : record.status === "running"
+                  ? "Reviewing recorded evidence…"
+                  : "Your request is saved."}
           </div>
         ) : null}
         {record &&
@@ -130,11 +138,33 @@ function ConversationMessage({
         !record.content ? (
           <p className="muted">
             {record.status === "failed"
-              ? "The agent did not return a response. Review the job error below and try again."
+              ? "The agent did not return a response."
               : record.status === "cancelled"
                 ? "You cancelled this job. Send another message to continue."
-                : "This response was interrupted. Send another message to continue."}
+                : "This response was interrupted."}
           </p>
+        ) : null}
+        {job?.status === "succeeded" && job.report_id ? (
+          <a
+            className="studio-inline-link"
+            href={`/reports?report=${encodeURIComponent(job.report_id)}`}
+          >
+            Open saved report in Reports
+          </a>
+        ) : null}
+        {job?.status === "succeeded" && job.kind === "improvement" ? (
+          job.problem_ids?.length ? (
+            <a
+              className="studio-inline-link"
+              href={`/workflow?problem=${encodeURIComponent(job.problem_ids[0])}#problems`}
+            >
+              Review proposals in Workflow ({job.problem_ids.length})
+            </a>
+          ) : (
+            <p className="studio-small muted">
+              No new proposals were recorded.
+            </p>
+          )
         ) : null}
         {record?.role === "assistant" && record.sources?.length ? (
           <Sources sources={record.sources} title="Evidence references" />
@@ -229,15 +259,27 @@ function SessionTitle({ session }: { session: StudioSession }) {
 }
 export function Conversation({
   sessionId,
+  visible,
   overview,
   onBack,
 }: {
   sessionId: string;
+  visible: boolean;
   overview: StudioOverview;
   onBack: () => void;
 }) {
-  const query = useSession(sessionId);
-  const send = useStudioAction();
+  const summary = overview.sessions.find((session) => session.id === sessionId);
+  const query = useSession(
+    sessionId,
+    visible,
+    summary,
+    Boolean(
+      summary?.active_job_id &&
+      overview.worker.active_job_id === summary.active_job_id,
+    ),
+  );
+  const send = useStudioAction<CreatedWork>();
+  const [retry, setRetry] = useState<CreatedWork>();
   const cancel = useStudioAction();
   const update = useStudioAction();
   const latest = query.data?.pages[0];
@@ -249,7 +291,12 @@ export function Conversation({
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
   );
-  const activeJob = latest?.jobs.find((job) => isActive(job.status));
+  const receipt = [send.data, retry].find(
+    (work) =>
+      work?.job && work.session.updated > (latest?.session.updated ?? 0),
+  );
+  const activeJob =
+    receipt?.job ?? latest?.jobs.find((job) => isActive(job.status));
   const activeId = activeJob?.id ?? latest?.session.active_job_id;
   const isRunning = Boolean(activeId) || send.isPending;
   const onNew = useCallback(
@@ -289,8 +336,8 @@ export function Conversation({
     convertMessage,
     isRunning,
     isLoading: query.isPending,
-    isDisabled: Boolean(latest?.session.archived) || query.isError,
-    isSendDisabled: send.isPending,
+    isDisabled: Boolean(latest?.session.archived),
+    isSendDisabled: send.isPending || query.isError,
     onNew,
     ...(activeId ? { onCancel } : {}),
     hasEarlier: query.hasNextPage,
@@ -319,12 +366,14 @@ export function Conversation({
         )}
       </div>
     );
-  const failedJobs = latest.jobs.filter(
-    (job) =>
-      job.status === "failed" ||
-      job.status === "interrupted" ||
-      job.status === "cancelled",
-  );
+  const failedJobs = latest.jobs
+    .slice(0, 1)
+    .filter(
+      (job) =>
+        job.status === "failed" ||
+        job.status === "interrupted" ||
+        job.status === "cancelled",
+    );
   return (
     <>
       <section className="panel studio-conversation" aria-label="Conversation">
@@ -375,9 +424,7 @@ export function Conversation({
                     variant="outline"
                     className="studio-load-earlier"
                   >
-                    <ThreadPrimitive.LoadEarlier
-                      disabled={query.isFetchingNextPage}
-                    >
+                    <ThreadPrimitive.LoadEarlier disabled={query.isFetching}>
                       {query.isFetchingNextPage
                         ? "Loading…"
                         : "Load older messages"}
@@ -389,13 +436,13 @@ export function Conversation({
                     <Mascot
                       pose={studioPose(latest.session.role, "investigating")}
                     />
-                    <h3>
-                      {ROLE_LABELS[latest.session.role]} is ready for a question
-                    </h3>
+                    <h3>{ROLE_LABELS[latest.session.role]}</h3>
                     <p>
-                      Ask about recorded services, incidents, query
-                      observations, or repair history. The agent uses the saved
-                      scope and your workflow preferences.
+                      {latest.session.role === "report"
+                        ? "Ask for a summary of incidents, service health or repairs. Find the finished report in Reports."
+                        : latest.session.role === "improvement"
+                          ? "Name a recurring issue. Review proposed changes and verification steps in Workflow."
+                          : "Ask which services were affected, what evidence supports a cause, and what to check next."}
                     </p>
                   </div>
                 </ThreadPrimitive.Empty>
@@ -403,6 +450,10 @@ export function Conversation({
                   {({ message }) => (
                     <ConversationMessage
                       record={byId.get(message.id)}
+                      job={latest.jobs.find(
+                        (job) => job.message_id === message.id,
+                      )}
+                      worker={overview.worker}
                       role={message.role}
                     />
                   )}
@@ -417,6 +468,12 @@ export function Conversation({
                     <span className="studio-small muted">
                       {formatTime(job.updated)}
                     </span>
+                    {job.status !== "cancelled" &&
+                    !isRunning &&
+                    !latest.session.archived &&
+                    !summary?.active_job_id ? (
+                      <RetryJob key={job.id} id={job.id} onSaved={setRetry} />
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -426,9 +483,16 @@ export function Conversation({
                 <div className="studio-active-job">
                   <StatusBadge status={activeJob.status} />
                   <span className="studio-small muted">
-                    {activeJob.status === "queued"
-                      ? "Saved. Waiting for the local worker."
-                      : "The local worker is running this job."}
+                    {cancel.isPending
+                      ? "Cancelling…"
+                      : cancel.isSuccess &&
+                          cancel.variables.payload.job_id === activeId
+                        ? "Checking saved cancellation…"
+                        : jobProgress(
+                            overview.worker,
+                            activeJob.status,
+                            activeJob.retry_at,
+                          )}
                   </span>
                 </div>
               ) : null}
@@ -451,7 +515,13 @@ export function Conversation({
                     <ComposerPrimitive.Input
                       className="studio-composer-input"
                       aria-label="Message"
-                      placeholder="Ask about your applications…"
+                      placeholder={
+                        latest.session.role === "report"
+                          ? "What should the report cover?"
+                          : latest.session.role === "improvement"
+                            ? "Which recurring problem should we review?"
+                            : "Ask about your applications…"
+                      }
                       maxLength={8000}
                       rows={1}
                       maxRows={7}
@@ -462,7 +532,12 @@ export function Conversation({
                         <Button asChild size="icon-lg">
                           <ComposerPrimitive.Cancel
                             aria-label="Cancel job"
-                            disabled={cancel.isPending}
+                            title="Cancel job"
+                            disabled={
+                              cancel.isPending ||
+                              (cancel.isSuccess &&
+                                cancel.variables.payload.job_id === activeId)
+                            }
                           >
                             <Square size={16} />
                           </ComposerPrimitive.Cancel>
@@ -477,8 +552,20 @@ export function Conversation({
                     </div>
                   </ComposerPrimitive.Root>
                   <p className="studio-composer-footnote">
-                    Investigation uses recorded context. Repairs require an
-                    explicit action.
+                    {latest.session.role === "report" ? (
+                      <>
+                        Each message saves a new 24-hour report. Choose other
+                        periods in{" "}
+                        <a className="studio-inline-link" href="/reports">
+                          Reports
+                        </a>
+                        .
+                      </>
+                    ) : latest.session.role === "improvement" ? (
+                      "Review proposals in Workflow. No changes are applied automatically."
+                    ) : (
+                      "Investigation uses recorded context. Repairs require an explicit action."
+                    )}
                   </p>
                 </>
               )}

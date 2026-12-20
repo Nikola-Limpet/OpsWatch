@@ -9,6 +9,9 @@ const api = vi.hoisted(() => ({
   request: vi.fn(),
   action: vi.fn(),
   snapshot: {
+    automation: undefined as undefined | {
+      notifications: string; telegram_enabled: boolean; warning_after_seconds: number;
+    },
     projects: [] as { id: string; name: string }[],
     services: [] as { id: string; name: string; environment: string }[],
   },
@@ -141,6 +144,7 @@ beforeEach(() => {
   window.history.replaceState({}, "", "/studio");
   api.snapshot.projects = [];
   api.snapshot.services = [];
+  api.snapshot.automation = undefined;
   api.request.mockResolvedValue(overview());
   api.action.mockImplementation(async (_path, body) => {
     if (body.action === "session_read")
@@ -181,6 +185,7 @@ describe("persistent Studio interfaces", () => {
     window.history.replaceState({ route: 42 }, "", "/studio?view=saved#history");
     mount(<StudioPage />);
     const row = await screen.findByRole("button", { name: /Recorded investigation/ });
+    expect(api.action).not.toHaveBeenCalled();
     await user.click(row);
     expect(window.location.search).toBe(`?view=saved&session=${sessionId}`);
     const input = await screen.findByRole("textbox", { name: "Message" });
@@ -217,6 +222,7 @@ describe("persistent Studio interfaces", () => {
       if (state === "failed") await screen.findByText(/Record unavailable/);
       const back = await screen.findByRole("button", { name: `Back to ${kind}s` });
       await user.click(back);
+      if (state === "pending") expect(api.action.mock.calls[0][2].aborted).toBe(true);
       expect(window.location.search).toBe("?view=saved");
       const heading = screen.getByRole("heading", {
         name: kind === "session" ? "Sessions" : /Saved reports/,
@@ -339,7 +345,7 @@ describe("persistent Studio interfaces", () => {
     expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
       action: "collection_read",
       payload: { collection: "sessions", before: sessionId, limit: 20 },
-    });
+    }, expect.any(AbortSignal));
   });
   it.each(["reports", "problems"] as const)(
     "loads older %s without duplicating records already in the overview",
@@ -388,7 +394,7 @@ describe("persistent Studio interfaces", () => {
       expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
         action: "collection_read",
         payload: { collection, before: current.id, limit: 20 },
-      });
+      }, expect.any(AbortSignal));
     },
   );
   it("shows which model inputs were included when a saved context is bounded", async () => {
@@ -608,7 +614,7 @@ describe("persistent Studio interfaces", () => {
     expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
       action: "session_read",
       payload: { session_id: sessionId, limit: 20, before: messageId },
-    });
+    }, expect.any(AbortSignal));
   });
   it("cancels the selected session queued job through the persistent action", async () => {
     const user = userEvent.setup();
@@ -1104,4 +1110,158 @@ describe("persistent Studio interfaces", () => {
       expect.objectContaining({ action: "report_create" }),
     );
   });
+});
+
+it("preserves a draft when overview order changes and reads only the changed conversation", async () => {
+  const { client } = mount(<StudioPage />);
+  const input = await screen.findByRole("textbox", { name: "Message" });
+  await userEvent.type(input, "Draft for this service");
+  const other = { ...session, id: messageId, updated: 2, title: "Other session" };
+  await act(async () => {
+    client.setQueryData(studioKeys.overview, overview({ sessions: [other, session] }));
+  });
+  await screen.findByText("Other session");
+  expect(input).toHaveValue("Draft for this service");
+  expect(api.action).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    client.setQueryData(studioKeys.overview, overview({ sessions: [other, { ...session, updated: 3 }] }));
+  });
+  await waitFor(() => expect(api.action).toHaveBeenCalledTimes(2));
+  expect(api.action.mock.calls[1][1].payload.session_id).toBe(sessionId);
+});
+
+it("shows the current notification delay and each workflow handoff without starting work", async () => {
+  api.snapshot.automation = {
+    notifications: "important", telegram_enabled: true, warning_after_seconds: 600,
+  };
+  const user = userEvent.setup();
+  mount(<WorkflowPage />);
+  await screen.findByRole("tablist", { name: "Engineering workflow" });
+  expect(screen.getByText(/Telegram skips warnings that clear in under 10 minutes/)).toBeVisible();
+  for (const [name, owner, link, href] of [
+    ["Evidence", "Monitor", "Inspect incidents", "/incidents"],
+    ["Hypothesis", "Investigator", "Open Agent Studio", "/studio"],
+    ["Plan", "Repair worker", "Review agent work", "/agents"],
+    ["Verify", "Project owner and monitor", "Check projects", "/projects"],
+    ["Report", "Report agent", "Open reports", "/reports"],
+    ["Learn", "Improvement agent", "Review proposals", "#problems"],
+  ]) {
+    await user.click(screen.getByRole("tab", { name }));
+    expect(screen.getByRole("heading", { name: owner })).toBeVisible();
+    expect(screen.getByRole("link", { name: link })).toHaveAttribute("href", href);
+  }
+  expect(api.action).not.toHaveBeenCalled();
+});
+
+it("loads saved history with a stale worker and retries only on request", async () => {
+  const user = userEvent.setup();
+  api.request.mockResolvedValue(overview({
+    worker: { status: "stale", queued: 2, last_cycle: 1, active_job_id: null },
+  }));
+  api.action.mockImplementation(async (_, body) => body.action === "session_read"
+    ? {
+        session, context, messages: [], has_more: false,
+        jobs: [{ id: messageId, status: "interrupted", updated: 1, error: "Lost heartbeat" }],
+      }
+    : { session: { ...session, updated: 2 }, job: { id: "retry", status: "queued" } });
+  mount(<StudioPage />);
+  await screen.findByText("Lost heartbeat");
+  expect(screen.getByText(/Last heartbeat/)).toBeVisible();
+  expect(api.action).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole("button", { name: "Retry job" }));
+  expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
+    action: "job_retry", payload: { job_id: messageId },
+  });
+  expect(await screen.findByText(/Waiting for a fresh Studio heartbeat/)).toBeVisible();
+  expect(screen.queryByText(/Working with recorded context/)).toBeNull();
+});
+
+it.each(["report", "improvement"])("opens the saved %s output from its assistant reply", async kind => {
+  api.action.mockResolvedValue({
+    session: { ...session, role: kind }, context, has_more: false,
+    messages: [{ id: messageId, role: "assistant", status: "complete", created: 1, content: "Review findings" }],
+    jobs: [{ id: "job", message_id: messageId, kind, status: "succeeded",
+      report_id: kind === "report" ? "result" : null, problem_ids: ["proposal"] }],
+  });
+  mount(<StudioPage />);
+  expect(await screen.findByRole("link", { name: /Open saved report|Review proposals/ }))
+    .toHaveAttribute("href", kind === "report" ? "/reports?report=result" : "/workflow?problem=proposal#problems");
+});
+
+it("fetches the report text if another tab's retry already finished", async () => {
+  const failed = {
+    id: sessionId, title: "Prior report", session_id: sessionId, job_id: messageId,
+    scope: session.scope, updated: 1, created: 1, status: "failed", error: "Failed previously",
+    window_start: 1, window_end: 2, period: "day", sources: [],
+  };
+  const saved = { ...failed, id: messageId, status: "succeeded", title: "Saved result", error: null, updated: 3 };
+  window.history.replaceState({}, "", `/reports?report=${sessionId}`);
+  api.request.mockResolvedValue(overview({ reports: [failed] }));
+  api.action.mockImplementation(async (_, body) => {
+    if (body.action === "job_retry") return { report: saved };
+    return {
+      report: body.payload.report_id === messageId
+        ? { ...saved, content: "The completed retry has text." }
+        : failed,
+    };
+  });
+  mount(<ReportsPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Retry job" }));
+  expect(await screen.findByText("The completed retry has text.")).toBeVisible();
+  expect(api.action.mock.calls.filter(([, body]) => body.action === "job_retry")).toHaveLength(1);
+});
+
+it("opens a fresh report after retrying a failed report by job ID", async () => {
+  const report = {
+    id: sessionId, title: "Prior report", session_id: sessionId, job_id: messageId,
+    scope: session.scope, updated: 1, created: 1, status: "failed", error: "Failed previously",
+  };
+  const next = { ...report, id: messageId, status: "queued", title: "New report", error: null };
+  window.history.replaceState({}, "", `/reports?report=${sessionId}`);
+  api.request.mockResolvedValue(overview({ reports: [report] }));
+  api.action.mockImplementation(async (_, body) => ({
+    report: body.action === "job_retry" || body.payload.report_id === messageId ? next : report,
+  }));
+  mount(<ReportsPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Retry job" }));
+  await screen.findByRole("heading", { name: "New report" });
+  expect(window.location.search).toBe(`?report=${messageId}`);
+  expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
+    action: "job_retry", payload: { job_id: messageId },
+  });
+});
+
+it("keeps the user's selection when a session creation finishes late", async () => {
+  const user = userEvent.setup();
+  const other = { ...session, id: messageId, title: "Pinned service" };
+  const created = { ...session, id: "new", title: "Newly saved", updated: 4 };
+  let finish!: (value: unknown) => void;
+  const waiting = new Promise(resolve => { finish = resolve; });
+  api.request.mockResolvedValue(overview({ sessions: [session, other] }));
+  api.action.mockImplementation(async (_, body) => body.action === "session_create"
+    ? waiting
+    : { session: body.payload.session_id === messageId ? other : session, context, messages: [], jobs: [] });
+  mount(<StudioPage />);
+  await screen.findByRole("textbox", { name: "Message" });
+  await user.click(screen.getByRole("button", { name: "New session" }));
+  await user.click(screen.getByRole("button", { name: /Pinned service/ }));
+  await screen.findByRole("heading", { name: "Pinned service" });
+  await act(async () => finish({ session: created }));
+  await screen.findByRole("button", { name: /Newly saved/ });
+  expect(window.location.search).toBe(`?session=${messageId}`);
+  expect(screen.getByRole("heading", { name: "Pinned service" })).toBeVisible();
+});
+
+it("keeps an idle conversation open without issuing periodic relay reads", async () => {
+  vi.useFakeTimers();
+  try {
+    mount(<StudioPage />);
+    for (let i = 0; i < 8; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    }
+    expect(api.request.mock.calls.length).toBeGreaterThan(1);
+    expect(api.action).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

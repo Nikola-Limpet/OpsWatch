@@ -5,10 +5,23 @@ export function useStudioSelection(key: "session" | "report") {
     new URLSearchParams(window.location.search).get(key),
   );
   const [mobileDetail, setMobileDetail] = useState(Boolean(selected));
+  const [narrow, setNarrow] = useState(
+    () => window.matchMedia("(max-width: 800px)").matches,
+  );
+  useLayoutEffect(() => {
+    const media = window.matchMedia("(max-width: 800px)");
+    const update = () => setNarrow(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
   const stage = useRef<HTMLDivElement>(null);
   const moveFocus = useRef(false);
 
+  // A delayed create response must not undo a more recent list selection.
+  const revision = useRef(0);
+  const [version, setVersion] = useState(0);
   function navigate(id: string | null) {
+    setVersion(++revision.current);
     const url = new URL(window.location.href);
     if (id) {
       url.searchParams.set(key, id);
@@ -37,8 +50,12 @@ export function useStudioSelection(key: "session" | "report") {
   return {
     selected,
     mobileDetail,
+    visible: !narrow || mobileDetail,
     stage,
     select: navigate,
+    selectCreated: (id: string) => {
+      if (version === revision.current) navigate(id);
+    },
     back: () => navigate(null),
   };
 }

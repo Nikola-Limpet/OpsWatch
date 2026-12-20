@@ -116,3 +116,23 @@ async def test_studio_get_handles_a_saved_configuration_becoming_invalid(tmp_pat
         assert response.status_code == 503
         assert "temporarily unavailable" in response.json()["error"]
         assert not Path(config.data_dir).exists()
+
+
+async def test_studio_rejects_switching_the_saved_data_directory_while_running(tmp_path):
+    from opswatch.config import load_config
+    from opswatch.storage import Store
+
+    source = tmp_path / "config.yaml"
+    source.write_text("targets: []\ndata_dir: runtime\n")
+    config = load_config(source)
+    Store(config.data_dir).close()
+    app = application(config)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        source.write_text("targets: invalid")
+        saved = await client.get("/api/studio")
+        assert saved.status_code == 200 and saved.json()["worker"]["settings_invalid"]
+        source.write_text("targets: []\ndata_dir: other\n")
+        assert (await client.get("/api/studio")).status_code == 503
+        assert not (tmp_path / "other").exists()

@@ -162,13 +162,17 @@ def _preferences(db) -> dict:
     return default_preferences()
 
 
+class _SettingsUnavailable(ValueError):
+    """An unreadable file can interrupt a read without changing the workspace."""
+
+
 def _scope_config(config):
     if not config._source_path:
         return config
     try:
         current = load_config(config._source_path)
     except (OSError, ValueError, yaml.YAMLError) as error:
-        raise ValueError(
+        raise _SettingsUnavailable(
             "Current application configuration is invalid or unavailable. Restore it before retrying."
         ) from error
     if Path(current.data_dir).resolve() != Path(config.data_dir).resolve():
@@ -652,7 +656,11 @@ def _overview(config, db) -> dict:
     settings_invalid = False
     try:
         config = _scope_config(config)
-    except ValueError:
+    except _SettingsUnavailable:
+        if db is None:
+            # No saved workspace to display. Preserve the unavailable response
+            # without initializing a database under invalid settings.
+            raise
         settings_invalid = True
     context = _context_summary(_context(config, db, {"kind": "workspace", "id": None}, current_config=config))
     result = {

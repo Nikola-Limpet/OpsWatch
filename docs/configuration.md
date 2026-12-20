@@ -62,6 +62,7 @@ reproduction and record the expected behavior. A scan alone cannot establish com
    `uv run opswatch repairs`. If Telegram commands are configured, use
    `/cancelfix RF-0001` with the repair reference to request cancellation before
    publication. Inspect a blocked or interrupted job before retrying.
+   See [worker recovery and reviewed retries](workflows.md#review-a-repair-before-retrying).
 2. Review the draft diff, regression test and CI results. Keep credentials, permissions,
    workflows, data migrations and production actions under owner review. Use
    [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)

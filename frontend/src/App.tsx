@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   createRootRoute,
   createRoute,
@@ -14,18 +14,9 @@ import type { RouterHistory } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
-  Bot,
-  ChartNoAxesColumn,
-  Database,
-  Folder,
-  House,
-  Menu,
-  MessageSquare,
   Moon,
   RefreshCw,
-  Settings2,
   Sun,
-  X,
 } from 'lucide-react';
 import { useSnapshot } from './api';
 import { age, number, timestamp } from './components';
@@ -35,11 +26,19 @@ import {
   HealthNotice,
   HealthStrip,
 } from './components/monitoring-summary';
+import {
+  AppSidebar,
+  MenuButton,
+  navigation,
+  type NavigationCounts,
+} from './components/app-sidebar';
+import { Hint } from './components/hint';
 import { PageActions } from './components/page-actions';
 import { Alert, AlertDescription } from './components/ui/alert';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
-import { Separator } from './components/ui/separator';
+import { SidebarInset, SidebarProvider } from './components/ui/sidebar';
+import { TooltipProvider } from './components/ui/tooltip';
 import {
   Empty,
   EmptyHeader,
@@ -57,17 +56,6 @@ import {
   RepairsPage,
 } from './features/monitoring/pages';
 
-const navigation = [
-  { to: '/', label: 'Overview', icon: House },
-  { to: '/projects', label: 'Projects', icon: Folder },
-  { to: '/incidents', label: 'Incidents', icon: AlertTriangle },
-  { to: '/agents', label: 'Agent work', icon: Bot },
-  { to: '/queries', label: 'Database queries', icon: Database },
-  { to: '/studio', label: 'Agent Studio', icon: MessageSquare },
-  { to: '/reports', label: 'Reports', icon: ChartNoAxesColumn },
-  { to: '/workflow', label: 'Workflow', icon: Settings2 },
-] as const;
-
 function ThemeToggle() {
   const [dark, setDark] = useState(() =>
     document.documentElement.classList.contains('dark'),
@@ -83,15 +71,16 @@ function ThemeToggle() {
     setDark(!dark);
   }
   return (
-    <Button
-      variant="ghost"
-      size="icon-lg"
-      onClick={changeTheme}
-      aria-label={label}
-      title={label}
-    >
-      {dark ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
-    </Button>
+    <Hint label={label}>
+      <Button
+        variant="ghost"
+        size="icon-lg"
+        onClick={changeTheme}
+        aria-label={label}
+      >
+        {dark ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
+      </Button>
+    </Hint>
   );
 }
 
@@ -103,6 +92,22 @@ function monitorLabel(status: string | undefined, disconnected: boolean) {
   return 'Monitor not started';
 }
 
+const wideScreen = '(min-width: 1080px)';
+
+/** Shows labels on wide screens and an icon rail on medium ones. */
+function useSidebarOpen() {
+  const [open, setOpen] = useState(
+    () => window.matchMedia(wideScreen).matches,
+  );
+  useEffect(() => {
+    const query = window.matchMedia(wideScreen);
+    const change = () => setOpen(query.matches);
+    query.addEventListener('change', change);
+    return () => query.removeEventListener('change', change);
+  }, []);
+  return [open, setOpen] as const;
+}
+
 function Shell() {
   const path = useRouterState({ select: (state) => state.location.pathname });
   const page = navigation.find((item) => item.to === path);
@@ -111,7 +116,7 @@ function Shell() {
   const client = useQueryClient();
   const data = query.data;
   const health = data ? healthFor(data, query.isError) : null;
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   const [lateConfirmation, setLateConfirmation] = useState(false);
   useEffect(() => {
     function confirmed() {
@@ -121,50 +126,17 @@ function Shell() {
     return () => window.removeEventListener('opswatch:late-confirmation', confirmed);
   }, []);
   const [actionTarget, setActionTarget] = useState<HTMLDivElement | null>(null);
-  const menuButton = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
-  const nav = useRef<HTMLElement>(null);
+  const navigated = useRef(false);
   const monitorState = monitorLabel(data?.monitor.status, query.isError);
   const updateLabel = query.isError ? 'Last received ' : 'Updated ';
   useEffect(() => {
     document.title = 'OpsWatch · ' + (page?.label ?? 'Page not found');
-    setMenuOpen(false);
   }, [page]);
-  useEffect(() => {
-    if (!menuOpen) return;
-    const current = nav.current?.querySelector<HTMLElement>(
-      '[aria-current="page"]',
-    );
-    (current ?? nav.current?.querySelector('a'))?.focus();
-    function dismiss(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        setMenuOpen(false);
-        menuButton.current?.focus();
-      }
-    }
-    function outside(event: Event) {
-      const target = event.target as Node;
-      if (
-        !nav.current?.contains(target) &&
-        !menuButton.current?.contains(target)
-      )
-        setMenuOpen(false);
-    }
-    document.addEventListener('keydown', dismiss);
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('focusin', outside);
-    return () => {
-      document.removeEventListener('keydown', dismiss);
-      document.removeEventListener('pointerdown', outside);
-      document.removeEventListener('focusin', outside);
-    };
-  }, [menuOpen]);
   const refresh = () => {
     void client.invalidateQueries();
   };
-  const counts: Partial<
-    Record<(typeof navigation)[number]['to'], number | undefined>
-  > = {
+  const counts: NavigationCounts = {
     '/projects': data?.projects.length,
     '/incidents': data?.summary.open_incidents,
     '/agents': health
@@ -176,81 +148,28 @@ function Shell() {
       <a className="skip-link" href="#main">
         Skip to dashboard
       </a>
-      <div
+      <SidebarProvider
+        open={sidebarOpen}
+        onOpenChange={setSidebarOpen}
+        style={{ '--sidebar-width': '13rem' } as CSSProperties}
         className={cn(
           'app-shell',
           studio && 'studio-shell',
           path === '/incidents' && 'incident-shell',
         )}
       >
-        <aside className="sidebar" data-open={menuOpen} aria-label="Workspace">
-          <Link className="brand" to="/" aria-label="OpsWatch overview">
-            <BrandSymbol />
-            <span>OpsWatch</span>
-          </Link>
-          <p className="workspace">Personal monitoring</p>
-          <nav ref={nav} id="navigation" aria-label="Main navigation">
-            {navigation.map(({ to, label, icon: Icon }) => {
-              const count = counts[to];
-              return (
-                <Link
-                  key={to}
-                  to={to}
-                  className={cn(
-                    'nav-link',
-                    to === '/studio' && 'nav-section-start',
-                  )}
-                  activeProps={{ className: 'active', 'aria-current': 'page' }}
-                  activeOptions={{ exact: true, includeSearch: false }}
-                  onClick={() => {
-                    if (menuOpen) {
-                      setMenuOpen(false);
-                      main.current?.focus();
-                    }
-                  }}
-                >
-                  <Icon aria-hidden="true" size={17} />
-                  <span className="nav-label">{label}</span>
-                  {count != null && count > 0 ? (
-                    <span className="nav-count" aria-hidden="true">
-                      {number(count)}
-                    </span>
-                  ) : null}
-                </Link>
-              );
-            })}
-          </nav>
-          <div className="sidebar-bottom">
-            <Separator />
-            <div className="local-label">
-              <span className={health?.fresh ? 'dot healthy' : 'dot warning'} />
-              {monitorState}
-            </div>
-            <p>
-              {data?.monitor.last_cycle
-                ? 'Last cycle ' + age(data.monitor.last_cycle)
-                : 'Waiting for the first cycle'}
-            </p>
-          </div>
-        </aside>
-        <main id="main" ref={main} tabIndex={-1}>
+        <AppSidebar
+          counts={counts}
+          fresh={Boolean(health?.fresh)}
+          status={monitorState}
+          lastCycle={data?.monitor.last_cycle}
+          onNavigate={() => {
+            navigated.current = true;
+          }}
+        />
+        <SidebarInset id="main" ref={main} tabIndex={-1}>
           <header className="page-header">
-            <Button
-              ref={menuButton}
-              size="icon-lg"
-              variant="ghost"
-              className="menu-trigger"
-              aria-expanded={menuOpen}
-              aria-controls="navigation"
-              aria-label={menuOpen ? 'Close menu' : 'Open menu'}
-              onClick={() => setMenuOpen((v) => !v)}
-            >
-              {menuOpen ? (
-                <X aria-hidden="true" />
-              ) : (
-                <Menu aria-hidden="true" />
-              )}
-            </Button>
+            <MenuButton main={main} navigated={navigated} />
             <BrandSymbol size={22} />
             {page ? <h1>{page.label}</h1> : null}
             {path === '/incidents' && data ? (
@@ -262,23 +181,23 @@ function Shell() {
               {studio ? (
                 <div className="page-actions" ref={setActionTarget} />
               ) : null}
-              <span
-                className="updated"
-                title={
+              <Hint
+                label={
                   data ? timestamp(data.generated_at, data.timezone) : undefined
                 }
               >
-                {data
-                  ? updateLabel + age(data.generated_at)
-                  : 'Waiting for data'}
-              </span>
+                <span className="updated">
+                  {data
+                    ? updateLabel + age(data.generated_at)
+                    : 'Waiting for data'}
+                </span>
+              </Hint>
               <Button
                 variant="outline"
                 size="lg"
                 disabled={query.isFetching}
                 onClick={refresh}
                 aria-label={studio ? 'Refresh workspace' : 'Refresh'}
-                title="Refresh"
               >
                 {query.isFetching ? (
                   <Spinner data-icon="inline-start" aria-hidden="true" />
@@ -369,8 +288,8 @@ function Shell() {
               <span>{data?.timezone.replaceAll('_', ' ')}</span>
             </span>
           </footer>
-        </main>
-      </div>
+        </SidebarInset>
+      </SidebarProvider>
     </>
   );
 }
@@ -509,7 +428,11 @@ export function App({
 }: {
   router: ReturnType<typeof createAppRouter>;
 }) {
-  return <RouterProvider router={router} />;
+  return (
+    <TooltipProvider delayDuration={300}>
+      <RouterProvider router={router} />
+    </TooltipProvider>
+  );
 }
 declare module '@tanstack/react-router' {
   interface Register {

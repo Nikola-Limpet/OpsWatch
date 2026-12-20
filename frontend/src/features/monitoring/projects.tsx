@@ -1,10 +1,10 @@
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Label } from '@/components/ui/label';
+import { Hint } from '@/components/hint';
+import { SelectMenu } from '@/components/select-menu';
 import {
   InputGroup,
   InputGroupAddon,
@@ -52,6 +52,12 @@ const features = tableFeatures({
 });
 const columns = [{ accessorKey: 'name', header: 'Project' }];
 const emptyProjects: Project[] = [];
+const healthOptions = [
+  { value: 'all', label: 'All health' },
+  { value: 'attention', label: 'Needs attention' },
+  { value: 'healthy', label: 'Healthy' },
+  { value: 'unknown', label: 'Unverified or stale' },
+];
 
 export function ProjectsPage() {
   const query = useSnapshot();
@@ -60,8 +66,8 @@ export function ProjectsPage() {
   const client = useQueryClient();
   const [tab, setTab] = useState<'monitored' | 'inactive'>('monitored');
   const [search, setSearch] = useState('');
-  const [provider, setProvider] = useState('');
-  const [health, setHealth] = useState('');
+  const [provider, setProvider] = useState('all');
+  const [health, setHealth] = useState('all');
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 10 });
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<Service | null>(null);
@@ -92,9 +98,9 @@ export function ProjectsPage() {
             `${project.name} ${service.name} ${service.id} ${service.provider}`
               .toLowerCase()
               .includes(term) &&
-            (!provider || service.provider === provider) &&
+            (provider === 'all' || service.provider === provider) &&
             (tab === 'inactive' ||
-              !health ||
+              health === 'all' ||
               (health === 'attention'
                 ? ['warning', 'critical'].includes(
                     serviceHealth(service, fresh),
@@ -204,7 +210,7 @@ export function ProjectsPage() {
       mutation.isPending &&
       (pendingFor('services', service.id) || projectPending);
     return (
-      <label className="monitoring-switch">
+      <Label className="monitoring-switch">
         <Switch
           checked={service.enabled !== false}
           aria-label={`Monitoring for ${service.name}`}
@@ -217,7 +223,7 @@ export function ProjectsPage() {
         <span aria-hidden="true">
           {pending ? 'Saving…' : service.enabled !== false ? 'On' : 'Off'}
         </span>
-      </label>
+      </Label>
     );
   };
   if (!data) return null;
@@ -277,46 +283,38 @@ export function ProjectsPage() {
                 <span className="sr-only">Search projects or services</span>
               </InputGroupAddon>
             </InputGroup>
-            <NativeSelect
+            <SelectMenu
               aria-label="Filter by provider"
               value={provider}
-              onChange={(event) => {
-                setProvider(event.target.value);
+              onValueChange={(value) => {
+                setProvider(value);
                 resetPage();
               }}
-            >
-              <NativeSelectOption value="">All providers</NativeSelectOption>
-              {providers.map((item) => (
-                <NativeSelectOption key={item}>{item}</NativeSelectOption>
-              ))}
-            </NativeSelect>
+              options={[
+                { value: 'all', label: 'All providers' },
+                ...providers.map((item) => ({ value: item, label: item })),
+              ]}
+            />
             {tab === 'monitored' ? (
-              <NativeSelect
+              <SelectMenu
                 aria-label="Filter by health"
                 value={health}
-                onChange={(event) => {
-                  setHealth(event.target.value);
+                onValueChange={(value) => {
+                  setHealth(value);
                   resetPage();
                 }}
-              >
-                <NativeSelectOption value="">All health</NativeSelectOption>
-                <NativeSelectOption value="attention">
-                  Needs attention
-                </NativeSelectOption>
-                <NativeSelectOption value="healthy">Healthy</NativeSelectOption>
-                <NativeSelectOption value="unknown">
-                  Unverified or stale
-                </NativeSelectOption>
-              </NativeSelect>
+                options={healthOptions}
+              />
             ) : null}
           </div>
           {feedback ? (
-            <p
-              className={`selection-feedback ${feedbackError ? 'is-error' : ''}`}
+            <Alert
+              className="selection-feedback"
+              variant={feedbackError ? 'destructive' : 'default'}
               role={feedbackError ? 'alert' : 'status'}
             >
-              {feedback}
-            </p>
+              <AlertDescription>{feedback}</AlertDescription>
+            </Alert>
           ) : null}
           {query.isError || !data.selection_editable ? (
             <p className="service-tab-description">
@@ -347,7 +345,8 @@ export function ProjectsPage() {
                         <TableRow className="project-heading-row">
                           <TableCell colSpan={6}>
                             <div className="project-heading">
-                              <button
+                              <Button
+                                variant="ghost"
                                 className="project-disclosure"
                                 aria-expanded={!collapsed.has(project.id)}
                                 aria-controls={`project-services-${project.id}`}
@@ -361,7 +360,10 @@ export function ProjectsPage() {
                                   })
                                 }
                               >
-                                <ChevronDown size={15} aria-hidden="true" />
+                                <ChevronDown
+                                  data-icon="inline-start"
+                                  aria-hidden="true"
+                                />
                                 <strong>{project.name}</strong>
                                 <span className="project-count">
                                   {project.visible.length} {tab}
@@ -374,7 +376,7 @@ export function ProjectsPage() {
                                   }{' '}
                                   of {project.services.length} monitored
                                 </span>
-                              </button>
+                              </Button>
                               <Button
                                 variant="outline"
                                 className="monitoring-button"
@@ -414,7 +416,8 @@ export function ProjectsPage() {
                               <div className="service-cell">
                                 <Avatar service={service} />
                                 <div>
-                                  <button
+                                  <Button
+                                    variant="link"
                                     className="service-button"
                                     aria-label={`Configure ${service.name}`}
                                     aria-describedby={`environment-${service.id}`}
@@ -433,7 +436,7 @@ export function ProjectsPage() {
                                     <span className="service-name">
                                       {service.name}
                                     </span>
-                                  </button>
+                                  </Button>
                                   <span
                                     className="service-sub"
                                     id={`environment-${service.id}`}
@@ -468,13 +471,16 @@ export function ProjectsPage() {
                                 <span className="muted">No sample</span>
                               )}
                             </TableCell>
-                            <TableCell
-                              className="time-cell"
-                              title={timestamp(service.checked, data.timezone)}
-                            >
-                              {service.enabled === false
-                                ? 'Paused'
-                                : age(service.checked)}
+                            <TableCell className="time-cell">
+                              <Hint
+                                label={timestamp(service.checked, data.timezone)}
+                              >
+                                <span>
+                                  {service.enabled === false
+                                    ? 'Paused'
+                                    : age(service.checked)}
+                                </span>
+                              </Hint>
                             </TableCell>
                             <TableCell>
                               <div className="service-controls">
@@ -510,7 +516,9 @@ export function ProjectsPage() {
                 <>
                   <Empty
                     title={
-                      search || provider || (health && tab === 'monitored')
+                      search ||
+                      provider !== 'all' ||
+                      (health !== 'all' && tab === 'monitored')
                         ? 'No matching services'
                         : tab === 'inactive'
                           ? 'No inactive services'
@@ -526,8 +534,8 @@ export function ProjectsPage() {
                       variant="outline"
                       onClick={() => {
                         setSearch('');
-                        setProvider('');
-                        setHealth('');
+                        setProvider('all');
+                        setHealth('all');
                         resetPage();
                       }}
                     >
@@ -600,7 +608,7 @@ export function ProjectsPage() {
                     onClick={closeDetails}
                     aria-label="Close service details"
                   >
-                    <X size={18} />
+                    <X aria-hidden="true" />
                   </Button>
                 </div>
                 <h3 className="service-settings-title">{current.name}</h3>

@@ -1,3 +1,4 @@
+import { Disclosure } from '@/components/disclosure';
 import { Badge } from '../../components';
 import type { CodeReview } from '../../types';
 
@@ -67,10 +68,9 @@ export function ReviewFindings({
       ) : null}
       {latest.length ? <Findings reviews={latest} /> : null}
       {earlier.length ? (
-        <details>
-          <summary>View first review round</summary>
+        <Disclosure label="View first review round">
           <Findings reviews={earlier} />
-        </details>
+        </Disclosure>
       ) : null}
     </section>
   );

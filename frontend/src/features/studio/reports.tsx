@@ -2,9 +2,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  NativeSelect,
-  NativeSelectOption,
-} from "@/components/ui/native-select";
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { DateTimeField } from "@/components/date-time-field";
+import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { useRef, useState, type FormEvent } from "react";
@@ -110,41 +115,32 @@ function ReportComposer({
             <ScopePicker scope={scope} onChange={setScope} id="report-scope" />
             <Field className="studio-field">
               <FieldLabel htmlFor="report-period">Reporting period</FieldLabel>
-              <NativeSelect
+              <SelectMenu
                 id="report-period"
                 value={period}
-                onChange={(event) =>
-                  setPeriod(event.target.value as typeof period)
-                }
-              >
-                <NativeSelectOption value="day">Past day</NativeSelectOption>
-                <NativeSelectOption value="week">Past week</NativeSelectOption>
-                <NativeSelectOption value="custom">
-                  Custom window
-                </NativeSelectOption>
-              </NativeSelect>
+                onValueChange={(value) => setPeriod(value as typeof period)}
+                options={[
+                  { value: "day", label: "Past day" },
+                  { value: "week", label: "Past week" },
+                  { value: "custom", label: "Custom window" },
+                ]}
+              />
             </Field>
           </div>
           {period === "custom" ? (
             <div className="studio-date-range">
-              <Field className="studio-field">
-                <FieldLabel htmlFor="report-start">Start time</FieldLabel>
-                <Input
-                  id="report-start"
-                  type="datetime-local"
-                  value={start}
-                  onChange={(event) => setStart(event.target.value)}
-                />
-              </Field>
-              <Field className="studio-field">
-                <FieldLabel htmlFor="report-end">End time</FieldLabel>
-                <Input
-                  id="report-end"
-                  type="datetime-local"
-                  value={end}
-                  onChange={(event) => setEnd(event.target.value)}
-                />
-              </Field>
+              <DateTimeField
+                id="report-start"
+                label="Start time"
+                value={start}
+                onChange={setStart}
+              />
+              <DateTimeField
+                id="report-end"
+                label="End time"
+                value={end}
+                onChange={setEnd}
+              />
             </div>
           ) : null}
           <Field className="studio-field">
@@ -451,14 +447,18 @@ function SavedReports({
           ))}
         </div>
       ) : (
-        <div className="studio-empty-list">
-          <FileText size={24} />
-          <h3>No saved reports</h3>
-          <p>
-            Generate a report from the application evidence OpsWatch has
-            recorded.
-          </p>
-        </div>
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <FileText aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>No saved reports</EmptyTitle>
+            <EmptyDescription>
+              Generate a report from the application evidence OpsWatch has
+              recorded.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       )}
       <OlderRecords
         label="reports"

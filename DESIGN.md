@@ -40,6 +40,19 @@ in sync with CI.
 bunx --bun shadcn@latest apply --preset b50wJmoGe
 ```
 
+Build every control from `frontend/src/components/ui`. Do not use native `select`,
+`details`, `dialog`, `progress`, date inputs or `title` tooltips: the browser draws
+them outside the theme. Use these wrappers for common cases:
+
+- `SelectMenu` for choosing one option. Use a named value such as `all` for "no filter",
+  because Radix Select does not accept an empty value.
+- `Disclosure` for inline evidence and SQL, `Hint` for tooltips, and `DateTimeField`
+  for a date with a time.
+- `AppSidebar` for navigation. It becomes an icon rail below 1080px and a sheet on phones.
+
+The content security policy blocks the style tags that Radix adds at runtime. Keep the
+scroll lock and select scrollbar rules in `styles.css`.
+
 ## Monitoring and repair
 
 - Keep observed health, collection coverage, and the repair worker's heartbeat

@@ -18,7 +18,7 @@ it('keeps the queue and limits in compact headers with expandable recovery detai
   for (const text of ['Worker heartbeat stale', '124 queued', 'Hourly limit reached', 'Needs attention']) {
     expect(screen.getByText(text)).toBeVisible();
   }
-  expect(screen.getByText(/Last heartbeat/)).not.toBeVisible();
+  expect(screen.queryByText(/Last heartbeat/)).toBeNull();
   await user.click(screen.getByText('Worker heartbeat stale'));
   expect(screen.getByText(/Last heartbeat/)).toBeVisible();
   expect(screen.getByText(/Next slot/)).toBeVisible();

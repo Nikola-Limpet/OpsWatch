@@ -2,18 +2,16 @@ import { Spinner } from "@/components/ui/spinner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  NativeSelect,
-  NativeSelectOption,
-  NativeSelectOptGroup,
-} from "@/components/ui/native-select";
+import { SelectGroup, SelectItem, SelectLabel } from "@/components/ui/select";
+import { Disclosure } from "@/components/disclosure";
+import { Hint } from "@/components/hint";
+import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { useEffect, useState, useContext, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { PageActions } from "@/components/page-actions";
 import {
   AlertCircle,
-  ChevronDown,
   Clock3,
   FileText,
   Info,
@@ -168,12 +166,12 @@ export function ScopePicker({
   return (
     <Field className="studio-select-label" orientation="horizontal">
       <FieldLabel htmlFor={id}>Scope</FieldLabel>
-      <NativeSelect
+      <SelectMenu
         id={id}
         value={value}
         disabled={disabled}
-        onChange={(event) => {
-          const [kind, ...identity] = event.target.value.split(":");
+        onValueChange={(next) => {
+          const [kind, ...identity] = next.split(":");
           onChange(
             kind === "workspace"
               ? { kind, id: null }
@@ -181,43 +179,47 @@ export function ScopePicker({
           );
         }}
       >
-        <NativeSelectOption value="workspace">
-          Whole workspace
-        </NativeSelectOption>
+        <SelectGroup>
+          <SelectItem value="workspace">Whole workspace</SelectItem>
+        </SelectGroup>
         {(snapshot.data?.projects?.length ?? 0) > 0 ? (
-          <NativeSelectOptGroup label="Projects">
+          <SelectGroup>
+            <SelectLabel>Projects</SelectLabel>
             {snapshot.data?.projects.map((project) => (
-              <NativeSelectOption
+              <SelectItem
                 key={project.id}
                 value={`project:${project.id}`}
               >
                 {project.name}
-              </NativeSelectOption>
+              </SelectItem>
             ))}
-          </NativeSelectOptGroup>
+          </SelectGroup>
         ) : null}
         {(snapshot.data?.services?.length ?? 0) > 0 ? (
-          <NativeSelectOptGroup label="Services">
+          <SelectGroup>
+            <SelectLabel>Services</SelectLabel>
             {snapshot.data?.services.map((service) => (
-              <NativeSelectOption
+              <SelectItem
                 key={service.id}
                 value={`service:${service.id}`}
               >
                 {service.name} · {service.environment}
-              </NativeSelectOption>
+              </SelectItem>
             ))}
-          </NativeSelectOptGroup>
+          </SelectGroup>
         ) : null}
         {scope.kind !== "workspace" &&
         ![
           ...(snapshot.data?.projects ?? []),
           ...(snapshot.data?.services ?? []),
         ].some((item) => item.id === scope.id) ? (
-          <NativeSelectOption value={value}>
-            {scopeName(scope, snapshot.data)}
-          </NativeSelectOption>
+          <SelectGroup>
+            <SelectItem value={value}>
+              {scopeName(scope, snapshot.data)}
+            </SelectItem>
+          </SelectGroup>
         ) : null}
-      </NativeSelect>
+      </SelectMenu>
     </Field>
   );
 }
@@ -281,15 +283,18 @@ export function WorkerState({
   );
   if (compact && (worker.last_cycle || worker.status === "stale" || limited || warning)) {
     return (
-      <details className={`${className} studio-worker-compact`}>
-        <summary>
-          {label}
-          {limited ? <span>Hourly limit reached</span> : null}
-          {warning ? <span>Needs attention</span> : null}
-          <ChevronDown size={14} aria-hidden />
-        </summary>
-        <div>{details}</div>
-      </details>
+      <Disclosure
+        className={`${className} studio-worker-compact`}
+        label={
+          <>
+            {label}
+            {limited ? <span>Hourly limit reached</span> : null}
+            {warning ? <span>Needs attention</span> : null}
+          </>
+        }
+      >
+        <div className="studio-worker-details">{details}</div>
+      </Disclosure>
     );
   }
   return (
@@ -311,16 +316,19 @@ export function Sources({
   if (!sources.length)
     return <p className="studio-small muted">No source references recorded.</p>;
   return (
-    <details className="studio-sources">
-      <summary>
-        <FileText size={14} />
-        <span>{title}</span>
-        <span className="muted">
-          {sources.length}
-          {total && total > sources.length ? ` / ${total}` : ""}
-        </span>
-        <ChevronDown size={14} />
-      </summary>
+    <Disclosure
+      className="disclosure-panel studio-sources"
+      label={
+        <>
+          <FileText data-icon="inline-start" aria-hidden="true" />
+          <span>{title}</span>
+          <span className="muted">
+            {sources.length}
+            {total && total > sources.length ? ` / ${total}` : ""}
+          </span>
+        </>
+      }
+    >
       <ul>
         {sources.map((source, index) => (
           <li
@@ -347,7 +355,7 @@ export function Sources({
           </li>
         ))}
       </ul>
-    </details>
+    </Disclosure>
   );
 }
 export function Feedback({
@@ -461,31 +469,39 @@ function PromptCoverage({ coverage }: { coverage: InputCoverage }) {
   const count = (value: number | undefined) =>
     typeof value === "number" ? value.toLocaleString() : "?";
   return (
-    <details className="studio-input-coverage" open={coverage.truncated}>
-      <summary>
-        <span>Model input coverage</span>
-        <span className={coverage.truncated ? "studio-warning" : "muted"}>
-          {coverage.truncated ? "Limited" : "Recorded"}
-        </span>
-        <ChevronDown size={14} />
-      </summary>
+    <Disclosure
+      className="disclosure-panel studio-input-coverage"
+      defaultOpen={coverage.truncated}
+      label={
+        <>
+          <span>Model input coverage</span>
+          <span className={coverage.truncated ? "studio-warning" : "muted"}>
+            {coverage.truncated ? "Limited" : "Recorded"}
+          </span>
+        </>
+      }
+    >
       <div className="studio-input-coverage-body">
         <p className="studio-small muted">Included / available for this run</p>
         <dl className="studio-input-counts">
           {metrics.map(([key, label]) => (
             <div key={key}>
               <dt>{label}</dt>
-              <dd
-                title={
+              <Hint
+                label={
                   typeof coverage.selected[key] === "number"
                     ? `${count(coverage.selected[key])} selected before the input size limit`
                     : undefined
                 }
               >
-                {count(coverage.included[key])}
-                {" / "}
-                <span className="muted">{count(coverage.available[key])}</span>
-              </dd>
+                <dd>
+                  {count(coverage.included[key])}
+                  {" / "}
+                  <span className="muted">
+                    {count(coverage.available[key])}
+                  </span>
+                </dd>
+              </Hint>
             </div>
           ))}
         </dl>
@@ -507,7 +523,7 @@ function PromptCoverage({ coverage }: { coverage: InputCoverage }) {
           </p>
         ) : null}
       </div>
-    </details>
+    </Disclosure>
   );
 }
 function ContextCount({

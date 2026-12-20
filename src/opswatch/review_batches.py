@@ -157,7 +157,7 @@ def _fragments(change, capacity, *, base_offsets=None, elided=False):
         yield "".join(text for _, text in group), note
 
 
-def _split_hunk(hunk, budget):
+def _split_hunk(hunk, budget, *, on_elide=None):
     lines = diff_lines(hunk)
     match = _HUNK.match(next(lines))
     if not match:
@@ -188,6 +188,8 @@ def _split_hunk(hunk, budget):
             trimmed, offsets, elided = (
                 _trim_pair(change[0], change[1]) if len(change) == 2 else (change, (0,), False)
             )
+            if elided and on_elide is not None:
+                on_elide()
             trimmed_width = sum(len(line.encode()) for line in trimmed)
             if elided and trimmed_width <= capacity:
                 note = (
@@ -203,7 +205,7 @@ def _split_hunk(hunk, budget):
         yield frame("".join(body))
 
 
-def _large_file(block):
+def _large_file(block, *, on_elide=None):
     starts = [m.start() for m in _HUNK.finditer(block)]
     if not starts:
         raise ValueError(_INVALID)
@@ -214,7 +216,7 @@ def _large_file(block):
     pieces, size = [header], 0
     for start, end in zip(starts, [*starts[1:], len(block)], strict=True):
         hunk = block[start:end]
-        fragments = (hunk,) if len(hunk.encode()) <= budget else _split_hunk(hunk, budget)
+        fragments = (hunk,) if len(hunk.encode()) <= budget else _split_hunk(hunk, budget, on_elide=on_elide)
         for part in fragments:
             width = len(part.encode())
             if size + width > budget:
@@ -226,11 +228,11 @@ def _large_file(block):
         yield "".join(pieces)
 
 
-def pack_files(files):
+def pack_files(files, *, on_elide=None):
     """Prefer intact files, then intact hunks. Preserve Git order and every safe change."""
     pending, size = [], 0
     for block in files:
-        pieces = _large_file(block) if len(block.encode()) > MAX_PATCH_BYTES else (block,)
+        pieces = _large_file(block, on_elide=on_elide) if len(block.encode()) > MAX_PATCH_BYTES else (block,)
         for piece in pieces:
             width = len(piece.encode())
             if pending and size + width > MAX_PATCH_BYTES:

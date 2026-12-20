@@ -188,6 +188,11 @@ async def _git_diff(github, revision, env, runner):
                 stdout_limit=MAX_DIFF_BYTES,
             )
         )
+        attr_binary = sum(value is None for value in attr_stat.values())
+        attr_add = sum(value[0] for value in attr_stat.values() if value is not None)
+        attr_del = sum(value[1] for value in attr_stat.values() if value is not None)
+        if (len(attr_stat), attr_binary, attr_add, attr_del) != (files, binary_files, additions, deletions):
+            raise ValueError(_INCOMPLETE)
         raw_stat = _parse_numstat_z(
             await runner(
                 numstat_cmd,

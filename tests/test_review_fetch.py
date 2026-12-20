@@ -195,16 +195,15 @@ async def test_git_fallback_rejects_truncated_text_file_and_ambiguous_binary_nam
     runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", truncated, attr_stat, raw_stat])
     with pytest.raises(ValueError, match="does not cover"):
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
-    attr_call, raw_call = runner.await_args_list[-2:]
+    attr_call = runner.await_args_list[-1]
     assert attr_call.args[0][-1] == "--"
     assert attr_call.kwargs["env"]["GIT_ATTR_SOURCE"] == HEAD
-    assert "GIT_ATTR_SOURCE" not in raw_call.kwargs["env"]
 
 
 @pytest.mark.parametrize(
     "bad_raw_stat",
     [
-        "1\t1\tcafé\tfile.bundle\x001\t1\t\x00only-old",
+        "1\t1\tcafé\tfile.bundle\x001\t1\t\x00only-old\x00",
         "1\t1\tcafé\tfile.bundle",
     ],
 )
@@ -219,6 +218,32 @@ async def test_git_fallback_rejects_truncated_or_unterminated_numstat(bad_raw_st
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
 
 
+async def test_git_fallback_rejects_missing_binary_record_or_cancelling_text_deficit():
+    # Two binary-marked files, second truncated before its Binary files line.
+    missing_second_binary = (
+        "diff --git a/one.css b/one.css\nBinary files a/one.css and b/one.css differ\n"
+        "diff --git a/two.css b/two.css\n"
+    )
+    attr_two_binary = "-\t-\tone.css\x00-\t-\ttwo.css\x00"
+    raw_two_binary = "1\t1\tone.css\x001\t1\ttwo.css\x00"
+    runner = AsyncMock(
+        side_effect=[PART, ANCESTOR, "", "", missing_second_binary, attr_two_binary, raw_two_binary]
+    )
+    with pytest.raises(ValueError, match="does not cover"):
+        await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
+
+    # One binary-marked file + truncated text file whose deficit equals the binary adjustment.
+    cancelling_patch = (
+        "diff --git a/one.css b/one.css\nBinary files a/one.css and b/one.css differ\n"
+        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+    )
+    attr_mixed = "-\t-\tone.css\x001\t1\tapp.py\x00"
+    raw_mixed = "1\t1\tone.css\x001\t1\tapp.py\x00"
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", cancelling_patch, attr_mixed, raw_mixed])
+    with pytest.raises(ValueError, match="does not cover"):
+        await fetch_diff(JOB, ARGS, ENV, Revision(BASE, HEAD, 2, "main", 1, 1), runner=runner)
+
+
 async def test_git_fallback_reconciles_git_quoted_binary_filenames():
     quoted_patch = (
         'diff --git "a/caf\\303\\251\\tfile.bundle" "b/caf\\303\\251\\tfile.bundle"\n'
@@ -228,3 +253,6 @@ async def test_git_fallback_reconciles_git_quoted_binary_filenames():
     raw_stat = "1\t1\tcafé\tfile.bundle\x001\t1\tapp.py\x00"
     runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", quoted_patch, attr_stat, raw_stat])
     assert await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner) == quoted_patch
+    attr_call, raw_call = runner.await_args_list[-2:]
+    assert attr_call.kwargs["env"]["GIT_ATTR_SOURCE"] == HEAD
+    assert "GIT_ATTR_SOURCE" not in raw_call.kwargs["env"]

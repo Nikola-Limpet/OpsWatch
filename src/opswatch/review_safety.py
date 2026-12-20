@@ -36,6 +36,7 @@ class ReviewInput(NamedTuple):
     files: int
     omitted_files: int
     masked_lines: int
+    elided: bool = False
 
     @property
     def limited(self):
@@ -163,4 +164,12 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
     omitted = len(starts) - len(included)
     if not included or (not allow_partial and (omitted or masked_lines)):
         raise ValueError("No safe complete review is available. Inspect the changes manually.")
-    return ReviewInput(tuple(pack_files(included)), len(starts), omitted, masked_lines)
+    elided = False
+
+    def mark_elided():
+        nonlocal elided
+        elided = True
+
+    return ReviewInput(
+        tuple(pack_files(included, on_elide=mark_elided)), len(starts), omitted, masked_lines, elided
+    )

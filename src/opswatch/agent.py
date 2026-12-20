@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,6 +24,51 @@ Do not request, reveal, or invent secrets. Keep the reply below 1800 characters.
 Use these labels on separate lines: Finding, Evidence, Suggested fix, Verify.
 If this is a general question, answer it directly using the available monitor context.
 """
+
+
+def investigation_environment(config: Config) -> dict[str, str]:
+    """Give inference processes runtime settings and only their own provider's credentials."""
+    allowed = {
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    }
+    if config.agent.backend == "codex":
+        allowed.update({"CODEX_HOME", "CODEX_API_KEY"})
+    else:
+        provider = config.agent.provider.lower()
+        if provider in {"codex", "openai-codex"}:
+            allowed.add("CODEX_HOME")
+        elif provider in {"openai", "custom"}:
+            allowed.update({"OPENAI_API_KEY", "OPENAI_BASE_URL"})
+        elif provider in {"anthropic", "openrouter", "deepseek", "groq", "mistral", "nous", "xai"}:
+            allowed.add(f"{provider.upper()}_API_KEY")
+        elif provider in {"google", "gemini"}:
+            allowed.update({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+
+    # Operational secrets can have arbitrary configured names, even ones in the allowlist.
+    excluded = {
+        config.telegram.token_env,
+        config.telegram.chat_id_env,
+        config.telegram.allowed_user_ids_env,
+        config.heartbeat_url_env,
+        *(account.token_env for account in [*config.railway_accounts, *config.vercel_accounts]),
+    }
+    for target in config.targets:
+        excluded.update(
+            (target.dsn_env, target.headers_env, target.ingest_secret_env, target.blocker.token_env)
+        )
+    return {key: os.environ[key] for key in allowed - excluded if key in os.environ}
 
 
 class Agent:
@@ -69,32 +115,35 @@ class Agent:
 
     async def invoke(self, prompt: str) -> str:
         settings = self.config.agent
-        env = os.environ.copy()
+        env = investigation_environment(self.config)
         if settings.backend == "codex":
-            # Ignore user MCPs/hooks; read-only shell sandbox. The prompt needs no tools.
-            return await run(
-                [
-                    "codex",
-                    "exec",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "--sandbox",
-                    "read-only",
-                    "--color",
-                    "never",
-                    "--model",
-                    self.model(),
-                    "-c",
-                    f'model_reasoning_effort="{settings.reasoning}"',
-                    "-",
-                ],
-                env=env,
-                stdin=prompt,
-                timeout=settings.timeout_seconds,
-                cwd=self.config.data_dir,
-            )
+            # The prompt carries all required evidence. Keep the working directory empty.
+            with tempfile.TemporaryDirectory(prefix="opswatch-investigation-") as workdir:
+                return await run(
+                    [
+                        "codex",
+                        "exec",
+                        "--ignore-user-config",
+                        "--ignore-rules",
+                        "--skip-git-repo-check",
+                        "--ephemeral",
+                        "--sandbox",
+                        "read-only",
+                        "--color",
+                        "never",
+                        "--model",
+                        self.model(),
+                        "-c",
+                        f'model_reasoning_effort="{settings.reasoning}"',
+                        "-c",
+                        'shell_environment_policy.inherit="none"',
+                        "-",
+                    ],
+                    env=env,
+                    stdin=prompt,
+                    timeout=settings.timeout_seconds,
+                    cwd=workdir,
+                )
         # Use a dedicated Hermes home. Do not inherit user MCPs, plugins, skills, or shell hooks.
         root = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
         if root.parent.name == "profiles":
@@ -113,7 +162,6 @@ class Agent:
         (home / "config.yaml").write_text(yaml.safe_dump(profile))
         env["HERMES_HOME"] = str(home)
         env["HERMES_IGNORE_RULES"] = "1"
-        env.pop("HERMES_KANBAN_TASK", None)
         # A native Hermes profile shares the root's provider credentials and refresh lock.
         return await run(
             [

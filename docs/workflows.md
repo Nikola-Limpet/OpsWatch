@@ -51,8 +51,10 @@ Inference sends the diff and relevant context to the Codex provider. Only enable
 you can share with it.
 
 The worker filters diffs locally before invoking either reviewer. It hides lines with
-detected secrets or email addresses and omits credential files, files with ambiguous
-multiline values, private keys, binary data or unreadable text. For large PRs it selects
+detected secrets or email addresses. Git's `+` and `-` markers leave decorators such as
+`@pytest.mark.parametrize` visible. A sensitive argument still hides the entire line.
+The worker omits credential files, files with ambiguous multiline values, private
+keys, binary data or unreadable text. For large PRs it selects
 whole file diffs within a 128 KiB budget, prioritizing source code. The filter cannot
 recognize every possible secret. Keep credentials out of source control.
 

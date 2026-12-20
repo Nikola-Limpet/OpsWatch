@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import re
-import sys
 from typing import NamedTuple
 
-from .redact import SECRET_KEY, redact_text
+from .redact import SECRET_KEY, redact_diff, redact_text
 
 MAX_PATCH_BYTES = 128 * 1024
 _KEY_BOUNDARY = re.compile(r"-----(?:BEGIN|END) [^\r\n]*PRIVATE KEY-----", re.I)
@@ -80,7 +79,7 @@ def _safe_file(block):
     # Compare with the full existing redactor to catch environment secrets, userinfo,
     # email addresses and encoded parameters. A change across lines hides the file.
     lines = block.split("\n")
-    masked = redact_text(block, sys.maxsize).split("\n")
+    masked = redact_diff(block).split("\n")
     if len(lines) != len(masked):
         return ""
     for index, (line, clean) in enumerate(zip(lines, masked, strict=True)):

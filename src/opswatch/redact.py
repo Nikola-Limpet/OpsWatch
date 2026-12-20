@@ -28,12 +28,13 @@ _VALUE = re.compile(r"""(?:(?:bearer|basic)[ \t]+)?(?:[^\s,;"'&]|&(?![\w.-]+=))+
 _SIMPLE_AUTH = re.compile(r"""(?:bearer|basic|token|api[_-]?key)[ \t]+(?![\w.-]+=[^=\s])[^\s,;"'<>]+""", re.I)
 _MASKED = re.compile(r"\[redacted\]")
 _HEADER = re.compile(r"[^\r\n]+")
-PATTERNS = [
-    (re.compile(r"""(?i)(?:postgres(?:ql)?|mysql|rediss?)://[^\s"'<>]+"""), "[database URL redacted]"),
-    (re.compile(r"(?i)\b(?:bearer|basic)[ \t]+[a-z0-9+/_.=~:\-]+"), "[authorization redacted]"),
-    (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"), "[email redacted]"),
-    (re.compile(r"(?<![\w-])eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "[JWT redacted]"),
-]
+_DATABASE_URL = re.compile(r"""(?i)(?:postgres(?:ql)?|mysql|rediss?)://[^\s"'<>]+""")
+_AUTHORIZATION = re.compile(r"(?i)\b(?:bearer|basic)[ \t]+[a-z0-9+/_.=~:\-]+")
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b")
+# In a diff, the leading + or - alone cannot be the local part of an address.
+# Keep matching actual addresses elsewhere on the same line, including in decorator arguments.
+_DIFF_EMAIL = re.compile(r"(?!^[+-]@)" + _EMAIL.pattern, re.MULTILINE)
+_JWT = re.compile(r"(?<![\w-])eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b")
 
 
 def _field_value(text: str, field: re.Match, name: str) -> tuple[re.Match | None, str]:
@@ -80,15 +81,25 @@ def display_text(text: str) -> str:
     return _INVALID_DISPLAY.sub("\ufffd", text)
 
 
-def redact_text(text: str, limit: int = 2000) -> str:
+def _redact(text: str, email: re.Pattern[str]) -> str:
     for key, value in os.environ.items():
         if key != "PWD" and len(value) >= 8 and SECRET_KEY.search(key):
             text = text.replace(value, "[redacted]")
     text = _USERINFO.sub(r"\1[redacted]@", text)
     text = _redact_fields(text)
-    for pattern, replacement in PATTERNS:
-        text = pattern.sub(replacement, text)
-    return display_text(text[:limit])
+    text = _DATABASE_URL.sub("[database URL redacted]", text)
+    text = _AUTHORIZATION.sub("[authorization redacted]", text)
+    text = email.sub("[email redacted]", text)
+    return _JWT.sub("[JWT redacted]", text)
+
+
+def redact_text(text: str, limit: int = 2000) -> str:
+    return display_text(_redact(text, _EMAIL)[:limit])
+
+
+def redact_diff(block: str) -> str:
+    """Scan the entire unified diff, including secrets spanning multiple lines."""
+    return display_text(_redact(block, _DIFF_EMAIL))
 
 
 def sanitize(value: Any, depth: int = 0) -> Any:

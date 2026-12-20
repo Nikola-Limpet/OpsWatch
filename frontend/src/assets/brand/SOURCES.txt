@@ -1,0 +1,18 @@
+OpsWatch runtime brand assets
+
+Kip illustrations are WebP exports of the OpsWatch mascot artwork created
+with ImageGen. The dashboard ships only the runtime exports.
+
+Runtime WebP exports use a 320x320 bounding box, alpha transparency,
+metadata stripping, and quality 86. Use ImageMagick to export a new pose.
+
+  convert SOURCE.png -resize 320x320 -strip -quality 86 DESTINATION.webp
+
+opswatch-symbol.svg is a clean vector interpretation of the generated
+open blue O ring and mint signal dash. Navigation uses DM Sans text
+for the wordmark so the label stays sharp at every size.
+
+Reuse Mascot and BrandSymbol from frontend/src/brand.tsx. Mascot images
+are decorative next to real UI text and have empty alternative text.
+They load lazily and decode asynchronously, with explicit dimensions.
+The microphone pose is a decorative illustration. It has no audio controls.

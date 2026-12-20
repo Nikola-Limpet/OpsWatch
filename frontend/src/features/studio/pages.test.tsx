@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReportsPage, StudioPage, WorkflowPage } from "./pages";
+import { studioKeys } from "./queries";
 
 const api = vi.hoisted(() => ({
   request: vi.fn(),
@@ -118,9 +119,10 @@ function mount(component: React.ReactNode) {
       mutations: { retry: false },
     },
   });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>{component}</QueryClientProvider>,
   );
+  return { ...view, client };
 }
 beforeEach(() => {
   vi.stubGlobal(
@@ -442,6 +444,12 @@ describe("persistent Studio interfaces", () => {
       await screen.findByText("Model input coverage")
     ).closest("details");
     expect(disclosure).toHaveAttribute("open");
+    expect(screen.getByText("Services").parentElement).toHaveTextContent(
+      "None recorded",
+    );
+    expect(screen.getByText("Projects").parentElement).toHaveTextContent(
+      "Unverified",
+    );
     expect(screen.getByText("Recent messages").parentElement).toHaveTextContent(
       "4 / 15",
     );
@@ -704,6 +712,180 @@ describe("persistent Studio interfaces", () => {
       ),
     );
     expect(screen.getByText("Revision 2")).toBeInTheDocument();
+  });
+  it.each(["failed", "interrupted", "cancelled"])(
+    "shows a saved %s report error without loading while its detail read waits",
+    async (status) => {
+      const user = userEvent.setup();
+      const report = {
+        id: "00000000-0000-4000-8000-000000000033",
+        title: "Stopped report",
+        scope: session.scope,
+        session_id: sessionId,
+        job_id: messageId,
+        status,
+        period: "day",
+        window_start: 1,
+        window_end: 2,
+        created: 2,
+        updated: 2,
+        preference_revision: 1,
+        error: "The agent response could not be validated.",
+        sources: [],
+      };
+      api.request.mockResolvedValue(overview({ reports: [report] }));
+      api.action.mockImplementation(() => new Promise(() => {}));
+      mount(<ReportsPage />);
+      await user.click(await screen.findByRole("button", { name: /Stopped report/ }));
+      expect(screen.getByText(report.error)).toBeInTheDocument();
+      expect(screen.queryByText("Loading report…")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull();
+      expect(screen.queryByText("No report content was recorded for this job.")).toBeNull();
+    },
+  );
+  it("replaces stale running details when a newer saved report summary has failed", async () => {
+    const user = userEvent.setup();
+    const report = {
+      id: "00000000-0000-4000-8000-000000000035",
+      title: "Report that stopped",
+      scope: session.scope,
+      session_id: sessionId,
+      job_id: messageId,
+      status: "running",
+      period: "day",
+      window_start: 1,
+      window_end: 2,
+      created: 2,
+      updated: 2,
+      preference_revision: 1,
+      error: null,
+      sources: [],
+    };
+    api.request.mockResolvedValue(overview({ reports: [report] }));
+    api.action.mockResolvedValue({ report: { ...report, content: null } });
+    const { client } = mount(<ReportsPage />);
+    await user.click(await screen.findByRole("button", { name: /Report that stopped/ }));
+    await screen.findByRole("heading", { name: "Report is being written" });
+    await act(async () => {
+      client.setQueryData(studioKeys.overview, overview({
+        reports: [{ ...report, status: "failed", updated: 3, error: "Hourly agent limit reached." }],
+      }));
+    });
+    await screen.findByText("Hourly agent limit reached.");
+    expect(screen.queryByRole("heading", { name: "Report is being written" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull();
+  });
+  it.each(["failed", "running"])(
+    "refreshes cached %s details when a newer summary records recovered success",
+    async (status) => {
+      const user = userEvent.setup();
+      const report = {
+        id: "00000000-0000-4000-8000-000000000036",
+        title: "Recovered report",
+        scope: session.scope,
+        session_id: sessionId,
+        job_id: messageId,
+        status,
+        period: "day",
+        window_start: 1,
+        window_end: 2,
+        created: 2,
+        updated: 2,
+        preference_revision: 1,
+        content: null,
+        error: status === "failed" ? "Response validation failed." : null,
+        sources: [],
+      };
+      let finishRead!: (value: unknown) => void;
+      const refreshedRead = new Promise((resolve) => {
+        finishRead = resolve;
+      });
+      api.request.mockResolvedValue(overview({ reports: [report] }));
+      api.action.mockResolvedValueOnce({ report });
+      api.action.mockImplementation(() => refreshedRead);
+      const { client } = mount(<ReportsPage />);
+      await user.click(await screen.findByRole("button", { name: /Recovered report/ }));
+      await waitFor(() =>
+        expect(client.getQueryData(studioKeys.report(report.id))).toEqual({ report }),
+      );
+      const recovered = { ...report, status: "succeeded", updated: 3, error: null };
+      const { content: _content, ...summary } = recovered;
+      await act(async () => {
+        client.setQueryData(studioKeys.overview, overview({ reports: [summary] }));
+      });
+      await screen.findByText("Loading report…");
+      expect(screen.queryByText("No report content was recorded for this job.")).toBeNull();
+      expect(screen.queryByText("Response validation failed.")).toBeNull();
+      expect(api.action.mock.calls.filter(([, body]) => body.action === "report_read")).toHaveLength(2);
+      await act(async () => {
+        finishRead({ report: { ...recovered, content: "Recovered report findings." } });
+      });
+      await screen.findByText("Recovered report findings.");
+      expect(screen.queryByText("Loading report…")).toBeNull();
+      expect(screen.queryByText("No report content was recorded for this job.")).toBeNull();
+    },
+  );
+  it("finishes saving a report after its create response while a refresh is still pending", async () => {
+    const user = userEvent.setup();
+    const report = {
+      id: "00000000-0000-4000-8000-000000000034",
+      title: "New saved report",
+      scope: session.scope,
+      session_id: sessionId,
+      job_id: messageId,
+      status: "queued",
+      period: "day",
+      window_start: 1,
+      window_end: 2,
+      created: 2,
+      updated: 2,
+      preference_revision: 1,
+      content: null,
+      error: null,
+      sources: [],
+    };
+    api.request.mockResolvedValueOnce(overview());
+    api.request.mockImplementation(() => new Promise(() => {}));
+    api.action.mockImplementation(async (_path, body) => {
+      if (body.action === "report_create") return { report, session };
+      if (body.action === "report_read") return { report };
+      return {};
+    });
+    mount(<ReportsPage />);
+    await user.click(await screen.findByRole("button", { name: "Generate report" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Generate report" })).toBeEnabled(),
+    );
+    await screen.findByRole("heading", { name: "New saved report" });
+    expect(window.location.search).toBe(`?report=${report.id}`);
+    expect(api.action.mock.calls.filter(([, body]) => body.action === "report_create")).toHaveLength(1);
+  });
+  it("keeps an unacknowledged create pending and ignores another form submission", async () => {
+    const user = userEvent.setup();
+    api.action.mockImplementation(() => new Promise(() => {}));
+    mount(<ReportsPage />);
+    const button = await screen.findByRole("button", { name: "Generate report" });
+    await user.click(button);
+    expect(await screen.findByRole("button", { name: "Saving report job…" })).toBeDisabled();
+    fireEvent.submit(button.closest("form")!);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Saving report job…" })).toBeDisabled();
+    expect(api.action.mock.calls.filter(([, body]) => body.action === "report_create")).toHaveLength(1);
+  });
+  it("preserves the report draft after create fails and permits an explicit retry", async () => {
+    const user = userEvent.setup();
+    api.action.mockRejectedValue(new Error("The report could not be saved."));
+    mount(<ReportsPage />);
+    const title = await screen.findByRole("textbox", { name: /Title/ });
+    await user.type(title, "Keep this report draft");
+    await user.click(screen.getByRole("button", { name: "Generate report" }));
+    await screen.findByText("The report could not be saved.");
+    expect(title).toHaveValue("Keep this report draft");
+    expect(api.action.mock.calls.filter(([, body]) => body.action === "report_create")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Generate report" }));
+    await waitFor(() =>
+      expect(api.action.mock.calls.filter(([, body]) => body.action === "report_create")).toHaveLength(2),
+    );
   });
   it("shows loading while a saved report summary waits for its full content", async () => {
     const user = userEvent.setup();

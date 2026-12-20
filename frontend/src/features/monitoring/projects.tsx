@@ -1,3 +1,23 @@
+import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from '@/components/ui/native-select';
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group';
+import {
+  Table,
+  TableHeader,
+  TableHead,
+  TableBody,
+  TableRow,
+  TableCell,
+} from '@/components/ui/table';
 import { Fragment, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -15,6 +35,7 @@ import {
   Empty,
   number,
   ServiceEvidence,
+  serviceHealth,
   timestamp,
 } from '../../components';
 import type { Project, Service } from '../../types';
@@ -35,6 +56,7 @@ const emptyProjects: Project[] = [];
 export function ProjectsPage() {
   const query = useSnapshot();
   const data = query.data;
+  const fresh = !query.isError && data?.monitor.status === 'running';
   const client = useQueryClient();
   const [tab, setTab] = useState<'monitored' | 'inactive'>('monitored');
   const [search, setSearch] = useState('');
@@ -46,7 +68,6 @@ export function ProjectsPage() {
   const [evidence, setEvidence] = useState<Service | null>(null);
   const [feedback, setFeedback] = useState('');
   const [feedbackError, setFeedbackError] = useState(false);
-  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const selectedTrigger = useRef<HTMLButtonElement | null>(null);
   const detailsRef = useRef<HTMLElement>(null);
   const projects = data?.projects || emptyProjects;
@@ -75,23 +96,25 @@ export function ProjectsPage() {
             (tab === 'inactive' ||
               !health ||
               (health === 'attention'
-                ? ['warning', 'critical'].includes(service.status)
+                ? ['warning', 'critical'].includes(
+                    serviceHealth(service, fresh),
+                  )
                 : health === 'unknown'
-                  ? ['unknown', 'stale'].includes(service.status)
-                  : service.status === health)),
+                  ? ['unknown', 'stale'].includes(serviceHealth(service, fresh))
+                  : serviceHealth(service, fresh) === health)),
         ),
       }))
       .filter((project) => project.visible.length)
       .sort((a, b) => {
         const rank = (project: VisibleProject) =>
           project.visible.some((service) =>
-            ['warning', 'critical'].includes(service.status),
+            ['warning', 'critical'].includes(serviceHealth(service, fresh)),
           )
             ? 0
             : 1;
         return rank(a) - rank(b) || a.name.localeCompare(b.name);
       });
-  }, [projects, search, tab, provider, health]);
+  }, [projects, search, tab, provider, health, fresh]);
   const pages = Math.max(1, Math.ceil(groups.length / pagination.pageSize));
   const effectivePagination = useMemo(
     () => ({
@@ -181,189 +204,147 @@ export function ProjectsPage() {
       mutation.isPending &&
       (pendingFor('services', service.id) || projectPending);
     return (
-      <button
-        className="monitoring-switch"
-        role="switch"
-        aria-checked={service.enabled !== false}
-        aria-label={`Monitoring for ${service.name}`}
-        aria-busy={pending || undefined}
-        disabled={unavailable}
-        onClick={() =>
-          mutation.mutate({
-            scope: 'services',
-            id: service.id,
-            enabled: service.enabled === false,
-          })
-        }
-      >
-        <span className="switch-track" aria-hidden="true">
-          <span />
-        </span>
-        <span>
+      <label className="monitoring-switch">
+        <Switch
+          checked={service.enabled !== false}
+          aria-label={`Monitoring for ${service.name}`}
+          aria-busy={pending || undefined}
+          disabled={unavailable}
+          onCheckedChange={(enabled) =>
+            mutation.mutate({ scope: 'services', id: service.id, enabled })
+          }
+        />
+        <span aria-hidden="true">
           {pending ? 'Saving…' : service.enabled !== false ? 'On' : 'Off'}
         </span>
-      </button>
+      </label>
     );
   };
   if (!data) return null;
   return (
     <>
       <section className="panel projects-panel" aria-label="Project monitoring">
-        <div className="service-tabs-bar">
-          <div
-            className="service-tabs"
-            role="tablist"
-            aria-label="Monitoring status"
-          >
-            {(['monitored', 'inactive'] as const).map((item, index) => (
-              <button
-                key={item}
-                ref={(node) => {
-                  tabRefs.current[index] = node;
-                }}
-                id={`tab-${item}`}
-                role="tab"
-                className="service-tab"
-                aria-selected={tab === item}
-                aria-controls="service-list"
-                tabIndex={tab === item ? 0 : -1}
-                onClick={() => selectTab(item)}
-                onKeyDown={(event) => {
-                  if (
-                    ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(
-                      event.key,
-                    )
-                  ) {
-                    event.preventDefault();
-                    const next =
-                      event.key === 'Home'
-                        ? 0
-                        : event.key === 'End'
-                          ? 1
-                          : tab === 'monitored'
-                            ? 1
-                            : 0;
-                    selectTab(next ? 'inactive' : 'monitored');
-                    tabRefs.current[next]?.focus();
+        <Tabs
+          value={tab}
+          onValueChange={(value) => selectTab(value as typeof tab)}
+        >
+          <div className="service-tabs-bar">
+            <TabsList aria-label="Monitoring status">
+              <TabsTrigger value="monitored">
+                Monitored <span>{number(monitored)}</span>
+              </TabsTrigger>
+              <TabsTrigger value="inactive">
+                Inactive <span>{number(all.length - monitored)}</span>
+              </TabsTrigger>
+            </TabsList>
+            <Button
+              variant="ghost"
+              size="lg"
+              disabled={!groups.length}
+              onClick={() =>
+                setCollapsed((previous) => {
+                  const next = new Set(previous);
+                  for (const project of groups) {
+                    if (allCollapsed) next.delete(project.id);
+                    else next.add(project.id);
                   }
-                }}
-              >
-                {item === 'monitored' ? 'Monitored' : 'Inactive'}
-                <span>
-                  {number(
-                    item === 'monitored' ? monitored : all.length - monitored,
-                  )}
-                </span>
-              </button>
-            ))}
+                  return next;
+                })
+              }
+            >
+              {allCollapsed ? 'Expand all' : 'Collapse all'}
+            </Button>
           </div>
-          <button
-            className="text-button"
-            disabled={!groups.length}
-            onClick={() =>
-              setCollapsed((previous) => {
-                const next = new Set(previous);
-                for (const project of groups) {
-                  if (allCollapsed) next.delete(project.id);
-                  else next.add(project.id);
-                }
-                return next;
-              })
-            }
-          >
-            {allCollapsed ? 'Expand all' : 'Collapse all'}
-          </button>
-        </div>
-        <p className="service-tab-description">
-          {tab === 'inactive'
-            ? 'Monitoring is off for these services. Enable a service to resume checks.'
-            : 'Services with monitoring enabled. Paused services are in Inactive.'}
-        </p>
-        <div className="filters service-filters">
-          <label className="search">
-            <Search size={16} aria-hidden="true" />
-            <input
-              type="search"
-              aria-label="Search projects or services"
-              placeholder="Search projects or services…"
-              value={search}
+          <p className="service-tab-description">
+            {tab === 'inactive'
+              ? 'Monitoring is off for these services. Enable a service to resume checks.'
+              : 'Paused services are in Inactive.'}
+          </p>
+          <div className="filters service-filters">
+            <InputGroup className="search">
+              <InputGroupInput
+                type="search"
+                aria-label="Search projects or services"
+                placeholder="Search projects or services…"
+                value={search}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  resetPage();
+                }}
+              />
+              <InputGroupAddon>
+                <Search aria-hidden="true" />
+              </InputGroupAddon>
+            </InputGroup>
+            <NativeSelect
+              aria-label="Filter by provider"
+              value={provider}
               onChange={(event) => {
-                setSearch(event.target.value);
-                resetPage();
-              }}
-            />
-          </label>
-          <select
-            aria-label="Filter by provider"
-            value={provider}
-            onChange={(event) => {
-              setProvider(event.target.value);
-              resetPage();
-            }}
-          >
-            <option value="">All providers</option>
-            {providers.map((item) => (
-              <option key={item}>{item}</option>
-            ))}
-          </select>
-          {tab === 'monitored' ? (
-            <select
-              aria-label="Filter by health"
-              value={health}
-              onChange={(event) => {
-                setHealth(event.target.value);
+                setProvider(event.target.value);
                 resetPage();
               }}
             >
-              <option value="">All health</option>
-              <option value="attention">Needs attention</option>
-              <option value="healthy">Healthy</option>
-              <option value="unknown">Unknown or stale</option>
-            </select>
+              <NativeSelectOption value="">All providers</NativeSelectOption>
+              {providers.map((item) => (
+                <NativeSelectOption key={item}>{item}</NativeSelectOption>
+              ))}
+            </NativeSelect>
+            {tab === 'monitored' ? (
+              <NativeSelect
+                aria-label="Filter by health"
+                value={health}
+                onChange={(event) => {
+                  setHealth(event.target.value);
+                  resetPage();
+                }}
+              >
+                <NativeSelectOption value="">All health</NativeSelectOption>
+                <NativeSelectOption value="attention">
+                  Needs attention
+                </NativeSelectOption>
+                <NativeSelectOption value="healthy">Healthy</NativeSelectOption>
+                <NativeSelectOption value="unknown">
+                  Unverified or stale
+                </NativeSelectOption>
+              </NativeSelect>
+            ) : null}
+          </div>
+          {feedback ? (
+            <p
+              className={`selection-feedback ${feedbackError ? 'is-error' : ''}`}
+              role={feedbackError ? 'alert' : 'status'}
+            >
+              {feedback}
+            </p>
           ) : null}
-        </div>
-        {feedback ? (
-          <p
-            className={`selection-feedback ${feedbackError ? 'is-error' : ''}`}
-            role={feedbackError ? 'alert' : 'status'}
-          >
-            {feedback}
-          </p>
-        ) : null}
-        {query.isError || !data.selection_editable ? (
-          <p className="service-tab-description">
-            {query.isError
-              ? 'Connection lost. Refresh the dashboard before changing monitoring.'
-              : 'Monitoring controls are read-only for this workspace.'}
-          </p>
-        ) : null}
-        <div
-          className={`services-workspace ${current ? 'has-service-settings' : ''}`}
-        >
+          {query.isError || !data.selection_editable ? (
+            <p className="service-tab-description">
+              {query.isError
+                ? 'Connection lost. Refresh the dashboard before changing monitoring.'
+                : 'Monitoring controls are read-only for this workspace.'}
+            </p>
+          ) : null}
           <div
-            id="service-list"
-            className="service-list"
-            role="tabpanel"
-            aria-labelledby={`tab-${tab}`}
+            className={`services-workspace ${current ? 'has-service-settings' : ''}`}
           >
-            {groups.length ? (
-              <div className="table-wrap">
-                <table className="service-management-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Service</th>
-                      <th scope="col">Provider</th>
-                      <th scope="col">Health</th>
-                      <th scope="col">Response</th>
-                      <th scope="col">Last checked</th>
-                      <th scope="col">Monitoring</th>
-                    </tr>
-                  </thead>
+            <TabsContent value={tab} className="service-list">
+              {groups.length ? (
+                <Table className="service-management-table">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead scope="col">Service</TableHead>
+                      <TableHead scope="col">Provider</TableHead>
+                      <TableHead scope="col">Health</TableHead>
+                      <TableHead scope="col">Response</TableHead>
+                      <TableHead scope="col">Last checked</TableHead>
+                      <TableHead scope="col">Monitoring</TableHead>
+                    </TableRow>
+                  </TableHeader>
                   {table.getRowModel().rows.map(({ original: project }) => (
                     <Fragment key={project.id}>
-                      <tbody className="project-group">
-                        <tr className="project-heading-row">
-                          <td colSpan={6}>
+                      <TableBody className="project-group">
+                        <TableRow className="project-heading-row">
+                          <TableCell colSpan={6}>
                             <div className="project-heading">
                               <button
                                 className="project-disclosure"
@@ -393,8 +374,9 @@ export function ProjectsPage() {
                                   of {project.services.length} monitored
                                 </span>
                               </button>
-                              <button
-                                className="button button-compact monitoring-button"
+                              <Button
+                                variant="outline"
+                                className="monitoring-button"
                                 aria-label={`${tab === 'monitored' ? 'Pause' : 'Enable'} all ${project.services.length} services in ${project.name}`}
                                 aria-busy={
                                   pendingFor('projects', project.id) ||
@@ -412,59 +394,68 @@ export function ProjectsPage() {
                                 {pendingFor('projects', project.id)
                                   ? 'Saving…'
                                   : `${tab === 'monitored' ? 'Pause' : 'Enable'} all ${project.services.length}`}
-                              </button>
+                              </Button>
                             </div>
-                          </td>
-                        </tr>
-                      </tbody>
-                      <tbody
+                          </TableCell>
+                        </TableRow>
+                      </TableBody>
+                      <TableBody
                         id={`project-services-${project.id}`}
                         hidden={collapsed.has(project.id)}
                       >
                         {project.visible.map((service) => (
-                          <tr
+                          <TableRow
                             key={service.id}
                             id={`project-services-${project.id}-${service.id}`}
                             className={`managed-service ${service.enabled === false ? 'service-disabled' : ''} ${current?.id === service.id ? 'is-selected' : ''}`}
                           >
-                            <td>
-                              <button
-                                className="service-button"
-                                aria-label={`Configure ${service.name}`}
-                                aria-expanded={current?.id === service.id}
-                                aria-controls="service-settings"
-                                onClick={(event) => {
-                                  selectedTrigger.current = event.currentTarget;
-                                  setSelected(service);
-                                  setTimeout(
-                                    () => detailsRef.current?.focus(),
-                                    0,
-                                  );
-                                }}
-                              >
+                            <TableCell>
+                              <div className="service-cell">
                                 <Avatar service={service} />
-                                <span>
-                                  <span className="service-name">
-                                    {service.name}
-                                  </span>
-                                  <span className="service-sub">
+                                <div>
+                                  <button
+                                    className="service-button"
+                                    aria-label={`Configure ${service.name}`}
+                                    aria-describedby={`environment-${service.id}`}
+                                    aria-expanded={current?.id === service.id}
+                                    aria-controls="service-settings"
+                                    onClick={(event) => {
+                                      selectedTrigger.current =
+                                        event.currentTarget;
+                                      setSelected(service);
+                                      setTimeout(
+                                        () => detailsRef.current?.focus(),
+                                        0,
+                                      );
+                                    }}
+                                  >
+                                    <span className="service-name">
+                                      {service.name}
+                                    </span>
+                                  </button>
+                                  <span
+                                    className="service-sub"
+                                    id={`environment-${service.id}`}
+                                  >
                                     {service.environment}
                                   </span>
-                                </span>
-                              </button>
-                            </td>
-                            <td className="provider">{service.provider}</td>
-                            <td>
+                                </div>
+                              </div>
+                            </TableCell>
+                            <TableCell className="provider">
+                              {service.provider}
+                            </TableCell>
+                            <TableCell>
                               <Badge
-                                status={service.status}
+                                status={serviceHealth(service, fresh)}
                                 label={
                                   service.enabled === false
                                     ? 'Paused'
                                     : undefined
                                 }
                               />
-                            </td>
-                            <td
+                            </TableCell>
+                            <TableCell
                               className={`latency numeric ${service.latency_ms != null && service.latency_ms > service.threshold_ms ? 'slow' : ''}`}
                             >
                               {service.latency_ms != null ? (
@@ -475,20 +466,22 @@ export function ProjectsPage() {
                               ) : (
                                 <span className="muted">No sample</span>
                               )}
-                            </td>
-                            <td
+                            </TableCell>
+                            <TableCell
                               className="time-cell"
                               title={timestamp(service.checked, data.timezone)}
                             >
                               {service.enabled === false
                                 ? 'Paused'
                                 : age(service.checked)}
-                            </td>
-                            <td>
+                            </TableCell>
+                            <TableCell>
                               <div className="service-controls">
                                 {toggle(service)}
-                                <button
-                                  className="service-settings-button icon-button"
+                                <Button
+                                  variant="ghost"
+                                  size="icon-lg"
+                                  className="service-settings-button"
                                   aria-label={`Open details for ${service.name}`}
                                   aria-expanded={current?.id === service.id}
                                   aria-controls="service-settings"
@@ -502,221 +495,227 @@ export function ProjectsPage() {
                                     );
                                   }}
                                 >
-                                  <Settings2 size={16} />
-                                </button>
+                                  <Settings2 />
+                                </Button>
                               </div>
-                            </td>
-                          </tr>
+                            </TableCell>
+                          </TableRow>
                         ))}
-                      </tbody>
+                      </TableBody>
                     </Fragment>
                   ))}
-                </table>
-              </div>
-            ) : (
-              <>
-                <Empty
-                  title={
-                    search || provider || (health && tab === 'monitored')
-                      ? 'No matching services'
-                      : tab === 'inactive'
-                        ? 'No inactive services'
-                        : 'No monitored services'
-                  }
-                >
-                  {tab === 'inactive'
-                    ? 'All configured services may already be monitored. Try another search or provider.'
-                    : 'Try another search or filter, or enable a service from Inactive.'}
-                </Empty>
-                <div className="service-empty-action">
-                  <button
-                    className="button button-compact"
-                    onClick={() => {
-                      setSearch('');
-                      setProvider('');
-                      setHealth('');
-                      resetPage();
-                    }}
-                  >
-                    Clear filters
-                  </button>
-                  <button
-                    className="button button-compact"
-                    onClick={() =>
-                      selectTab(tab === 'monitored' ? 'inactive' : 'monitored')
+                </Table>
+              ) : (
+                <>
+                  <Empty
+                    title={
+                      search || provider || (health && tab === 'monitored')
+                        ? 'No matching services'
+                        : tab === 'inactive'
+                          ? 'No inactive services'
+                          : 'No monitored services'
                     }
                   >
-                    View {tab === 'monitored' ? 'Inactive' : 'Monitored'}
-                  </button>
-                </div>
-              </>
-            )}
-            <div className="service-list-footer">
-              <span>
-                {number(count)} {tab} service{count === 1 ? '' : 's'} across{' '}
-                {number(groups.length)} project{groups.length === 1 ? '' : 's'}
-              </span>
-              {pages > 1 ? (
-                <div
-                  className="service-pagination"
-                  role="group"
-                  aria-label="Project pages"
-                >
-                  <button
-                    className="button button-compact"
-                    aria-label="Previous project page"
-                    disabled={!table.getCanPreviousPage()}
-                    onClick={() => table.previousPage()}
+                    {tab === 'inactive'
+                      ? 'All configured services may already be monitored. Try another search or provider.'
+                      : 'Try another search or filter, or enable a service from Inactive.'}
+                  </Empty>
+                  <div className="service-empty-action">
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        setSearch('');
+                        setProvider('');
+                        setHealth('');
+                        resetPage();
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() =>
+                        selectTab(
+                          tab === 'monitored' ? 'inactive' : 'monitored',
+                        )
+                      }
+                    >
+                      View {tab === 'monitored' ? 'Inactive' : 'Monitored'}
+                    </Button>
+                  </div>
+                </>
+              )}
+              <div className="service-list-footer">
+                <span>
+                  {number(count)} {tab} service{count === 1 ? '' : 's'} across{' '}
+                  {number(groups.length)} project
+                  {groups.length === 1 ? '' : 's'}
+                </span>
+                {pages > 1 ? (
+                  <div
+                    className="service-pagination"
+                    role="group"
+                    aria-label="Project pages"
                   >
-                    Previous
-                  </button>
-                  <span className="numeric">
-                    {effectivePagination.pageIndex + 1} / {pages}
-                  </span>
-                  <button
-                    className="button button-compact"
-                    aria-label="Next project page"
-                    disabled={!table.getCanNextPage()}
-                    onClick={() => table.nextPage()}
-                  >
-                    Next
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </div>
-          {current ? (
-            <aside
-              id="service-settings"
-              ref={detailsRef}
-              className="service-settings"
-              aria-label="Service details"
-              tabIndex={-1}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') closeDetails();
-              }}
-            >
-              <div className="service-settings-heading">
-                <h2>Service details</h2>
-                <button
-                  className="icon-button"
-                  onClick={closeDetails}
-                  aria-label="Close service details"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-              <h3 className="service-settings-title">{current.name}</h3>
-              <p className="service-settings-project">
-                {selectedProject?.name} · {current.environment}
-              </p>
-              <section className="service-setting-section">
-                <div className="service-setting-label">
-                  <h3>Monitoring</h3>
-                  {toggle(current)}
-                </div>
-                <p>
-                  {current.enabled !== false
-                    ? "Checks run on this service's configured schedule."
-                    : 'Checks, new alerts, and new automatic repairs are paused. Recorded evidence is retained.'}
-                </p>
-                {(current.enabled !== false) !== (tab === 'monitored') ? (
-                  <button
-                    className="text-link"
-                    onClick={() =>
-                      selectTab(
-                        current.enabled !== false ? 'monitored' : 'inactive',
-                      )
-                    }
-                  >
-                    View in{' '}
-                    {current.enabled !== false ? 'Monitored' : 'Inactive'}
-                    <ArrowRight size={14} />
-                  </button>
+                    <Button
+                      variant="outline"
+                      aria-label="Previous project page"
+                      disabled={!table.getCanPreviousPage()}
+                      onClick={() => table.previousPage()}
+                    >
+                      Previous
+                    </Button>
+                    <span className="numeric">
+                      {effectivePagination.pageIndex + 1} / {pages}
+                    </span>
+                    <Button
+                      variant="outline"
+                      aria-label="Next project page"
+                      disabled={!table.getCanNextPage()}
+                      onClick={() => table.nextPage()}
+                    >
+                      Next
+                    </Button>
+                  </div>
                 ) : null}
-              </section>
-              <section className="service-setting-section">
-                <h3>
-                  {current.enabled !== false
-                    ? 'Recorded health'
-                    : 'Monitoring paused'}
-                </h3>
-                <div className="service-settings-status">
-                  <Badge
-                    status={current.status}
-                    label={current.enabled === false ? 'Paused' : undefined}
-                  />
+              </div>
+            </TabsContent>
+            {current ? (
+              <aside
+                id="service-settings"
+                ref={detailsRef}
+                className="service-settings"
+                aria-label="Service details"
+                tabIndex={-1}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') closeDetails();
+                }}
+              >
+                <div className="service-settings-heading">
+                  <h2>Service details</h2>
+                  <Button
+                    variant="ghost"
+                    size="icon-lg"
+                    onClick={closeDetails}
+                    aria-label="Close service details"
+                  >
+                    <X size={18} />
+                  </Button>
                 </div>
-                <dl className="service-settings-facts">
-                  <div>
-                    <dt>Provider</dt>
-                    <dd>{current.provider}</dd>
+                <h3 className="service-settings-title">{current.name}</h3>
+                <p className="service-settings-project">
+                  {selectedProject?.name} · {current.environment}
+                </p>
+                <section className="service-setting-section">
+                  <div className="service-setting-label">
+                    <h3>Monitoring</h3>
+                    {toggle(current)}
                   </div>
-                  <div>
-                    <dt>Environment</dt>
-                    <dd>{current.environment}</dd>
+                  <p>
+                    {current.enabled !== false
+                      ? "Checks run on this service's configured schedule."
+                      : 'Checks, new alerts, and new automatic repairs are paused. Recorded evidence is retained.'}
+                  </p>
+                  {(current.enabled !== false) !== (tab === 'monitored') ? (
+                    <Button
+                      variant="ghost"
+                      size="lg"
+                      onClick={() =>
+                        selectTab(
+                          current.enabled !== false ? 'monitored' : 'inactive',
+                        )
+                      }
+                    >
+                      View in{' '}
+                      {current.enabled !== false ? 'Monitored' : 'Inactive'}
+                      <ArrowRight data-icon="inline-end" />
+                    </Button>
+                  ) : null}
+                </section>
+                <section className="service-setting-section">
+                  <h3>
+                    {current.enabled !== false
+                      ? 'Recorded health'
+                      : 'Monitoring paused'}
+                  </h3>
+                  <div className="service-settings-status">
+                    <Badge
+                      status={serviceHealth(current, fresh)}
+                      label={current.enabled === false ? 'Paused' : undefined}
+                    />
                   </div>
-                  <div>
-                    <dt>Last checked</dt>
-                    <dd>
-                      {current.enabled === false
-                        ? 'Paused'
-                        : age(current.checked)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Response</dt>
-                    <dd>
-                      {current.latency_ms != null
-                        ? `${number(current.latency_ms)} ms`
-                        : 'No sample'}
-                    </dd>
-                  </div>
-                  {current.enabled !== false ? (
+                  <dl className="service-settings-facts">
                     <div>
-                      <dt>Open incidents</dt>
+                      <dt>Provider</dt>
+                      <dd>{current.provider}</dd>
+                    </div>
+                    <div>
+                      <dt>Environment</dt>
+                      <dd>{current.environment}</dd>
+                    </div>
+                    <div>
+                      <dt>Last checked</dt>
                       <dd>
-                        {current.open_incidents ??
-                          data.incidents.filter(
-                            (item) =>
-                              item.target === current.id &&
-                              item.status === 'open',
-                          ).length}
+                        {current.enabled === false
+                          ? 'Paused'
+                          : age(current.checked)}
                       </dd>
                     </div>
-                  ) : null}
-                </dl>
-              </section>
-              <section className="service-setting-section">
-                <h3>Checks &amp; evidence</h3>
-                <p>
-                  {current.enabled !== false
-                    ? 'Inspect recorded observations and related incidents.'
-                    : 'Enable monitoring to collect current readings. Existing records stay saved.'}
-                </p>
-                <button
-                  className="button button-compact"
-                  onClick={() =>
-                    setEvidence({
-                      ...current,
-                      checks: current.checks.length
-                        ? current.checks
-                        : selected?.checks || [],
-                    })
-                  }
-                >
-                  View recorded evidence
-                  <ArrowRight size={14} />
-                </button>
-              </section>
-            </aside>
-          ) : null}
-        </div>
+                    <div>
+                      <dt>Response</dt>
+                      <dd>
+                        {current.latency_ms != null
+                          ? `${number(current.latency_ms)} ms`
+                          : 'No sample'}
+                      </dd>
+                    </div>
+                    {current.enabled !== false ? (
+                      <div>
+                        <dt>Open incidents</dt>
+                        <dd>
+                          {current.open_incidents ??
+                            data.incidents.filter(
+                              (item) =>
+                                item.target === current.id &&
+                                item.status === 'open',
+                            ).length}
+                        </dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                </section>
+                <section className="service-setting-section">
+                  <h3>Checks &amp; evidence</h3>
+                  <p>
+                    {current.enabled !== false
+                      ? 'Inspect recorded observations and related incidents.'
+                      : 'Enable monitoring to collect current readings. Existing records stay saved.'}
+                  </p>
+                  <Button
+                    variant="outline"
+                    onClick={() =>
+                      setEvidence({
+                        ...current,
+                        checks: current.checks.length
+                          ? current.checks
+                          : selected?.checks || [],
+                      })
+                    }
+                  >
+                    View recorded evidence
+                    <ArrowRight data-icon="inline-end" />
+                  </Button>
+                </section>
+              </aside>
+            ) : null}
+          </div>
+        </Tabs>
       </section>
       {evidence ? (
         <ServiceEvidence
           service={evidence}
           snapshot={data}
+          failed={query.isError}
           onClose={() => setEvidence(null)}
         />
       ) : null}

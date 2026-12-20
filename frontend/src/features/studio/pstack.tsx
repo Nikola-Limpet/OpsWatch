@@ -1,3 +1,9 @@
+import { Badge } from "@/components/ui/badge";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { useState } from "react";
 import { ArrowUpRight, BookOpen } from "lucide-react";
 import { Markdown } from "./components";
@@ -35,7 +41,7 @@ export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
             <BookOpen size={17} />
             Pstack workflow
           </h2>
-          <span className="badge">{catalog.license} licensed source</span>
+          <Badge variant="outline">{catalog.license} licensed source</Badge>
         </div>
         <p className="muted">
           Read-only playbooks and principles from the upstream plugin.
@@ -52,20 +58,22 @@ export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
       </div>
       <div className="studio-pstack-grid">
         <section className="studio-pstack-playbook">
-          <label className="studio-field" htmlFor="workflow-playbook">
-            <span>Inspect a playbook</span>
-            <select
+          <Field className="studio-field">
+            <FieldLabel htmlFor="workflow-playbook">
+              Inspect a playbook
+            </FieldLabel>
+            <NativeSelect
               id="workflow-playbook"
               value={playbook?.id ?? ""}
               onChange={(event) => setSelected(event.target.value)}
             >
               {catalog.playbooks.map((item) => (
-                <option key={item.id} value={item.id}>
+                <NativeSelectOption key={item.id} value={item.id}>
                   {item.title}
-                </option>
+                </NativeSelectOption>
               ))}
-            </select>
-          </label>
+            </NativeSelect>
+          </Field>
           {playbook ? (
             <>
               <p className="studio-pstack-description">

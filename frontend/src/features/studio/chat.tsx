@@ -1,3 +1,5 @@
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useCallback, useMemo, useState } from "react";
 import {
   AssistantRuntimeProvider,
@@ -15,7 +17,6 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
-  LoaderCircle,
   Pencil,
   Square,
   X,
@@ -40,6 +41,7 @@ import {
   type StudioSession,
 } from "./model";
 import { useSession, useStudioAction } from "./queries";
+import { BrandSymbol, Mascot } from "../../brand";
 
 const convertMessage = (message: StudioMessage): ThreadMessageLike => ({
   id: message.id,
@@ -92,6 +94,7 @@ function ConversationMessage({
   return (
     <MessagePrimitive.Root className={`studio-message studio-message-${role}`}>
       <div className="studio-message-label">
+        {role === "assistant" ? <BrandSymbol size={18} /> : null}
         <span>
           {role === "user" ? "You" : role === "system" ? "System" : "OpsWatch"}
         </span>
@@ -111,7 +114,10 @@ function ConversationMessage({
           record?.status === "running" ||
           !record) ? (
           <div className="studio-pending-message" role="status">
-            <LoaderCircle size={15} className="studio-spin" />
+            <Mascot
+              pose={record?.status === "queued" ? "waiting" : "investigating"}
+              size={44}
+            />
             {record?.status === "queued"
               ? "Waiting for the local worker"
               : "Working with recorded context"}
@@ -161,43 +167,46 @@ function SessionTitle({ session }: { session: StudioSession }) {
               );
           }}
         >
-          <input
+          <Input
             aria-label="Session title"
             value={title}
             maxLength={120}
             onChange={(event) => setTitle(event.target.value)}
             autoFocus
           />
-          <button
-            className="studio-icon-button"
+          <Button
+            variant="ghost"
+            size="icon-lg"
             aria-label="Save session title"
             disabled={!title.trim() || update.isPending}
           >
-            <Check size={15} />
-          </button>
-          <button
-            className="studio-icon-button"
+            <Check />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-lg"
             type="button"
             aria-label="Cancel rename"
             onClick={() => setEditing(false)}
           >
             <X size={15} />
-          </button>
+          </Button>
         </form>
       ) : (
         <div className="studio-title-line">
           <h2>{session.title}</h2>
-          <button
+          <Button
             type="button"
-            className="studio-icon-button"
+            variant="ghost"
+            size="icon-lg"
             aria-label="Rename session"
             onClick={() => {
               setTitle(session.title);
               setEditing(true);
             }}
           >
-            <Pencil size={14} />
-          </button>
+            <Pencil />
+          </Button>
         </div>
       )}
       <div className="studio-conversation-meta">
@@ -290,10 +299,16 @@ export function Conversation({
   if (!latest)
     return (
       <div className="panel studio-conversation">
-        <button type="button" className="studio-back button" onClick={onBack}>
-          <ArrowLeft size={15} />
-          Back to sessions
-        </button>
+        <Button
+          variant="outline"
+          size="lg"
+          className="studio-back"
+          aria-label="Back to sessions"
+          onClick={onBack}
+        >
+          <ArrowLeft data-icon="inline-start" />
+          Sessions
+        </Button>
         {query.isPending ? (
           <Loading>Loading conversation…</Loading>
         ) : (
@@ -314,16 +329,19 @@ export function Conversation({
     <>
       <section className="panel studio-conversation" aria-label="Conversation">
         <header className="studio-conversation-header">
-          <button
-            className="studio-back studio-icon-button"
+          <Button
+            variant="ghost"
+            size="icon-lg"
+            className="studio-back"
             aria-label="Back to sessions"
             onClick={onBack}
           >
-            <ArrowLeft size={17} />
-          </button>
+            <ArrowLeft />
+          </Button>
           <SessionTitle session={latest.session} />
-          <button
-            className="studio-icon-button"
+          <Button
+            variant="ghost"
+            size="icon-lg"
             aria-label={
               latest.session.archived ? "Restore session" : "Archive session"
             }
@@ -341,8 +359,8 @@ export function Conversation({
               })
             }
           >
-            <Archive size={16} />
-          </button>
+            <Archive />
+          </Button>
         </header>
         <AssistantRuntimeProvider runtime={runtime}>
           <ThreadPrimitive.Root className="studio-thread">
@@ -352,17 +370,31 @@ export function Conversation({
             >
               <div className="studio-thread-content">
                 {query.hasNextPage ? (
-                  <ThreadPrimitive.LoadEarlier
-                    className="button studio-load-earlier"
-                    disabled={query.isFetchingNextPage}
+                  <Button
+                    asChild
+                    variant="outline"
+                    className="studio-load-earlier"
                   >
-                    {query.isFetchingNextPage
-                      ? "Loading…"
-                      : "Load older messages"}
-                  </ThreadPrimitive.LoadEarlier>
+                    <ThreadPrimitive.LoadEarlier
+                      disabled={query.isFetchingNextPage}
+                    >
+                      {query.isFetchingNextPage
+                        ? "Loading…"
+                        : "Load older messages"}
+                    </ThreadPrimitive.LoadEarlier>
+                  </Button>
                 ) : null}
                 <ThreadPrimitive.Empty>
                   <div className="studio-conversation-empty">
+                    <Mascot
+                      pose={
+                        latest.session.role === "report"
+                          ? "glasses"
+                          : latest.session.role === "improvement"
+                            ? "repairing"
+                            : "investigating"
+                      }
+                    />
                     <h3>
                       {ROLE_LABELS[latest.session.role]} is ready for a question
                     </h3>
@@ -433,20 +465,20 @@ export function Conversation({
                     />
                     <div className="studio-composer-actions">
                       {isRunning && activeId ? (
-                        <ComposerPrimitive.Cancel
-                          className="studio-send-button"
-                          aria-label="Cancel job"
-                          disabled={cancel.isPending}
-                        >
-                          <Square size={16} />
-                        </ComposerPrimitive.Cancel>
+                        <Button asChild size="icon-lg">
+                          <ComposerPrimitive.Cancel
+                            aria-label="Cancel job"
+                            disabled={cancel.isPending}
+                          >
+                            <Square size={16} />
+                          </ComposerPrimitive.Cancel>
+                        </Button>
                       ) : (
-                        <ComposerPrimitive.Send
-                          className="studio-send-button"
-                          aria-label="Send message"
-                        >
-                          <ArrowUp size={19} />
-                        </ComposerPrimitive.Send>
+                        <Button asChild size="icon-lg">
+                          <ComposerPrimitive.Send aria-label="Send message">
+                            <ArrowUp size={19} />
+                          </ComposerPrimitive.Send>
+                        </Button>
                       )}
                     </div>
                   </ComposerPrimitive.Root>

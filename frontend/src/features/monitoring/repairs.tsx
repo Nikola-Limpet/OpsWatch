@@ -1,6 +1,12 @@
+import { Button } from '@/components/ui/button';
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from '@/components/ui/native-select';
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { useSnapshot } from '../../api';
+import { Mascot, workPose } from '../../brand';
 import {
   InvestigationLink,
   InvestigationStatus,
@@ -29,9 +35,14 @@ export function RepairsPage() {
           ? job.status === 'pr_open'
           : filter === 'blocked'
             ? ['blocked', 'interrupted'].includes(job.status)
-            : ['pr_open', 'blocked', 'interrupted', 'cancelled'].includes(
-                job.status,
-              )),
+            : [
+                'pr_open',
+                'merged',
+                'blocked',
+                'interrupted',
+                'cancelled',
+                'superseded',
+              ].includes(job.status)),
   );
   const investigations = (data.investigations || []).filter(
     (job) =>
@@ -60,26 +71,35 @@ export function RepairsPage() {
             · Active attempts and the latest 100 outcomes
           </p>
         </div>
-        <select
+        <NativeSelect
           aria-label="Filter agent work"
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
         >
-          <option value="all">All work</option>
-          <option value="active">Active</option>
-          <option value="review">Draft PRs to review</option>
-          <option value="blocked">Blocked or interrupted</option>
-          <option value="completed">Finished attempts</option>
-        </select>
+          <NativeSelectOption value="all">All work</NativeSelectOption>
+          <NativeSelectOption value="active">Active</NativeSelectOption>
+          <NativeSelectOption value="review">
+            Pull requests to review
+          </NativeSelectOption>
+          <NativeSelectOption value="blocked">
+            Blocked or interrupted
+          </NativeSelectOption>
+          <NativeSelectOption value="completed">
+            Finished attempts
+          </NativeSelectOption>
+        </NativeSelect>
       </div>
       {investigations.map((job) => (
         <article className="agent-row" key={job.id}>
           <div className="agent-row-heading">
-            <div>
-              <span className="agent-service">
-                {job.service || 'Incident investigation'}
-              </span>
-              <h3>{job.title || job.incident}</h3>
+            <div className="agent-identity">
+              <Mascot pose={workPose(job.status)} size={44} />
+              <div>
+                <span className="agent-service">
+                  {job.service || 'Incident investigation'}
+                </span>
+                <h3>{job.title || job.incident}</h3>
+              </div>
             </div>
             <InvestigationStatus job={job} />
           </div>
@@ -93,12 +113,11 @@ export function RepairsPage() {
           </p>
           <div className="agent-actions">
             <InvestigationLink job={job} />
-            <a
-              className="button button-compact"
-              href={`/incidents?ref=${encodeURIComponent(job.incident)}`}
-            >
-              Inspect incident <ArrowRight size={14} />
-            </a>
+            <Button asChild variant="outline">
+              <a href={`/incidents?ref=${encodeURIComponent(job.incident)}`}>
+                Inspect incident <ArrowRight data-icon="inline-end" />
+              </a>
+            </Button>
           </div>
         </article>
       ))}
@@ -108,16 +127,19 @@ export function RepairsPage() {
         return (
           <article className="agent-row" key={job.id}>
             <div className="agent-row-heading">
-              <div>
-                <span className="agent-service">
-                  {job.service ||
-                    data.services.find(
-                      (service) => service.id === incident?.target,
-                    )?.name ||
-                    incident?.target ||
-                    'Recorded service'}
-                </span>
-                <h3>{job.title || incident?.title || job.incident}</h3>
+              <div className="agent-identity">
+                <Mascot pose={workPose(job.status)} size={44} />
+                <div>
+                  <span className="agent-service">
+                    {job.service ||
+                      data.services.find(
+                        (service) => service.id === incident?.target,
+                      )?.name ||
+                      incident?.target ||
+                      'Recorded service'}
+                  </span>
+                  <h3>{job.title || incident?.title || job.incident}</h3>
+                </div>
               </div>
               <Badge status={status.tone} label={status.label} />
             </div>
@@ -127,32 +149,46 @@ export function RepairsPage() {
               <span>Updated {age(job.updated)}</span>
             </div>
             <p className="agent-summary">
+              {job.superseded_by
+                ? `Covered by ${job.superseded_by}. Original attempt: `
+                : ''}
               {job.summary || 'The worker has not recorded an outcome yet.'}
             </p>
+            {job.failed_check ? (
+              <p className="agent-summary">
+                Required check failed: <code>{job.failed_check}</code>
+              </p>
+            ) : null}
+            {job.error ? (
+              <details className="agent-failure">
+                <summary>
+                  {job.superseded_by
+                    ? 'View original failure details'
+                    : 'View failure details'}
+                </summary>
+                <pre>{job.error}</pre>
+              </details>
+            ) : null}
             <RepairProgress job={job} />
             <div className="agent-actions">
-              <a
-                className="button button-compact"
-                href={`/incidents?ref=${encodeURIComponent(job.incident)}`}
-              >
-                Inspect incident
-                <ArrowRight size={14} />
-              </a>
-              <External
-                className="button button-primary button-compact"
-                href={job.pr_url}
-              >
-                Review draft PR
+              <Button asChild variant="outline">
+                <a href={`/incidents?ref=${encodeURIComponent(job.incident)}`}>
+                  Inspect incident
+                  <ArrowRight data-icon="inline-end" />
+                </a>
+              </Button>
+              <External primary href={job.pr_url}>
+                Review PR
               </External>
             </div>
           </article>
         );
       })}
       {!jobs.length && !investigations.length ? (
-        <Empty title="No matching agent work">
-          Start an investigation from an incident, or a fix in an isolated
-          workspace and prepare a draft PR. Existing attempts appear here when
-          the worker records them.
+        <Empty title="No matching agent work" mascot="repairing">
+          Open an incident to investigate it or start a fix. The repair worker
+          validates changes in an isolated workspace and opens a draft PR for
+          review. Recorded attempts appear here.
         </Empty>
       ) : null}
     </section>

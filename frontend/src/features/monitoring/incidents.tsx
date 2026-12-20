@@ -1,12 +1,11 @@
-import { useMemo, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  ChevronRight,
-  Search,
-} from 'lucide-react';
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { Bot, ArrowLeft, Wrench, ChevronRight, Search } from 'lucide-react';
 import { action, request, useSnapshot } from '../../api';
 import {
   age,
@@ -20,7 +19,26 @@ import {
   timestamp,
 } from '../../components';
 import type { Incident, Repair, Snapshot } from '../../types';
-import { IncidentAgent, investigationActive } from './incident-agent';
+import {
+  useIncidentInvestigation,
+  InvestigationStatus,
+  InvestigationLink,
+  investigationActive,
+} from './incident-agent';
+import { Button } from '@/components/ui/button';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Spinner } from '@/components/ui/spinner';
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group';
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from '@/components/ui/native-select';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 
 type IncidentGroup = { id: string; items: Incident[] };
 function groupsFor(items: Incident[], data: Snapshot): IncidentGroup[] {
@@ -64,7 +82,13 @@ function originalEvidence(item: Incident) {
   );
 }
 
-export function IncidentsPage({ initialRef }: { initialRef?: string } = {}) {
+export function IncidentsPage({
+  initialRef,
+  onChangeRef,
+}: {
+  initialRef?: string;
+  onChangeRef?: (ref?: string, back?: boolean) => void;
+} = {}) {
   const query = useSnapshot();
   const data = query.data;
   const [filter, setFilter] = useState('open');
@@ -75,6 +99,22 @@ export function IncidentsPage({ initialRef }: { initialRef?: string } = {}) {
   const [pinned, setPinned] = useState(Boolean(initialRef));
   const [mobileDetail, setMobileDetail] = useState(Boolean(initialRef));
   const [limit, setLimit] = useState(30);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const detail = useRef<HTMLElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const queueScroll = useRef({ list: 0, page: 0 });
+  const restore = useRef(false);
+  useLayoutEffect(() => {
+    if (initialRef) {
+      setSelectedRef(initialRef);
+      setPinned(true);
+      setMobileDetail(true);
+    } else {
+      setPinned(false);
+      setMobileDetail(false);
+    }
+  }, [initialRef]);
   const latestJobs = useMemo(() => {
     const latest = new Map<string, Repair>();
     for (const job of data?.repairs || [])
@@ -138,24 +178,68 @@ export function IncidentsPage({ initialRef }: { initialRef?: string } = {}) {
     retry: false,
   });
   const item = known || older.data;
-  const select = (ref: string) => {
+  useLayoutEffect(() => {
+    if (!mobileDetail) {
+      if (restore.current) {
+        restore.current = false;
+        if (list.current) list.current.scrollTop = queueScroll.current.list;
+        if (window.scrollY !== queueScroll.current.page)
+          window.scrollTo({
+            top: queueScroll.current.page,
+            behavior: 'instant',
+          });
+        const focus = opener.current?.isConnected
+          ? opener.current
+          : searchInput.current;
+        focus?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (detail.current) detail.current.scrollTop = 0;
+    const body = detail.current?.querySelector('.detail-body');
+    if (body) body.scrollTop = 0;
+    if (window.matchMedia?.('(max-width: 1079px)').matches) {
+      restore.current = true;
+      (
+        detail.current?.querySelector<HTMLElement>('h2') ?? detail.current
+      )?.focus({ preventScroll: true });
+    }
+  }, [mobileDetail, selected, item?.ref]);
+  const select = (ref: string, trigger?: HTMLButtonElement) => {
+    if (trigger) {
+      opener.current = trigger;
+      queueScroll.current = {
+        list: list.current?.scrollTop ?? 0,
+        page: window.scrollY,
+      };
+    }
     setSelectedRef(ref);
     setPinned(!filtered.some((incident) => incident.ref === ref));
     setMobileDetail(true);
+    if (ref !== initialRef) onChangeRef?.(ref);
   };
-  const changeFilter = (value: string) => {
-    setFilter(value);
+  const resetSelection = () => {
     setSelectedRef(null);
     setPinned(false);
     setMobileDetail(false);
     setLimit(30);
+    if (list.current) list.current.scrollTop = 0;
+    if (initialRef) onChangeRef?.();
+  };
+  const changeFilter = (value: string) => {
+    if (!value) return;
+    setFilter(value);
+    resetSelection();
+  };
+  const back = () => {
+    restore.current = true;
+    setPinned(false);
+    setMobileDetail(false);
+    if (initialRef) onChangeRef?.(undefined, true);
   };
   if (!data) return null;
   const openCount = data.incidents.filter(
     (incident) => incident.status === 'open',
-  ).length;
-  const historyCount = data.incidents.filter(
-    (incident) => incident.status === 'resolved',
   ).length;
   const activeCount = data.incidents.filter(
     (incident) =>
@@ -168,202 +252,217 @@ export function IncidentsPage({ initialRef }: { initialRef?: string } = {}) {
   ).length;
   return (
     <section
-      className={`incident-workspace ${mobileDetail ? 'show-detail' : ''}`}
+      className={cn('incident-workspace', mobileDetail && 'show-detail')}
       aria-label="Incident workspace"
     >
-      <div className="workspace-toolbar">
-        <div className="incident-tabs" role="group" aria-label="Incident views">
-          {[
-            { value: 'open', label: 'Open', count: openCount },
-            { value: 'active', label: 'Agent active', count: activeCount },
-            { value: 'all', label: 'History' },
-          ].map((tab) => (
-            <button
-              key={tab.value}
-              className="view-tab"
-              aria-pressed={filter === tab.value}
-              onClick={() => changeFilter(tab.value)}
+      <div className="incident-list-pane panel">
+        <div className="workspace-toolbar">
+          <ToggleGroup
+            type="single"
+            role="radiogroup"
+            value={filter === 'resolved' ? 'all' : filter}
+            spacing={1}
+            onValueChange={changeFilter}
+            aria-label="Incident views"
+          >
+            <ToggleGroupItem value="open">
+              Open <span>{number(openCount)}</span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="active">
+              Agent active <span>{number(activeCount)}</span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="all">History</ToggleGroupItem>
+          </ToggleGroup>
+          <InputGroup>
+            <InputGroupInput
+              ref={searchInput}
+              type="search"
+              placeholder="Search incidents, services or IDs"
+              aria-label="Search incidents"
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                resetSelection();
+              }}
+            />
+            <InputGroupAddon>
+              <Search aria-hidden="true" />
+            </InputGroupAddon>
+          </InputGroup>
+          {filter === 'all' || filter === 'resolved' ? (
+            <NativeSelect
+              aria-label="Filter incident status"
+              value={filter}
+              onChange={(event) => changeFilter(event.target.value)}
             >
-              {tab.label}
-              {tab.count != null ? <span>{number(tab.count)}</span> : null}
-            </button>
-          ))}
+              <NativeSelectOption value="all">All incidents</NativeSelectOption>
+              <NativeSelectOption value="resolved">
+                Recovered or quiet
+              </NativeSelectOption>
+            </NativeSelect>
+          ) : null}
         </div>
-        <label className="search">
-          <Search size={16} aria-hidden="true" />
-          <input
-            type="search"
-            placeholder="Search incidents, apps or IDs…"
-            aria-label="Search incidents"
-            value={search}
-            onChange={(event) => {
-              setSearch(event.target.value);
-              setSelectedRef(null);
-              setPinned(false);
-              setMobileDetail(false);
-              setLimit(30);
-            }}
-          />
-        </label>
-        <select
-          aria-label="Filter incident status"
-          value={filter}
-          onChange={(event) => changeFilter(event.target.value)}
+        <div
+          className="incidents-list"
+          ref={list}
+          aria-label="Incident list"
+          role="region"
+          tabIndex={0}
         >
-          <option value="open">Open incidents</option>
-          <option value="active">Agent active</option>
-          <option value="all">All incidents</option>
-          <option value="resolved">Recovered or quiet</option>
-        </select>
-      </div>
-      <p className="workspace-caption">
-        {number(filtered.length)} matching incidents · {number(groups.length)}{' '}
-        issues · All {number(openCount)} open incidents and{' '}
-        {number(historyCount)} recent recovered or quiet records available
-      </p>
-      <div className="workspace-columns">
-        <div className="incident-list-pane">
-          <div className="incidents-list">
-            {groups.slice(0, limit).map((group) => {
-              const incident = group.items[0];
-              const service = services.get(incident.target);
-              const isSelected = group.items.some(
-                (candidate) => candidate.ref === selected,
-              );
-              const job = latestJobs.get(incident.ref);
-              const monitoring =
-                incident.kind === 'monitoring' && incident.status === 'open';
-              const label =
-                group.items.length > 1
-                  ? `${service?.provider || 'Provider'} collection`
-                  : service?.name || incident.target;
-              return (
-                <button
-                  className={`triage-row ${isSelected ? 'is-selected' : ''}`}
-                  key={group.id}
-                  aria-label={`View ${label} incident ${incident.ref}`}
-                  aria-current={isSelected ? 'true' : undefined}
-                  onClick={() =>
-                    select(isSelected && selected ? selected : incident.ref)
-                  }
-                >
-                  <span className={`issue-symbol ${incidentState(incident)}`}>
-                    <AlertTriangle size={18} aria-hidden="true" />
+          {groups.slice(0, limit).map((group) => {
+            const incident = group.items[0];
+            const service = services.get(incident.target);
+            const isSelected = group.items.some(
+              (candidate) => candidate.ref === selected,
+            );
+            const job = latestJobs.get(incident.ref);
+            const monitoring =
+              incident.kind === 'monitoring' && incident.status === 'open';
+            const label =
+              group.items.length > 1
+                ? `${service?.provider || 'Provider'} collection`
+                : service?.name || incident.target;
+            return (
+              <div
+                className={cn('triage-row', isSelected && 'is-selected')}
+                key={group.id}
+              >
+                <span
+                  className={cn(
+                    'dot',
+                    monitoring ? 'warning' : incidentState(incident),
+                  )}
+                  aria-hidden="true"
+                />
+                <div className="triage-copy">
+                  <button
+                    type="button"
+                    className="triage-trigger"
+                    aria-label={`View ${label} incident ${incident.ref}`}
+                    aria-describedby={`issue-${incident.ref}`}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={(event) =>
+                      select(
+                        isSelected && selected ? selected : incident.ref,
+                        event.currentTarget,
+                      )
+                    }
+                  >
+                    {label}
+                  </button>
+                  <p id={`issue-${incident.ref}`}>
+                    {group.items.length > 1
+                      ? 'Production signals unavailable'
+                      : incident.title}
+                  </p>
+                </div>
+                <ChevronRight
+                  size={15}
+                  aria-hidden="true"
+                  className="row-arrow"
+                />
+                <div className="triage-meta">
+                  <span className="mono">
+                    {incident.ref}
+                    {group.items.length > 1
+                      ? ` +${group.items.length - 1}`
+                      : ''}
                   </span>
-                  <span className="triage-copy">
-                    <strong>{label}</strong>
-                    <span>
-                      {group.items.length > 1
-                        ? 'Production signals unavailable'
-                        : incident.title}
-                    </span>
-                    <span className="triage-meta">
-                      <span className="mono">
-                        {incident.ref}
-                        {group.items.length > 1
-                          ? ` +${group.items.length - 1}`
-                          : ''}
-                      </span>
-                      <span>
-                        {group.items.length > 1
-                          ? `${group.items.length} affected services`
-                          : incident.kind}
-                      </span>
-                      <time title={timestamp(incident.updated, data.timezone)}>
-                        {age(incident.updated)}
-                      </time>
-                    </span>
-                  </span>
-                  <span className="triage-status">
-                    {job ? (
-                      <Badge
-                        status={jobPresentation(job).tone}
-                        label={jobPresentation(job).label}
-                      />
-                    ) : (
-                      <Badge
-                        status={
-                          monitoring ? 'warning' : incidentState(incident)
-                        }
-                        label={monitoring ? 'Monitoring gap' : undefined}
-                      />
-                    )}
-                  </span>
-                  <ChevronRight
-                    size={16}
-                    className="row-arrow"
-                    aria-hidden="true"
-                  />
-                </button>
-              );
-            })}
-            {!groups.length ? (
-              <Empty title="No matching incidents">
-                Change your search or filter to see other recorded evidence.
-              </Empty>
-            ) : null}
-            {groups.length > limit ? (
-              <div className="load-more">
-                <button
-                  className="button"
-                  onClick={() => setLimit((value) => value + 30)}
-                >
-                  Show more issues
-                </button>
-                <span>
-                  {limit} of {groups.length} shown
-                </span>
+                  {job ? (
+                    <Badge
+                      status={jobPresentation(job).tone}
+                      label={jobPresentation(job).label}
+                    />
+                  ) : (
+                    <Badge
+                      status={monitoring ? 'warning' : incidentState(incident)}
+                      label={monitoring ? 'Monitoring gap' : undefined}
+                    />
+                  )}
+                  <time title={timestamp(incident.updated, data.timezone)}>
+                    {age(incident.updated)}
+                  </time>
+                </div>
               </div>
-            ) : null}
-          </div>
-        </div>
-        <aside
-          className="incident-detail"
-          aria-label="Selected incident"
-          tabIndex={-1}
-        >
-          {item ? (
-            <>
-              <button
-                className="back-to-incidents button button-compact"
-                onClick={() => setMobileDetail(false)}
-              >
-                <ArrowLeft size={14} />
-                Back to incidents
-              </button>
-              <IncidentDetail
-                key={item.ref}
-                item={item}
-                data={data}
-                failed={query.isError}
-                group={allGroups.find((group) =>
-                  group.items.some((candidate) => candidate.ref === item.ref),
-                )}
-                onSelect={select}
-              />
-            </>
-          ) : older.isFetching ? (
-            <div className="loading" role="status">
-              Loading recorded incident…
-            </div>
-          ) : older.isError ? (
-            <div className="notice error" role="alert">
-              {older.error.message}
-              <button
-                className="text-link"
-                onClick={() => void older.refetch()}
-              >
-                Try again
-              </button>
-            </div>
-          ) : (
-            <Empty title="A clear view of the issue">
-              Select an incident to inspect its evidence, next step, and repair
-              activity.
+            );
+          })}
+          {!data.incidents.length ? (
+            <Empty title="No incidents recorded">
+              This snapshot has no incident history.
             </Empty>
-          )}
-        </aside>
+          ) : !groups.length ? (
+            <Empty title="No matching incidents">
+              Change your search or filter to see other recorded evidence.
+            </Empty>
+          ) : null}
+          {groups.length > limit ? (
+            <div className="load-more">
+              <Button
+                variant="outline"
+                onClick={() => setLimit((value) => value + 30)}
+              >
+                Show more issues
+              </Button>
+              <span>
+                {limit} of {groups.length} shown
+              </span>
+            </div>
+          ) : null}
+        </div>
+        <p className="workspace-caption">
+          {number(filtered.length)}{' '}
+          {filter === 'open' &&
+          !search.trim() &&
+          filtered.length === groups.length
+            ? 'open'
+            : 'matching'}{' '}
+          {filtered.length === 1 ? 'incident' : 'incidents'}
+          {groups.length !== filtered.length
+            ? ` · ${number(groups.length)} ${groups.length === 1 ? 'issue' : 'issues'}`
+            : null}
+        </p>
       </div>
+      <aside
+        ref={detail}
+        className="incident-detail panel"
+        aria-label="Selected incident"
+        tabIndex={-1}
+      >
+        <Button className="back-to-incidents" variant="ghost" onClick={back}>
+          <ArrowLeft data-icon="inline-start" aria-hidden="true" />
+          Back to incidents
+        </Button>
+        {item ? (
+          <IncidentDetail
+            key={item.ref}
+            item={item}
+            data={data}
+            failed={query.isError}
+            group={allGroups.find((group) =>
+              group.items.some((candidate) => candidate.ref === item.ref),
+            )}
+            onSelect={select}
+          />
+        ) : older.isFetching ? (
+          <div className="loading" role="status">
+            Loading recorded incident…
+          </div>
+        ) : older.isError ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {older.error.message}
+              <Button variant="outline" onClick={() => void older.refetch()}>
+                Try again
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <Empty title="No incident selected" mascot="investigating">
+            Select an incident to inspect its evidence, next step, and agent
+            activity.
+          </Empty>
+        )}
+      </aside>
     </section>
   );
 }
@@ -390,142 +489,287 @@ function IncidentDetail({
   delete evidence.recovery;
   const lead =
     evidence.error || evidence.message || evidence.exception || evidence.reason;
+  const hasEvidence = originalEvidence(item);
+  const investigation = useIncidentInvestigation(item, data);
+  const repair = useRepair(item, data, failed, investigation.active);
+  // An in-flight request outlives its detail panel if the operator switches rows.
+  const busy = investigation.pending || repair.pending;
+  const monitoringGap = item.kind === 'monitoring' && item.status === 'open';
+  const canInvestigate =
+    !investigation.active && hasEvidence && !repair.status.active;
+  const limit = data.automation?.daily_limit;
   return (
     <>
-      <div className="detail-topline">
-        <span>{service?.name || item.target}</span>
-        <span className="mono incident-ref">{item.ref}</span>
-        <Badge
-          status={incidentState(item)}
-          label={
-            item.kind === 'monitoring' && item.status === 'open'
-              ? 'Monitoring gap'
-              : undefined
-          }
-        />
-      </div>
-      <h2 className="incident-title">{item.title}</h2>
-      <p className="detail-intro">
-        {item.kind === 'monitoring'
-          ? 'The monitor could not verify all production signals. This does not establish that the application is down.'
-          : quiet
-            ? 'Matching events have stopped. Production recovery and a code fix have not been verified.'
-            : item.status === 'resolved'
-              ? 'Recovery was confirmed by repeated checks. Review the recorded observations below.'
-              : 'Review the recorded evidence and next step before starting a repair.'}
-      </p>
-      <dl className="incident-facts">
-        <div>
-          <dt>First seen</dt>
-          <dd>{timestamp(item.opened, data.timezone)}</dd>
-        </div>
-        <div>
-          <dt>Last observed</dt>
-          <dd>{timestamp(item.updated, data.timezone)}</dd>
-        </div>
-        <div>
-          <dt>Observations</dt>
-          <dd>{number(item.occurrences || 1)}</dd>
-        </div>
-        <div>
-          <dt>Source</dt>
-          <dd>
-            {service?.provider || item.kind} ·{' '}
-            {service?.environment || 'production'}
-          </dd>
-        </div>
-      </dl>
-      {group && group.items.length > 1 ? (
-        <section className="detail-section">
-          <h3>Affected services</h3>
-          <p>
-            These incidents share a provider account and the same collection
-            error.
-          </p>
-          <div className="affected-services">
-            {group.items.map((incident) => (
-              <button
-                key={incident.ref}
-                className={`affected-service ${incident.ref === item.ref ? 'is-selected' : ''}`}
-                onClick={() => onSelect(incident.ref)}
-              >
-                <span>
-                  {data.services.find(
-                    (candidate) => candidate.id === incident.target,
-                  )?.name || incident.target}
-                </span>{' '}
-                <span className="mono">{incident.ref}</span>
-              </button>
-            ))}
+      <div className="incident-heading">
+        <div className="incident-identity">
+          <div className="detail-topline">
+            <strong>{service?.name || item.target}</strong>
+            <span className="mono">{item.ref}</span>
+            <Badge
+              status={monitoringGap ? 'warning' : incidentState(item)}
+              label={monitoringGap ? 'Monitoring gap' : undefined}
+            />
           </div>
-        </section>
-      ) : null}
-      {item.repair?.available ||
-      data.repairs.some((job) => job.incident === item.ref) ? (
-        <RepairDetails item={item} data={data} failed={failed} />
-      ) : null}
-      <IncidentAgent
-        item={item}
-        data={data}
-        failed={failed}
-        hasEvidence={Boolean(originalEvidence(item))}
-      />
-      <section className="detail-section evidence-section">
-        <div className="section-heading">
-          <h3>{recovery ? 'Failure evidence' : 'Recorded evidence'}</h3>
-          <span className="muted">{item.kind}</span>
+          <h2 className="incident-title" tabIndex={-1}>
+            {item.title}
+          </h2>
         </div>
-        {lead && typeof lead === 'string' ? (
-          <p className="evidence-lead">{lead}</p>
+        <div
+          className="incident-actions"
+          aria-label="Incident actions"
+          role="group"
+        >
+          <div className="action-buttons">
+            {canInvestigate ? (
+              <Button
+                size="lg"
+                disabled={busy || failed}
+                aria-busy={investigation.pending || undefined}
+                onClick={() => {
+                  if (!busy) investigation.start.mutate();
+                }}
+              >
+                {investigation.pending ? (
+                  <Spinner data-icon="inline-start" aria-hidden="true" />
+                ) : (
+                  <Bot data-icon="inline-start" aria-hidden="true" />
+                )}
+                {investigation.pending ? (
+                  'Starting agent…'
+                ) : investigation.job ? (
+                  'Investigate again'
+                ) : (
+                  <>
+                    Investigate <span className="sr-only">with agent</span>
+                  </>
+                )}
+              </Button>
+            ) : null}
+            {repair.available ? (
+              <Button
+                variant="outline"
+                size="lg"
+                disabled={busy}
+                aria-busy={repair.pending || undefined}
+                onClick={() => {
+                  if (!busy) repair.mutation.mutate();
+                }}
+              >
+                {repair.pending ? (
+                  <Spinner data-icon="inline-start" aria-hidden="true" />
+                ) : (
+                  <Wrench data-icon="inline-start" aria-hidden="true" />
+                )}
+                {repair.pending
+                  ? 'Starting fix…'
+                  : repair.job
+                    ? 'Retry fix'
+                    : 'Start fix'}
+              </Button>
+            ) : null}
+            {investigation.job ? (
+              <InvestigationLink job={investigation.job} />
+            ) : null}
+            {repair.job?.pr_url ? (
+              <External href={repair.job.pr_url}>Review PR</External>
+            ) : null}
+          </div>
+          {repair.available ? (
+            <p className="action-note">
+              Opens a draft PR for review
+              {limit != null
+                ? ` · ${number(limit)} ${limit === 1 ? 'attempt' : 'attempts'} per day`
+                : ''}
+              <span>No automatic merge or deploy.</span>
+            </p>
+          ) : null}
+          {repair.available && data.repair_worker?.status !== 'running' ? (
+            <p className="warning">
+              Worker offline or unverified. The fix may wait in the queue.
+            </p>
+          ) : null}
+        </div>
+      </div>
+      <div
+        className="detail-body"
+        role="region"
+        aria-label="Incident details"
+        tabIndex={0}
+      >
+        <dl className="incident-facts">
+          <div>
+            <dt>First seen</dt>
+            <dd>{timestamp(item.opened, data.timezone)}</dd>
+          </div>
+          <div>
+            <dt>Last observed</dt>
+            <dd>{timestamp(item.updated, data.timezone)}</dd>
+          </div>
+          <div>
+            <dt>Observations</dt>
+            <dd>{number(item.occurrences || 1)}</dd>
+          </div>
+          <div>
+            <dt>Source</dt>
+            <dd>
+              {service?.provider || item.kind} ·{' '}
+              {service?.environment || 'production'}
+            </dd>
+          </div>
+        </dl>
+        {group && group.items.length > 1 ? (
+          <section className="detail-section">
+            <h3>Affected services</h3>
+            <p>
+              These incidents share a provider account and the same collection
+              error.
+            </p>
+            <div className="affected-services">
+              {group.items.map((incident) => (
+                <button
+                  key={incident.ref}
+                  className={`affected-service ${incident.ref === item.ref ? 'is-selected' : ''}`}
+                  onClick={() => onSelect(incident.ref)}
+                >
+                  <span>
+                    {data.services.find(
+                      (candidate) => candidate.id === incident.target,
+                    )?.name || incident.target}
+                  </span>{' '}
+                  <span className="mono">{incident.ref}</span>
+                </button>
+              ))}
+            </div>
+          </section>
         ) : null}
-        {!originalEvidence(item) ? (
-          <p className="evidence-warning">
-            The original failure was not retained for this older incident.
-            Inspect provider logs before requesting a repair.
+        {item.kind === 'monitoring' || item.status === 'resolved' ? (
+          <p className="detail-intro">
+            {item.kind === 'monitoring'
+              ? 'The monitor could not verify all production signals. This does not establish that the application is down.'
+              : quiet
+                ? 'Matching events have stopped. Production recovery and a code fix have not been verified.'
+                : 'Recovery was confirmed by repeated checks. Review the recorded observations below.'}
           </p>
         ) : null}
-        <pre>{JSON.stringify(evidence, null, 2)}</pre>
-        {recovery ? (
-          <details>
-            <summary>Recovery observation</summary>
-            <pre>{JSON.stringify(recovery, null, 2)}</pre>
-          </details>
+        {data.monitor.status !== 'running' || failed ? (
+          <p className="detail-intro warning">
+            Current health is unverified. The agent can only review recorded
+            evidence.
+          </p>
         ) : null}
-      </section>
-      <section className="detail-section">
-        <h3>Recommended next step</h3>
-        <p>
-          {(item.next_step || 'Review the recorded evidence.')
-            .replace(
-              /(?:Use|Run|Send)\s+\/(?:diagnose|fix|incident)\b(?:\s+OW-[0-9]+)?/gi,
-              'Start an agent investigation',
-            )
-            .trim()}
-        </p>
-        {item.action && item.action !== 'No action taken' ? (
-          <p>Recorded action: {item.action}</p>
+        {repair.message ? (
+          <p className="detail-intro" role="status">
+            {repair.message}
+          </p>
         ) : null}
-      </section>
-      <div className="detail-links">
-        {(item.links || []).map((link) => (
-          <External key={link.url} href={link.url}>
-            {link.text}
-          </External>
-        ))}
+        {repair.job ? (
+          <section className="detail-section repair-section">
+            <div className="section-heading">
+              <h3>Repair activity</h3>
+              <Badge status={repair.status.tone} label={repair.status.label} />
+            </div>
+            <RepairProgress job={repair.job} />
+          </section>
+        ) : null}
+        {investigation.job ? (
+          <section className="detail-section" aria-label="Agent investigation">
+            <div className="section-heading">
+              <h3>Agent investigation</h3>
+              <InvestigationStatus job={investigation.job} />
+            </div>
+            <p role="status">
+              {investigation.job.summary ||
+                (investigation.active
+                  ? 'The local agent is investigating. You can leave this page while it works.'
+                  : 'Open the saved investigation to review the outcome.')}
+            </p>
+          </section>
+        ) : null}
+        {investigation.job || repair.job ? (
+          <a className="text-link agent-work-link" href="/agents">
+            All agent work
+          </a>
+        ) : null}
+        {investigation.start.error ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {investigation.start.error.message} Refresh to check for saved
+              agent work before retrying.
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        {repair.mutation.error ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {repair.mutation.error instanceof TypeError ||
+              repair.mutation.error.name === 'TimeoutError'
+                ? 'Could not confirm the repair request. Refresh to check its status before trying again.'
+                : repair.mutation.error.message}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        <section className="detail-section evidence-section">
+          <div className="section-heading">
+            <h3>{recovery ? 'Failure evidence' : 'Recorded evidence'}</h3>
+            <span className="muted">{item.kind}</span>
+          </div>
+          {lead && typeof lead === 'string' ? (
+            <p className="evidence-lead">{lead}</p>
+          ) : null}
+          {!originalEvidence(item) ? (
+            <p className="evidence-warning">
+              The original failure was not retained for this older incident.
+              Inspect provider logs before requesting a repair.
+            </p>
+          ) : null}
+          <pre tabIndex={0} role="region" aria-label="Recorded incident data">
+            {JSON.stringify(evidence, null, 2)}
+          </pre>
+          {recovery ? (
+            <details>
+              <summary>Recovery observation</summary>
+              <pre
+                tabIndex={0}
+                role="region"
+                aria-label="Recorded recovery data"
+              >
+                {JSON.stringify(recovery, null, 2)}
+              </pre>
+            </details>
+          ) : null}
+        </section>
+        <section className="detail-section">
+          <h3>Recommended next step</h3>
+          <p>
+            {(item.next_step || 'Review the recorded evidence.')
+              .replace(
+                /(?:Use|Run|Send)\s+\/(?:diagnose|fix|incident)\b(?:\s+OW-[0-9]+)?/gi,
+                'Start an agent investigation',
+              )
+              .trim()}
+          </p>
+          {item.action && item.action !== 'No action taken' ? (
+            <p>Recorded action: {item.action}</p>
+          ) : null}
+        </section>
+        <div className="detail-links">
+          {(item.links || []).map((link) => (
+            <External key={link.url} href={link.url}>
+              {link.text}
+            </External>
+          ))}
+        </div>
       </div>
     </>
   );
 }
 
-function RepairDetails({
-  item,
-  data,
-  failed,
-}: {
-  item: Incident;
-  data: Snapshot;
-  failed: boolean;
-}) {
+function useRepair(
+  item: Incident,
+  data: Snapshot,
+  failed: boolean,
+  investigating: boolean,
+) {
   const client = useQueryClient();
   const job = data.repairs.find((candidate) => candidate.incident === item.ref);
   const status = jobPresentation(job);
@@ -534,9 +778,14 @@ function RepairDetails({
     item.status === 'open' &&
     item.repair?.available &&
     fresh &&
+    !investigating &&
     originalEvidence(item) &&
     (!job || ['blocked', 'cancelled'].includes(job.status));
+  const mutationKey = ['incident-work', item.ref, 'repair'];
+  const pending = useIsMutating({ mutationKey }) > 0;
   const mutation = useMutation({
+    mutationKey,
+    retry: false,
     mutationFn: () =>
       action<Repair>(`/api/incidents/${encodeURIComponent(item.ref)}/fix`, {}),
     onSuccess: (result) => {
@@ -556,69 +805,18 @@ function RepairDetails({
     },
   });
   const message = job
-    ? `${job.id} · ${status.label}. ${job.summary || 'The worker will record its progress here.'}`
-    : !fresh
-      ? 'Fresh monitor readings are required before starting a new fix. Refresh after monitoring reconnects.'
-      : !originalEvidence(item)
-        ? 'The original failure evidence is unavailable. Wait for a new recorded failure before requesting a repair.'
-        : item.status !== 'open'
-          ? 'This incident is no longer open. Review its recorded outcome before requesting further work.'
-          : item.repair?.available
-            ? 'Investigate in an isolated coding workspace, run checks, and prepare a draft PR for your review.'
-            : item.repair?.reason ||
-              'No verified repair mapping is available for this incident.';
-  return (
-    <section className="detail-section repair-section">
-      <div className="section-heading">
-        <h3>{job ? 'Repair activity' : 'AI-assisted repair'}</h3>
-        {job ? <Badge status={status.tone} label={status.label} /> : null}
-      </div>
-      <p role="status">{message}</p>
-      {job ? <RepairProgress job={job} /> : null}
-      <div className="detail-links">
-        {available ? (
-          <button
-            className="button button-primary"
-            disabled={mutation.isPending}
-            aria-busy={mutation.isPending || undefined}
-            onClick={() => {
-              if (!mutation.isPending) mutation.mutate();
-            }}
-          >
-            {mutation.isPending
-              ? 'Starting fix…'
-              : job
-                ? 'Retry fix'
-                : 'Start fix'}
-            <ArrowRight size={14} aria-hidden="true" />
-          </button>
-        ) : null}
-        {job ? (
-          <External className="button button-primary" href={job.pr_url}>
-            Review draft PR
-          </External>
-        ) : null}
-        {job ? (
-          <a className="button" href="/agents">
-            All agent work
-            <ArrowRight size={14} />
-          </a>
-        ) : null}
-      </div>
-      {mutation.error ? (
-        <p className="repair-error" role="alert">
-          {mutation.error instanceof TypeError ||
-          mutation.error.name === 'TimeoutError'
-            ? 'Could not confirm the repair request. Refresh to check its status before trying again.'
-            : mutation.error.message}
-        </p>
-      ) : null}
-      {available || status.active ? (
-        <p className="repair-note">
-          Up to {data.automation?.daily_limit || 4} attempts per day. Fixes open
-          a draft PR; they do not merge or deploy.
-        </p>
-      ) : null}
-    </section>
-  );
+    ? `${job.id} · ${status.label}. ${job.superseded_by ? `Covered by ${job.superseded_by}. Original attempt: ` : ''}${job.summary || 'The worker will record its progress here.'}`
+    : item.status !== 'open'
+      ? null
+      : !fresh
+        ? 'Fresh monitor readings are required before starting a new fix. Refresh after monitoring reconnects.'
+        : !originalEvidence(item)
+          ? 'The original failure evidence is unavailable. Wait for a new recorded failure before requesting a repair.'
+          : !item.repair?.available
+            ? item.repair?.reason ||
+              'No verified repair mapping is available for this incident.'
+            : investigating
+              ? 'A fix can be started when the current investigation finishes.'
+              : null;
+  return { job, status, available, mutation, message, pending };
 }

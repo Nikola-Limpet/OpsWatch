@@ -194,7 +194,14 @@ export function useStudioAction<T = unknown>() {
             );
         }
       }
-      return client.invalidateQueries({ queryKey: ["studio"] });
+      const refresh = client.invalidateQueries({ queryKey: ["studio"] });
+      if (input.name === "report_create") {
+        // The job is saved when the action returns. Detail reads and overview
+        // refreshes must not keep its composer pending or delay its selection.
+        void refresh.catch(() => undefined);
+        return;
+      }
+      return refresh;
     },
   });
 }
@@ -215,8 +222,8 @@ export function useSession(id: string | null) {
     refetchInterval: 4000,
   });
 }
-export function useReport(id: string | null) {
-  return useQuery({
+export function useReport(id: string | null, summaryUpdated?: number) {
+  const query = useQuery({
     queryKey: studioKeys.report(id),
     retry: false,
     enabled: Boolean(id),
@@ -227,4 +234,16 @@ export function useReport(id: string | null) {
         ? 4000
         : false,
   });
+  const detailUpdated = query.data?.report.updated;
+  const { refetch } = query;
+  useEffect(() => {
+    if (
+      summaryUpdated !== undefined &&
+      detailUpdated !== undefined &&
+      summaryUpdated > detailUpdated
+    ) {
+      void refetch();
+    }
+  }, [summaryUpdated, detailUpdated, refetch]);
+  return query;
 }

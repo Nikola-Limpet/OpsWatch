@@ -1,9 +1,19 @@
-import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Spinner } from "@/components/ui/spinner";
+import { useRef, useState, type FormEvent } from "react";
+import { Mascot } from "../../brand";
+import { useStudioSelection } from "./selection";
 import {
   ArrowLeft,
   ArrowUpRight,
   FileText,
-  LoaderCircle,
   Plus,
   Square,
   WandSparkles,
@@ -38,7 +48,6 @@ import {
   useStudioAction,
   useStudioCollection,
 } from "./queries";
-import { useStudioSelection } from "./selection";
 
 function ReportComposer({
   onCreated,
@@ -53,11 +62,14 @@ function ReportComposer({
   const [prompt, setPrompt] = useState("");
   const [validation, setValidation] = useState<string | null>(null);
   const create = useStudioAction<CreatedWork>();
+  const submitting = useRef(false);
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (submitting.current) return;
     setValidation(null);
     try {
       const window = period === "custom" ? customWindow(start, end) : {};
+      submitting.current = true;
       create.mutate(
         {
           name: "report_create",
@@ -72,6 +84,9 @@ function ReportComposer({
         {
           onSuccess: (result) => {
             if (result.report) onCreated(result.report);
+          },
+          onSettled: () => {
+            submitting.current = false;
           },
         },
       );
@@ -88,92 +103,92 @@ function ReportComposer({
         </p>
       </div>
       <form className="studio-form" onSubmit={submit} noValidate>
-        <div className="studio-form-row">
-          <ScopePicker scope={scope} onChange={setScope} id="report-scope" />
-          <label className="studio-field" htmlFor="report-period">
-            <span>Reporting period</span>
-            <select
-              id="report-period"
-              value={period}
-              onChange={(event) =>
-                setPeriod(event.target.value as typeof period)
-              }
-            >
-              <option value="day">Past day</option>
-              <option value="week">Past week</option>
-              <option value="custom">Custom window</option>
-            </select>
-          </label>
-        </div>
-        {period === "custom" ? (
+        <FieldGroup>
           <div className="studio-form-row">
-            <label className="studio-field" htmlFor="report-start">
-              <span>Start time</span>
-              <input
-                id="report-start"
-                type="datetime-local"
-                value={start}
-                onChange={(event) => setStart(event.target.value)}
-              />
-            </label>
-            <label className="studio-field" htmlFor="report-end">
-              <span>End time</span>
-              <input
-                id="report-end"
-                type="datetime-local"
-                value={end}
-                onChange={(event) => setEnd(event.target.value)}
-              />
-            </label>
+            <ScopePicker scope={scope} onChange={setScope} id="report-scope" />
+            <Field className="studio-field">
+              <FieldLabel htmlFor="report-period">Reporting period</FieldLabel>
+              <NativeSelect
+                id="report-period"
+                value={period}
+                onChange={(event) =>
+                  setPeriod(event.target.value as typeof period)
+                }
+              >
+                <NativeSelectOption value="day">Past day</NativeSelectOption>
+                <NativeSelectOption value="week">Past week</NativeSelectOption>
+                <NativeSelectOption value="custom">
+                  Custom window
+                </NativeSelectOption>
+              </NativeSelect>
+            </Field>
           </div>
-        ) : null}
-        <label className="studio-field" htmlFor="report-title">
-          <span>
-            Title <span className="muted">optional</span>
-          </span>
-          <input
-            id="report-title"
-            maxLength={120}
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="Operations report"
-          />
-        </label>
-        <label className="studio-field" htmlFor="report-prompt">
-          <span>
-            Focus <span className="muted">optional</span>
-          </span>
-          <textarea
-            id="report-prompt"
-            rows={3}
-            maxLength={4000}
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            placeholder="What should this report examine?"
-          />
-        </label>
-        <p className="studio-small muted">
-          Reports describe recorded coverage and gaps. A report does not
-          establish historical uptime.
-        </p>
-        {validation ? (
-          <div className="studio-field-error" role="alert">
-            {validation}
-          </div>
-        ) : null}
-        {create.error ? <ErrorNotice error={create.error} /> : null}
-        <button
-          type="submit"
-          className="button button-primary"
-          disabled={create.isPending}
-        >
-          {create.isPending ? (
-            <LoaderCircle size={15} className="studio-spin" />
-          ) : (
-            <Plus size={15} />
-          )}
-          {create.isPending ? "Saving report job…" : "Generate report"}
-        </button>
+          {period === "custom" ? (
+            <div className="studio-date-range">
+              <Field className="studio-field">
+                <FieldLabel htmlFor="report-start">Start time</FieldLabel>
+                <Input
+                  id="report-start"
+                  type="datetime-local"
+                  value={start}
+                  onChange={(event) => setStart(event.target.value)}
+                />
+              </Field>
+              <Field className="studio-field">
+                <FieldLabel htmlFor="report-end">End time</FieldLabel>
+                <Input
+                  id="report-end"
+                  type="datetime-local"
+                  value={end}
+                  onChange={(event) => setEnd(event.target.value)}
+                />
+              </Field>
+            </div>
+          ) : null}
+          <Field className="studio-field">
+            <FieldLabel htmlFor="report-title">
+              Title <span className="muted">optional</span>
+            </FieldLabel>
+            <Input
+              id="report-title"
+              maxLength={120}
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder="Operations report"
+            />
+          </Field>
+          <Field className="studio-field">
+            <FieldLabel htmlFor="report-prompt">
+              Focus <span className="muted">optional</span>
+            </FieldLabel>
+            <Textarea
+              id="report-prompt"
+              rows={3}
+              maxLength={4000}
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              placeholder="What should this report examine?"
+            />
+          </Field>
+          <p className="studio-small muted">
+            Reports describe recorded coverage and gaps. A report does not
+            establish historical uptime.
+          </p>
+          {validation ? (
+            <div className="studio-field-error" role="alert">
+              {validation}
+            </div>
+          ) : null}
+          {create.error ? <ErrorNotice error={create.error} /> : null}
+          <Button type="submit" size="lg" disabled={create.isPending}>
+            {create.isPending ? (
+              <Spinner aria-hidden="true" data-icon="inline-start" />
+            ) : (
+              <Plus data-icon="inline-start" />
+            )}
+            {create.isPending ? "Saving report job…" : "Generate report"}
+          </Button>
+        </FieldGroup>
       </form>
     </section>
   );
@@ -187,19 +202,27 @@ function ReportDetail({
   summary?: Report;
   onBack: () => void;
 }) {
-  const query = useReport(id);
+  const query = useReport(id, summary?.updated);
   const cancel = useStudioAction();
   const improve = useStudioAction<CreatedWork>();
   const [improvement, setImprovement] = useState<CreatedWork | null>(null);
   const detail = query.data?.report;
-  const report = detail ?? summary;
+  const report =
+    summary && (!detail || summary.updated > detail.updated)
+      ? { ...detail, ...summary }
+      : (detail ?? summary);
   if (!report)
     return (
       <section className="panel studio-report-detail">
-        <button type="button" className="studio-back button" onClick={onBack}>
-          <ArrowLeft size={15} />
+        <Button
+          variant="ghost"
+          size="lg"
+          className="studio-back"
+          onClick={onBack}
+        >
+          <ArrowLeft data-icon="inline-start" />
           Back to reports
-        </button>
+        </Button>
         {query.isPending ? (
           <Loading>Loading report…</Loading>
         ) : (
@@ -210,16 +233,19 @@ function ReportDetail({
         )}
       </section>
     );
+  const detailIsCurrent = Boolean(detail && detail.updated >= report.updated);
   return (
     <article className="panel studio-report-detail">
       <header className="studio-report-header">
-        <button
-          className="studio-back studio-icon-button"
+        <Button
+          variant="ghost"
+          size="icon-lg"
+          className="studio-back"
           aria-label="Back to reports"
           onClick={onBack}
         >
-          <ArrowLeft size={17} />
-        </button>
+          <ArrowLeft />
+        </Button>
         <div>
           <div className="studio-title-line">
             <h2>{report.title}</h2>
@@ -230,16 +256,21 @@ function ReportDetail({
             {formatTime(report.window_start)} to {formatTime(report.window_end)}
           </p>
         </div>
-        <a
-          className="studio-icon-button"
-          href={`/studio?session=${report.session_id}`}
-          aria-label="Open report conversation"
-        >
-          <ArrowUpRight size={17} />
-        </a>
+        <Button asChild variant="ghost" size="icon-lg">
+          <a
+            href={`/studio?session=${report.session_id}`}
+            aria-label="Open report conversation"
+          >
+            <ArrowUpRight />
+          </a>
+        </Button>
       </header>
       <div className="studio-report-body">
-        {query.isPending ? <Loading>Loading report…</Loading> : null}
+        {report.status === "succeeded" &&
+        !detailIsCurrent &&
+        (query.isPending || query.isFetching) ? (
+          <Loading>Loading report…</Loading>
+        ) : null}
         {query.error ? (
           <ErrorNotice error={query.error} retry={() => void query.refetch()} />
         ) : null}
@@ -250,7 +281,7 @@ function ReportDetail({
         ) : null}
         {isActive(report.status) ? (
           <div className="studio-report-pending">
-            <LoaderCircle size={22} className="studio-spin" />
+            <Mascot pose={report.status === "queued" ? "waiting" : "glasses"} />
             <h3>
               {report.status === "queued"
                 ? "Report is queued"
@@ -260,8 +291,9 @@ function ReportDetail({
               The saved job will run on the local worker. You can leave this
               page and return to it.
             </p>
-            <button
-              className="button"
+            <Button
+              variant="outline"
+              size="lg"
               disabled={cancel.isPending}
               onClick={() =>
                 cancel.mutate({
@@ -270,15 +302,16 @@ function ReportDetail({
                 })
               }
             >
-              <Square size={13} />
+              <Square data-icon="inline-start" />
               {cancel.isPending ? "Cancelling…" : "Cancel job"}
-            </button>
+            </Button>
           </div>
         ) : null}
         {report.error ? <ErrorNotice error={new Error(report.error)} /> : null}
         {report.content ? (
           <Markdown>{report.content}</Markdown>
         ) : query.isSuccess &&
+          detailIsCurrent &&
           detail &&
           (detail.content === null || detail.content === "") &&
           !isActive(report.status) &&
@@ -299,8 +332,9 @@ function ReportDetail({
           <>
             <Feedback type="report" id={report.id} rating={report.feedback} />
             <div className="studio-report-improve">
-              <button
-                className="button"
+              <Button
+                variant="outline"
+                size="lg"
                 disabled={improve.isPending || Boolean(improvement)}
                 onClick={() =>
                   improve.mutate(
@@ -313,12 +347,12 @@ function ReportDetail({
                 }
               >
                 {improve.isPending ? (
-                  <LoaderCircle size={15} className="studio-spin" />
+                  <Spinner aria-hidden="true" data-icon="inline-start" />
                 ) : (
-                  <WandSparkles size={15} />
+                  <WandSparkles data-icon="inline-start" />
                 )}
                 {improvement ? "Improvement job saved" : "Propose improvements"}
-              </button>
+              </Button>
               <span className="studio-small muted">
                 Proposals need your review in Workflow.
               </span>
@@ -362,25 +396,26 @@ function SavedReports({
       {reports.items.length ? (
         <div className="studio-report-list">
           {reports.items.map((report) => (
-            <button
+            <Button
+              variant="ghost"
               type="button"
               key={report.id}
               onClick={() => onSelect(report.id)}
-              className={`studio-report-list-item ${selectedId === report.id ? "is-selected" : ""}`}
+              className="studio-report-list-item"
               aria-pressed={selectedId === report.id}
             >
-              <div className="studio-report-list-icon">
+              <span className="studio-report-list-icon">
                 <FileText size={17} />
-              </div>
-              <div className="studio-report-list-text">
+              </span>
+              <span className="studio-report-list-text">
                 <strong>{report.title}</strong>
                 <span>
                   <ScopeLabel scope={report.scope} /> ·{" "}
                   {formatTime(report.created)}
                 </span>
-              </div>
+              </span>
               <StatusBadge status={report.status} />
-            </button>
+            </Button>
           ))}
         </div>
       ) : (
@@ -446,7 +481,7 @@ export function ReportsPage() {
                 />
               ) : (
                 <section className="panel studio-report-placeholder">
-                  <FileText size={28} />
+                  <Mascot pose="glasses" size={96} />
                   <h2>Read a saved report</h2>
                   <p>
                     Select a report to inspect its findings, coverage, and

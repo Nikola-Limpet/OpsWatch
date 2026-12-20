@@ -71,6 +71,10 @@ export interface Repair {
   incident: string;
   status: string;
   summary?: string;
+  error?: string | null;
+  blocked_phase?: string | null;
+  failed_check?: string | null;
+  superseded_by?: string | null;
   pr_url?: string | null;
   updated: number;
   target?: string;

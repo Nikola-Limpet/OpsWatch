@@ -31,7 +31,7 @@ def frontend_asset(assets: Path, name: str) -> Response:
         path = assets / name
     elif name == WEB_NOTICES:
         path = assets / "web" / "assets" / name
-    elif ASSET_PATH.fullmatch(name) and Path(name).suffix in {".js", ".css", ".woff2"}:
+    elif ASSET_PATH.fullmatch(name) and Path(name).suffix in {".js", ".css", ".woff2", ".svg", ".webp"}:
         directory = (assets / "web" / "assets").resolve()
         path = (directory / name).resolve()
         if not path.is_relative_to(directory):

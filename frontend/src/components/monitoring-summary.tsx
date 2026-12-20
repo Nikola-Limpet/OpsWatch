@@ -1,0 +1,225 @@
+import { Link } from '@tanstack/react-router';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CircleHelp,
+  ShieldCheck,
+} from 'lucide-react';
+import { Mascot } from '../brand';
+import { age, jobPresentation, number } from '../components';
+import type { Service, Snapshot } from '../types';
+import { Alert, AlertDescription } from './ui/alert';
+import { Badge } from './ui/badge';
+import { Button } from './ui/button';
+
+export function healthFor(data: Snapshot, failed: boolean) {
+  const fresh = !failed && data.monitor.status === 'running';
+  const gaps = new Set(
+    data.incidents
+      .filter((item) => item.status === 'open' && item.kind === 'monitoring')
+      .map((item) => item.target),
+  );
+  const investigations = data.investigations ?? [];
+  return {
+    fresh,
+    healthy: fresh ? data.summary.healthy : 0,
+    attention: fresh ? data.summary.attention : 0,
+    unknown: fresh ? data.summary.unknown : data.summary.total,
+    gaps,
+    active:
+      data.repairs.filter((job) => jobPresentation(job).active).length +
+      investigations.filter((job) => ['queued', 'running'].includes(job.status))
+        .length,
+    review: data.repairs.filter((job) => job.status === 'pr_open').length,
+    blocked:
+      data.repairs.filter((job) =>
+        ['blocked', 'interrupted'].includes(job.status),
+      ).length +
+      investigations.filter((job) =>
+        ['failed', 'interrupted'].includes(job.status),
+      ).length,
+    worker: fresh ? data.repair_worker?.status || 'unverified' : 'unverified',
+  };
+}
+
+type Summary = ReturnType<typeof healthFor>;
+
+export function orderedServices(services: Service[]) {
+  const priority: Record<string, number> = {
+    critical: 0,
+    warning: 1,
+    unknown: 2,
+    stale: 2,
+    healthy: 3,
+  };
+  return [...services].sort(
+    (a, b) => (priority[a.status] ?? 4) - (priority[b.status] ?? 4),
+  );
+}
+
+export function HealthStrip({
+  data,
+  health,
+  showServices,
+}: {
+  data: Snapshot;
+  health: Summary;
+  showServices: boolean;
+}) {
+  const { fresh, worker, gaps } = health;
+  const heartbeat = data.repair_worker?.last_cycle;
+  const firstGap =
+    gaps.size === 1 ? data.services.find((s) => gaps.has(s.id)) : undefined;
+  const workerLabel =
+    worker === 'running'
+      ? 'Online'
+      : worker === 'stale'
+        ? 'Heartbeat stale'
+        : worker === 'not_started'
+          ? 'Not started'
+          : 'Unverified';
+  const visible = showServices
+    ? orderedServices(data.services).slice(0, 6)
+    : [];
+  const remaining = data.services.length - visible.length;
+  return (
+    <section className="health-strip panel" aria-label="Monitoring summary">
+      <div className="health-grid">
+        <div className="health-item">
+          <h2>
+            <span className="health-qualifier">Observed </span>health
+          </h2>
+          <div className="health-values">
+            <span>
+              <span className="dot healthy" />
+              {number(health.healthy)} healthy
+            </span>
+            <span>
+              <span className="dot critical" />
+              {number(health.attention)}{' '}
+              {health.attention === 1 ? 'needs' : 'need'} attention
+            </span>
+            <span>
+              <span className="dot warning" />
+              {number(health.unknown)} unverified
+            </span>
+          </div>
+        </div>
+        <div className="health-item">
+          <h2>Coverage</h2>
+          <div className="health-values">
+            {!fresh ? (
+              <span>
+                <CircleHelp size={14} aria-hidden="true" />
+                Current coverage unverified
+              </span>
+            ) : gaps.size ? (
+              <span>
+                <span className="dot warning" />
+                {number(gaps.size)}{' '}
+                {gaps.size === 1 ? 'collection gap' : 'collection gaps'}
+                {firstGap ? ' · ' + firstGap.name : ''}
+              </span>
+            ) : (
+              <span>
+                <ShieldCheck size={14} aria-hidden="true" />
+                No collection errors recorded
+              </span>
+            )}
+          </div>
+        </div>
+        <Link to="/agents" className="health-item worker">
+          <div>
+            <h2>
+              <span className="health-qualifier">Repair </span>worker
+            </h2>
+            <div className="health-values">
+              <span>
+                <span
+                  className={
+                    worker === 'running' ? 'dot healthy' : 'dot warning'
+                  }
+                />
+                {workerLabel}
+              </span>
+              {heartbeat ? <span>Heartbeat {age(heartbeat)}</span> : null}
+              {health.active > 0 ? <span>{health.active} active</span> : null}
+              {health.review > 0 ? (
+                <span>{health.review} to review</span>
+              ) : null}
+              {health.blocked > 0 ? (
+                <span>{health.blocked} blocked</span>
+              ) : null}
+            </div>
+          </div>
+          <Mascot
+            pose={
+              worker === 'running'
+                ? 'welcome'
+                : worker === 'stale'
+                  ? 'warning'
+                  : 'disconnected'
+            }
+            size={40}
+          />
+        </Link>
+      </div>
+      {visible.length ? (
+        <div className="service-strip">
+          <h2>Services</h2>
+          {visible.map((service) => {
+            const status = fresh ? service.status : 'unknown';
+            return (
+              <Badge key={service.id} variant="outline" data-health={status}>
+                <span className={`dot ${status}`} />
+                <strong>{service.name}</strong>
+                <span>{status === 'unknown' ? 'unverified' : status}</span>
+              </Badge>
+            );
+          })}
+          <Link to="/projects" className="text-link">
+            {remaining > 0 ? (
+              <span className="more-services">+{number(remaining)} more</span>
+            ) : null}
+            <span className={remaining > 0 ? 'all-services' : undefined}>
+              All services
+            </span>
+            <ArrowRight size={13} aria-hidden="true" />
+          </Link>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function HealthNotice({
+  data,
+  failed,
+}: {
+  data: Snapshot;
+  failed: boolean;
+}) {
+  const message = failed
+    ? 'Connection lost. Showing the last received snapshot. Current service health is unverified.'
+    : data.monitor.status === 'not_started'
+      ? 'Waiting for monitor data. Run opswatch run to start collecting checks.'
+      : data.monitor.status !== 'running'
+        ? 'Monitor readings are stale. Check the local monitor before relying on these results.'
+        : !data.summary.total
+          ? 'Enable services in Projects to begin monitoring.'
+          : null;
+  if (!message) return null;
+  return (
+    <Alert role="status" className="health-notice">
+      <AlertTriangle aria-hidden="true" />
+      <AlertDescription>
+        {message}
+        {!failed && data.monitor.status === 'running' ? (
+          <Button variant="outline" asChild>
+            <Link to="/projects">Projects</Link>
+          </Button>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  );
+}

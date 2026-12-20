@@ -273,6 +273,7 @@ describe('incident evidence and recorded queries', () => {
       },
     };
     mount(<IncidentsPage />, data);
+    await user.click(screen.getByRole('radio', { name: 'History' }));
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Filter incident status' }),
       'resolved',
@@ -311,7 +312,7 @@ describe('incident evidence and recorded queries', () => {
       },
     ];
     mount(<IncidentsPage />, data);
-    await user.click(screen.getByRole('button', { name: /Agent active/ }));
+    await user.click(screen.getByRole('radio', { name: /Agent active/ }));
     expect(
       screen.getByRole('button', { name: 'View Store API incident OW-0001' }),
     ).toBeVisible();
@@ -439,7 +440,7 @@ describe('incident evidence and recorded queries', () => {
       'review',
     );
     expect(
-      screen.getByRole('link', { name: 'Review draft PR' }),
+      screen.getByRole('link', { name: 'Review PR' }),
     ).toHaveAttribute('href', 'https://github.com/example/store/pull/9');
     expect(
       screen.getByRole('link', { name: 'Inspect incident' }),
@@ -449,7 +450,72 @@ describe('incident evidence and recorded queries', () => {
       'active',
     );
     expect(
-      screen.queryByRole('link', { name: 'Review draft PR' }),
+      screen.queryByRole('link', { name: 'Review PR' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows why validation blocked a fix while preserving the agent summary', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.repairs = [{
+      id: 'RF-0009', incident: 'OW-0001', status: 'blocked',
+      updated: 1_793_000_000, summary: 'Fixed relative logo URLs.',
+      blocked_phase: 'validating', failed_check: 'bun run test --run',
+      error: '52 tests failed across eight files.',
+    }];
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('Fixed relative logo URLs.')).toBeVisible();
+    expect(screen.getByText('Validation failed')).toBeVisible();
+    expect(screen.getByText('bun run test --run')).toBeVisible();
+    await user.click(screen.getByText('View failure details'));
+    expect(screen.getByText('52 tests failed across eight files.')).toBeVisible();
+    const progress = screen.getByRole('list', { name: 'Repair progress' });
+    expect(within(progress).getByText('Validate').closest('li')).toHaveAttribute('aria-current', 'step');
+    expect(screen.queryByRole('link', { name: 'Review PR' })).not.toBeInTheDocument();
+  });
+
+  it('shows merged repairs as finished and removes them from the review queue', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.repairs = [{
+      id: 'RF-0009', incident: 'OW-0001', status: 'merged', updated: 1_793_000_000,
+      pr_url: 'https://github.com/example/store/pull/214',
+    }];
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('PR merged')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'completed');
+    expect(screen.getByText('RF-0009')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'review');
+    expect(screen.queryByText('RF-0009')).not.toBeInTheDocument();
+  });
+
+  it('shows covered attempts as linked PRs instead of blocked work', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.repairs = [{
+      id: 'RF-0006', incident: 'OW-0001', status: 'superseded', updated: 1_793_000_000,
+      superseded_by: 'RF-0009', summary: 'Original attempt stopped at validation.',
+      error: 'Previous test failure', pr_url: 'https://github.com/example/store/pull/214',
+    }];
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('Covered by PR')).toBeVisible();
+    expect(screen.getByText(/Covered by RF-0009/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Review PR' })).toHaveAttribute('href', data.repairs[0].pr_url);
+    await user.selectOptions(screen.getByLabelText('Filter agent work'), 'blocked');
+    expect(screen.queryByText('RF-0006')).not.toBeInTheDocument();
+  });
+
+  it('links a covered incident to the PR without offering another repair', () => {
+    const data = snapshotFixture();
+    data.repairs = [{
+      id: 'RF-0006', incident: 'OW-0001', status: 'superseded', updated: 1_793_000_000,
+      superseded_by: 'RF-0009', summary: 'Original validation failed.',
+      pr_url: 'https://github.com/example/store/pull/214',
+    }];
+    mount(<IncidentsPage />, data);
+    const detail = screen.getByRole('complementary', { name: 'Selected incident' });
+    expect(within(detail).getByText(/Covered by RF-0009/)).toBeVisible();
+    expect(within(detail).getByRole('link', { name: 'Review PR' })).toHaveAttribute('href', data.repairs[0].pr_url);
+    expect(within(detail).queryByRole('button', { name: /Start fix|Retry fix/ })).not.toBeInTheDocument();
   });
 });

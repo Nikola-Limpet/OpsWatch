@@ -27,6 +27,15 @@ Repairs do **not** merge, deploy, or run production migrations. Automatic diagno
 
 Use the [incident response guide](docs/configuration.md) to check coverage, choose when to start a repair, and verify the result in production.
 
+## Dashboard
+
+The incident queue keeps the original evidence, service status and next actions
+in view. A collection gap is shown separately from a confirmed failure. The
+[dark overview](assets/readme/overview-dark.png) and [mobile incident view](assets/readme/incident-mobile.png)
+show the same workflow at different screen sizes. All screenshots use fictional data.
+
+![OpsWatch incident queue with a checkout outage selected and a separate billing collection gap](assets/readme/incidents.png)
+
 ## How it fits together
 
 | Component | Responsibility |
@@ -298,14 +307,16 @@ Tests use temporary data and isolated fixtures. PostgreSQL relay integration tes
 | Path | Contents |
 | --- | --- |
 | `src/opswatch/` | Monitoring, incidents, notifications, agents, and repairs |
-| `frontend/` | React, TypeScript, TanStack, assistant-ui, and frontend behavior tests |
+| `frontend/` | React, TypeScript, shadcn/ui, TanStack, assistant-ui, and frontend behavior tests |
 | `src/opswatch/dashboard_assets/` | Compiled React application and bundled fonts |
 | `src/opswatch/studio.py` | Durable conversations, evidence, reports, problems, preferences, and worker |
 | `api/` | Vercel dashboard entrypoint |
 | `scripts/` | Cloud bundle builder, event sender, firewall helper, and Hermes integration |
 | `tests/` | Monitoring, repair, cloud, privacy, and UI behavior coverage |
 
-The bundled Geist fonts retain their [original license](src/opswatch/dashboard_assets/FONT-LICENSE.txt).
+The dashboard serves DM Sans and Geist Mono locally. See the [interface guide](DESIGN.md)
+for the theme and incident workflow. The [bundled notices](src/opswatch/dashboard_assets/web/assets/THIRD-PARTY-LICENSES.txt)
+include font and component licenses. Geist retains its [original license](src/opswatch/dashboard_assets/FONT-LICENSE.txt).
 
 ## Practical limits
 

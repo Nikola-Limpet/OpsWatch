@@ -2,7 +2,17 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App, createAppRouter, redirectLegacyHash } from './App';
+import './theme.css';
 import './styles.css';
+
+try {
+  document.documentElement.classList.toggle(
+    'dark',
+    localStorage.getItem('opswatch-theme') === 'dark',
+  );
+} catch {
+  // Render the light preset when the browser blocks storage.
+}
 
 redirectLegacyHash();
 const client = new QueryClient({

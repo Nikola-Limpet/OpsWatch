@@ -1,3 +1,4 @@
+import { Button } from '@/components/ui/button';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
 import { Badge, Empty, number, timestamp } from '../../components';
@@ -10,7 +11,7 @@ export function QueriesPage() {
     <section className="panel">
       <div className="panel-header">
         <div>
-          <h2>Database queries</h2>
+          <h2>Query observations</h2>
           <p>
             Recorded interval averages. Viewing this page does not execute SQL.
           </p>
@@ -27,9 +28,11 @@ export function QueriesPage() {
               status={
                 isError || query.stale || data.monitor.status !== 'running'
                   ? 'stale'
-                  : query.healthy
-                    ? 'healthy'
-                    : 'warning'
+                  : query.healthy == null
+                    ? 'unknown'
+                    : query.healthy
+                      ? 'healthy'
+                      : 'warning'
               }
             />
           </div>
@@ -45,11 +48,9 @@ export function QueriesPage() {
             <span>
               Calls{' '}
               <strong>
-                {number(
-                  typeof query.evidence.interval_calls === 'number'
-                    ? query.evidence.interval_calls
-                    : 0,
-                )}
+                {typeof query.evidence.interval_calls === 'number'
+                  ? number(query.evidence.interval_calls)
+                  : 'No sample'}
               </strong>
             </span>
             <span>Recorded {timestamp(query.checked, data.timezone)}</span>
@@ -75,12 +76,13 @@ export function QueriesPage() {
       ) : null}
       {data.queries.length > limit ? (
         <div className="load-more">
-          <button
-            className="button"
+          <Button
+            variant="outline"
+            size="lg"
             onClick={() => setLimit((value) => value + 20)}
           >
             Show more queries
-          </button>
+          </Button>
           <span>
             {Math.min(limit, data.queries.length)} of {data.queries.length}{' '}
             recorded samples shown

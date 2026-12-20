@@ -1,54 +1,83 @@
 # OpsWatch interface
 
-The dashboard follows the Vercel dark dashboard reference supplied by the owner.
-Use the [Geist design system](https://vercel.com/geist/introduction) as the visual
-authority for colors, typography, spacing, controls, and component states.
+OpsWatch is a personal monitoring and repair dashboard. An operator should be able
+to see what needs attention, inspect the original evidence, and choose an action
+without losing the incident queue.
 
-The operator should be able to scan service health, find an incident, inspect its
-evidence, and start a repair. The implementation uses recorded monitoring data only.
-A compact health strip separates recorded service health, collection failures, and
-actual agent/worker status. Incident selection opens an adjacent evidence workspace
-on desktop, with an explicit back action on narrow screens. Starting a fix is an
-explicit action in incident details, followed by job progress and a draft PR link.
-Agent work has a persistent navigation destination for active jobs and recorded outcomes.
-The Projects view groups related services and keeps disabled services available for
-restoration. A project action names its scope; per-service controls apply to one row.
-Monitored and Inactive tabs keep paused inventory out of daily monitoring. Compact
-project groups, search, filters, pagination, and service details keep the list manageable.
+## Theme and components
 
-Agent Studio uses adjacent session, conversation, and context panels on wide screens
-and stacks them on smaller screens. Show pending, failed, interrupted, and cancelled
-jobs explicitly. Evidence sources, coverage gaps, preference revisions, and the pinned
-pstack source should remain inspectable without crowding the conversation. Reports
-are saved documents; improvement results are proposals the owner reviews in Workflow.
+The React interface uses shadcn/ui with the [Mira preset](https://ui.shadcn.com/create?preset=b50wJmoGe).
+Use the same compact left navigation across all eight routes. On the Incidents
+page, show the searchable queue beside the selected incident's evidence on
+wide screens. Keep the measured health, collection coverage and repair worker
+status visible above the queue.
 
-- Use neutral black/graphite surfaces, near-black panels, and thin gray borders.
-  Hover states use gray. Reserve green, amber, and red for service states; blue
-  identifies the selected destination, primary action, links, and keyboard focus.
-- Use locally served variable Geist Sans for UI text and Geist Mono for evidence,
-  SQL, commands, and incident IDs. Use 30px page headings, 23px incident headings,
-  16px section headings, and a compact 12–14px interface scale. Keep evidence legible
-  and preserve full text through wrapping, scrolling, or disclosure.
-- Use a 4px spacing base, 8px panel radii, and 6px control radii. Buttons use 40px
-  height, with 32px compact controls where space is limited. Keep dense tables
-  aligned and use tabular figures for measurements.
-- Use outlined monochrome icons, restrained borders, and flat panels. Avoid colored
-  gradients, decorative shadows, and artificial monitoring charts.
-- Apply the same tokens to navigation, forms, tables, badges, dialogs, code blocks,
-  empty states, and errors. All status colors also have text labels.
-- On narrow screens, move navigation above the content, stack health information,
-  and scroll wide tables inside their own containers. Below 1050px the incident
-  workspace shows the list or the selected detail, with an explicit return button.
-  Keep keyboard focus
-  visible and text contrast at least 4.5:1.
+- Use the preset's zinc surfaces, purple actions, subtle menus, Lucide icons, and
+  0.625rem base radius. Keep selection quiet and reserve solid purple for the main action.
+- Serve variable DM Sans locally. Use Geist Mono for incident IDs, SQL, commands,
+  and evidence. Align numeric measurements with tabular figures.
+- Light is the first-visit theme. The header switch stores only the chosen light
+  or dark appearance in `opswatch-theme`. Both modes use the same layout.
+- Use semantic status colors with text. Green means healthy or recovered, amber
+  means a warning or unverified signal, and red marks a critical incident.
+  Use threshold colors consistently in tables and charts. Each response bar is
+  a recorded sample. The dashboard does not infer uptime or historical trends.
+- Preserve the blue open-ring symbol with its mint signal dash in navigation,
+  the footer, assistant messages, and the favicon. Kip's poses accompany agent,
+  waiting, and report states. Service health always comes from a measurement.
+  The shared artwork lives in `frontend/src/assets/brand` and `frontend/src/brand.tsx`.
 
-Do not group failures across unknown or different provider accounts. Keep every open
-incident reachable, even when the most recent 200 resolved records exclude it. Distinguish
-failure evidence from recovery observations and make missing historical evidence explicit.
-Worker readiness comes from its heartbeat, never from a decorative status label.
+Preset variables and Tailwind sources live in `frontend/src/theme.css`. Use the
+registry components in `frontend/src/components/ui`, shared semantic colors and
+navigation in `frontend/src/styles.css`, and page layouts in
+`frontend/src/monitoring.css` and `frontend/src/studio.css`.
 
-Sources: [colors](https://vercel.com/geist/colors),
-[typography](https://vercel.com/geist/typography), and
-[buttons](https://vercel.com/geist/button). Exact application tokens live in
-`frontend/src/styles.css` and `frontend/src/studio.css`. React and TanStack own the
-interface; FastAPI serves the compiled application and protected same-origin API.
+To reapply the preset from `frontend/`, run the following command and review the
+resulting diff. Preserve the explicit Tailwind sources and keep the npm lockfile
+in sync with CI.
+
+```sh
+bunx --bun shadcn@latest apply --preset b50wJmoGe
+```
+
+## Monitoring and repair
+
+- Keep observed health, collection coverage, and the repair worker's heartbeat
+  distinct. Mark unavailable readings as unverified. A collection gap alone
+  does not establish an outage. A stale snapshot cannot authorize a new fix.
+- Keep every open incident reachable, even when the most recent 200 resolved
+  records exclude it. Group collection errors only when the provider, known
+  account, and error match. Preserve individual service evidence within a group.
+- Keep Open, Agent active, History, and search above the queue. Support direct
+  links such as `/incidents?ref=OW-1042`. Distinguish original failure evidence
+  from recovery observations. Explain missing evidence explicitly.
+- Keep Investigate and Start fix visible as the evidence scrolls. A repair
+  requires a fresh snapshot, a valid mapping, and failure evidence. Prevent
+  overlapping requests for the same incident. Agent work shows recorded job
+  progress, outcomes, and review links. A validated fix opens a draft pull request.
+  Starting a fix never merges or deploys it.
+- In Projects, keep the Monitored and Inactive tabs, search, filters, pagination,
+  and service details. State the scope of project actions. Per-service controls
+  affect one row. Paused services remain available for restoration.
+
+## Agent Studio
+
+Use adjacent session, conversation, and application context panels on wide screens.
+Keep the selected scope, evidence sources, coverage gaps, preference revision, and
+pinned pstack source inspectable. Distinguish an empty source from a missing count.
+Show pending, failed, interrupted, and cancelled work explicitly. Reports are saved
+documents. Improvement runs produce proposals for the owner to review in Workflow.
+
+## Interaction and verification
+
+At widths below 1080px show the incident queue or the detail with a clear return
+action. Restore the search, focus, and queue position on return. At widths below
+760px provide a keyboard-accessible menu, stack monitoring facts, and keep wide
+tables and logs within their own scroll areas. Preserve full evidence, keyboard
+focus indicators, touch targets, reduced motion, and 4.5:1 text contrast.
+
+TanStack manages navigation and server state. FastAPI injects the CSRF token and
+serves the compiled application. Keep fonts, illustrations, and styles local.
+Exercise light and dark modes with fresh, stale, empty, and long evidence. Run the
+frontend tests and build before the backend suite so local and cloud packaging
+tests check the same assets.

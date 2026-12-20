@@ -1,6 +1,21 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import {
+  Avatar as ServiceAvatar,
+  AvatarFallback,
+  AvatarImage,
+} from '@/components/ui/avatar';
+import { Badge as StatusBadge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Empty as EmptyState,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  EmptyDescription,
+} from '@/components/ui/empty';
+import { useEffect, useId, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { ExternalLink, X } from 'lucide-react';
+import { Mascot, type MascotPose } from './brand';
 import type { Health, Incident, Repair, Service, Snapshot } from './types';
 
 export function number(value: number, digits = 0) {
@@ -36,7 +51,7 @@ const labels: Record<Health, string> = {
   healthy: 'Healthy',
   warning: 'Warning',
   critical: 'Critical',
-  unknown: 'Unknown',
+  unknown: 'Unverified',
   stale: 'Stale',
   resolved: 'Recovered',
   quiet: 'Quiet',
@@ -46,24 +61,36 @@ export function Badge({ status, label }: { status?: string; label?: string }) {
   const known =
     status && Object.hasOwn(labels, status) ? (status as Health) : 'unknown';
   return (
-    <span className={`badge ${known}`}>
-      <span className={`dot ${known}`} />
+    <StatusBadge
+      variant="outline"
+      data-status={known === 'unknown' && !label ? 'unverified' : known}
+    >
+      <span className="dot" aria-hidden="true" />
       {label || labels[known]}
-    </span>
+    </StatusBadge>
   );
 }
 export function Empty({
   title,
   children,
+  mascot,
 }: {
   title: string;
   children: ReactNode;
+  mascot?: MascotPose;
 }) {
   return (
-    <div className="empty">
-      <strong>{title}</strong>
-      <p>{children}</p>
-    </div>
+    <EmptyState>
+      <EmptyHeader>
+        {mascot ? (
+          <EmptyMedia>
+            <Mascot pose={mascot} size={88} />
+          </EmptyMedia>
+        ) : null}
+        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyDescription>{children}</EmptyDescription>
+      </EmptyHeader>
+    </EmptyState>
   );
 }
 export function safeURL(value?: string | null) {
@@ -81,45 +108,42 @@ export function safeURL(value?: string | null) {
 export function External({
   href,
   children,
-  className = 'button button-compact',
+  primary = false,
 }: {
   href?: string | null;
   children: ReactNode;
-  className?: string;
+  primary?: boolean;
 }) {
   const safe = safeURL(href);
   return safe ? (
-    <a
-      className={className}
-      href={safe}
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      {children}
-      <ExternalLink size={13} aria-hidden="true" />
-    </a>
+    <Button asChild variant={primary ? 'default' : 'outline'}>
+      <a href={safe} target="_blank" rel="noopener noreferrer">
+        {children}
+        <ExternalLink data-icon="inline-end" aria-hidden="true" />
+      </a>
+    </Button>
   ) : null;
 }
 export function Avatar({ service }: { service: Service }) {
-  const [failed, setFailed] = useState(false);
-  const local =
-    service.favicon?.startsWith('/favicons/') &&
-    !service.favicon.startsWith('//');
+  const local = service.favicon?.startsWith('/favicons/');
   return (
-    <span className="service-icon" aria-hidden="true">
-      <span>{service.name.slice(0, 2).toUpperCase()}</span>
-      {local && !failed ? (
-        <img
+    <ServiceAvatar aria-hidden="true">
+      {local ? (
+        <AvatarImage
           src={service.favicon || undefined}
           alt=""
-          loading="lazy"
           decoding="async"
-          onError={() => setFailed(true)}
         />
       ) : null}
-    </span>
+      <AvatarFallback>{service.name.slice(0, 2).toUpperCase()}</AvatarFallback>
+    </ServiceAvatar>
   );
 }
+export function serviceHealth(service: Service, fresh: boolean): Health {
+  if (service.enabled === false) return 'disabled';
+  return fresh ? service.status : 'stale';
+}
+
 export function incidentState(item: Incident): Health {
   return item.status === 'resolved'
     ? ['application error', 'security'].includes(item.kind)
@@ -133,26 +157,38 @@ export function jobPresentation(job?: Repair) {
     preparing: ['Preparing workspace', 'unknown', 0, true],
     coding: ['Investigating & fixing', 'unknown', 1, true],
     validating: ['Running checks', 'unknown', 2, true],
-    publishing: ['Preparing draft PR', 'unknown', 2, true],
-    pr_open: ['Draft PR ready', 'healthy', 3, false],
+    publishing: ['Preparing PR', 'unknown', 2, true],
+    pr_open: ['PR ready', 'healthy', 3, false],
+    merged: ['PR merged', 'healthy', 4, false],
+    superseded: ['Covered by PR', 'healthy', 3, false],
     blocked: ['Fix blocked', 'warning', -1, false],
     interrupted: ['Needs manual review', 'warning', -1, false],
     cancelled: ['Cancelled', 'unknown', -1, false],
     cancel_requested: ['Stopping fix', 'warning', -1, true],
   };
-  const [label, tone, phase, active] = states[job?.status || ''] || [
+  let [label, tone, phase, active] = states[job?.status || ''] || [
     'Unknown status',
     'unknown',
     -1,
     false,
   ];
+  if (job?.status === 'blocked' && job.blocked_phase) {
+    const blocked = states[job.blocked_phase];
+    if (blocked) phase = blocked[2];
+    label =
+      job.blocked_phase === 'validating'
+        ? 'Validation failed'
+        : job.blocked_phase === 'coding'
+          ? 'Investigation blocked'
+          : 'Workspace setup failed';
+  }
   return { label, tone, phase, active };
 }
 export function RepairProgress({ job }: { job: Repair }) {
   const status = jobPresentation(job);
   return (
     <ol className="repair-progress" aria-label="Repair progress">
-      {['Workspace', 'Investigate & fix', 'Validate', 'Draft PR'].map(
+      {['Workspace', 'Investigate & fix', 'Validate', 'Pull request'].map(
         (label, index) => (
           <li
             key={label}
@@ -210,15 +246,16 @@ export function Dialog({
       }}
     >
       <div className="dialog-top">
-        <span className="eyebrow">RECORDED EVIDENCE</span>
-        <button
+        <span className="eyebrow">Recorded evidence</span>
+        <Button
           ref={close}
-          className="icon-button"
+          variant="ghost"
+          size="icon-lg"
           onClick={onClose}
           aria-label="Close details"
         >
-          <X size={19} />
-        </button>
+          <X aria-hidden="true" />
+        </Button>
       </div>
       <h2 id={id} className="dialog-title">
         {title}
@@ -230,10 +267,12 @@ export function Dialog({
 export function ServiceEvidence({
   service,
   snapshot,
+  failed = false,
   onClose,
 }: {
   service: Service;
   snapshot: Snapshot;
+  failed?: boolean;
   onClose(): void;
 }) {
   const incidents = snapshot.incidents.filter(
@@ -242,7 +281,12 @@ export function ServiceEvidence({
   return (
     <Dialog title={service.name} onClose={onClose}>
       <div className="evidence-service-heading">
-        <Badge status={service.status} />
+        <Badge
+          status={serviceHealth(
+            service,
+            !failed && snapshot.monitor.status === 'running',
+          )}
+        />
         <p className="muted">
           {service.provider} · {service.environment} · Last checked{' '}
           {timestamp(service.checked, snapshot.timezone)}
@@ -258,8 +302,7 @@ export function ServiceEvidence({
               className="evidence-incident-link"
               href={`/incidents?ref=${encodeURIComponent(item.ref)}`}
             >
-              <span className="mono">{item.ref}</span>{' '}
-              {item.title}
+              <span className="mono">{item.ref}</span> {item.title}
               <ExternalLink size={14} />
             </a>
           ))}
@@ -276,7 +319,7 @@ export function ServiceEvidence({
               <h3>{check.title}</h3>
               <Badge
                 status={
-                  check.stale || snapshot.monitor.status !== 'running'
+                  failed || check.stale || snapshot.monitor.status !== 'running'
                     ? 'stale'
                     : check.healthy === null
                       ? 'unknown'

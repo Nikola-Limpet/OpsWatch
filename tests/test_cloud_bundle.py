@@ -1,6 +1,10 @@
 import importlib.util
 import json
+import re
+import shutil
 from pathlib import Path
+
+from opswatch.web_assets import frontend_asset, frontend_page
 
 
 def test_vercel_static_output_exists_without_bypassing_fastapi_csrf_html():
@@ -44,6 +48,11 @@ def test_cloud_bundle_contains_only_public_sources_and_assets(tmp_path):
     (assets / "web" / "assets" / "app.js").write_text("public compiled React")
     (assets / "web" / "assets" / "THIRD-PARTY-LICENSES.txt").write_text("MIT notices")
     (assets / "web" / "assets" / "chunks" / "chat-123.js").write_text("public lazy chat")
+    brand_files = ("opswatch-symbol-123.svg", "kip-waiting-123.webp", "dm-sans-123.woff2")
+    for name in brand_files:
+        (assets / "web" / "assets" / name).write_text("public brand asset")
+    (assets / "web" / "private.svg").write_text("PRIVATE-CREDENTIAL-MUST-NOT-UPLOAD")
+    (assets / "web" / "assets" / "symlink.webp").symlink_to(assets / "web" / "private.svg")
     (assets / "web" / "assets" / "private.map").write_text("PRIVATE-CREDENTIAL-MUST-NOT-UPLOAD")
     (assets / "web" / "secret.json").write_text("PRIVATE-CREDENTIAL-MUST-NOT-UPLOAD")
     for path in (tmp_path / ".env", tmp_path / "config.local.yaml", source / "private_credentials.json"):
@@ -55,12 +64,40 @@ def test_cloud_bundle_contains_only_public_sources_and_assets(tmp_path):
     assert (stage / "opswatch" / "dashboard_assets" / "web" / "assets" / "app.js").exists()
     assert (stage / "opswatch" / "dashboard_assets" / "web" / "assets" / "THIRD-PARTY-LICENSES.txt").exists()
     assert (stage / "opswatch" / "dashboard_assets" / "web" / "assets" / "chunks" / "chat-123.js").exists()
+    for name in brand_files:
+        assert (stage / "opswatch" / "dashboard_assets" / "web" / "assets" / name).is_file()
     assert not any(
         "PRIVATE-CREDENTIAL-MUST-NOT-UPLOAD" in path.read_text()
         for path in stage.rglob("*")
         if path.is_file()
     )
     assert not (stage / ".env").exists() and not (stage / "config.local.yaml").exists()
+
+
+def test_production_bundle_serves_themes_fonts_and_brand_with_injected_csrf():
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "build-cloud-dashboard.py"
+    spec = importlib.util.spec_from_file_location("cloud_bundle_assets", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    stage = module.build(root)
+    try:
+        assets = stage / "opswatch" / "dashboard_assets"
+        web = assets / "web" / "assets"
+        html = frontend_page(assets, "test-csrf").body.decode()
+        assert 'name="opswatch-csrf" content="test-csrf"' in html
+        assert "__OPSWATCH_CSRF__" not in html
+        text = html + "".join(path.read_text() for path in web.iterdir() if path.suffix in {".js", ".css"})
+        names = set(re.findall(r"/assets/([\w.-]+\.(?:js|css|woff2|svg|webp))", text))
+        assert {"app.js", "app.css", "geist-mono.woff2"} <= names
+        assert any(name.startswith("dm-sans-") for name in names)
+        assert any(name.startswith("opswatch-symbol-") for name in names)
+        assert any(name.startswith("kip-") for name in names)
+        for name in names:
+            assert frontend_asset(assets, name).status_code == 200, name
+        assert "The DM Sans Project Authors" in (web / "THIRD-PARTY-LICENSES.txt").read_text()
+    finally:
+        shutil.rmtree(stage)
 
 
 def test_entrypoint_exports_only_the_instantiated_asgi_app(tmp_path, monkeypatch):
@@ -89,6 +126,4 @@ def test_entrypoint_exports_only_the_instantiated_asgi_app(tmp_path, monkeypatch
         assert isinstance(entry["app"], Starlette)
         assert "application" not in entry
     finally:
-        import shutil
-
         shutil.rmtree(stage)

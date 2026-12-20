@@ -29,6 +29,7 @@ ACTION_FIELDS = {
     "problem_update": {"problem_id", "status", "notes", "revision"},
     "feedback": {"subject_type", "subject_id", "rating", "comment"},
     "job_cancel": {"job_id"},
+    "job_retry": {"job_id"},
 }
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\Z")
 
@@ -106,6 +107,7 @@ def validate_action(action: str, payload: dict) -> dict:
         "problem_update": {"problem_id"},
         "feedback": {"subject_type", "subject_id", "rating"},
         "job_cancel": {"job_id"},
+        "job_retry": {"job_id"},
     }.get(action, set())
     if not required <= result.keys():
         raise ValueError("The action is missing required fields.")

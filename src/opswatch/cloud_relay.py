@@ -188,6 +188,14 @@ async def read_json(request, limit=LIMIT, *, compressed=False, allow_empty=False
         raise RelayError(400, "Supply a valid JSON document.") from error
 
 
+def _mark_studio_stale(studio):
+    studio.setdefault("worker", {})["status"] = "stale"
+    context = studio.setdefault("context", {})
+    context["stale"] = True
+    if isinstance(context.get("monitor"), dict):
+        context["monitor"]["status"] = "stale"
+
+
 def public_snapshot(snapshot, freshness, now):
     data = (
         copy.deepcopy(snapshot)
@@ -207,8 +215,17 @@ def public_snapshot(snapshot, freshness, now):
             "automation": {},
         }
     )
+    checks = {item.get("id"): item.get("checks", []) for item in data.get("services", [])}
+    for project in data.get("projects", []):
+        for item in project.get("services", []):
+            if item.pop("checks_from_service", False) and item.get("enabled", True):
+                item["checks"] = checks.get(item["id"], [])
     if snapshot is None or now - freshness > 60:
         data.setdefault("monitor", {})["status"] = "stale"
+        if isinstance(data.get("repair_worker"), dict):
+            data["repair_worker"]["status"] = "stale"
+        if isinstance(data.get("studio"), dict):
+            _mark_studio_stale(data["studio"])
         summary = data.setdefault("summary", {})
         summary.update(healthy=0, attention=0, unknown=summary.get("total", len(data.get("services", []))))
         for service in data.get("services", []) + [
@@ -323,8 +340,7 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         if not isinstance(studio, dict):
             raise RelayError(503, "Agent workspace is waiting for an updated local bridge.")
         if store.clock() - freshness > 60:
-            studio.setdefault("worker", {})["status"] = "stale"
-            studio.setdefault("context", {})["stale"] = True
+            _mark_studio_stale(studio)
         return JSONResponse(studio)
 
     async def studio_action(request: Request):

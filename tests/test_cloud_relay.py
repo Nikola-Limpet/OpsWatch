@@ -165,6 +165,27 @@ async def test_disconnected_bridge_makes_all_enabled_health_stale_and_rejects_ac
     assert (await http.get("/api/snapshot")).json()["monitor"]["status"] == "stale"
 
 
+async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_history(client):
+    http, store = client
+    worker = {"status": "running", "last_cycle": store.clock()}
+    studio = {
+        "worker": {**worker, "queued": 2},
+        "context": {"monitor": worker},
+        "sessions": [{"id": str(uuid4()), "title": "Saved result"}],
+    }
+    store.sync({"snapshot": {**SNAPSHOT, "studio": studio, "repair_worker": worker}})
+    store.now += 61
+    snapshot = (await http.get("/api/snapshot")).json()
+    state = (await http.get("/api/studio")).json()
+    assert snapshot["repair_worker"]["status"] == "stale"
+    assert snapshot["studio"] == state
+    assert state["worker"] == {**worker, "status": "stale", "queued": 2}
+    assert state["context"]["monitor"]["status"] == "stale"
+    assert state["context"]["stale"] is True
+    assert state["sessions"] == studio["sessions"]
+    assert store.read_snapshot()[0]["studio"] == studio
+
+
 @pytest.mark.parametrize(
     "payload",
     [

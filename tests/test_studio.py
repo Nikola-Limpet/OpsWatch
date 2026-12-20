@@ -348,6 +348,7 @@ async def test_cancellation_during_inference_prevents_saving_an_answer(workspace
     read = action(studio, "report_read", {"report_id": queued["report"]["id"]})
     assert read["report"]["status"] == "cancelled"
     assert read["report"]["content"] is None
+    assert studio.db.execute("SELECT response FROM agent_runs").fetchone()[0] == "cancelled"
 
 
 async def test_worker_shutdown_marks_the_inflight_job_interrupted(workspace, monkeypatch):
@@ -1210,3 +1211,330 @@ async def test_unicode_preferences_and_source_report_do_not_crowd_out_core_scope
     coverage = document["context"]["coverage"]["prompt"]
     assert coverage["included"]["preference_bytes"] < coverage["selected"]["preference_bytes"]
     assert coverage["truncated"] is True
+
+
+async def test_supervisor_restarts_and_redacts_errors(workspace, monkeypatch, caplog):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    worker = module.StudioWorker(config)
+    stop = asyncio.Event()
+    poll = worker.run_once
+    attempts = 0
+
+    async def once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("disk I/O error /sensitive-path")
+        await poll()
+        stop.set()
+
+    async def invoke(self, prompt):
+        return "Recovered"
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    monkeypatch.setattr(worker, "run_once", once)
+    await asyncio.wait_for(worker.supervise(stop), 5)
+    assert attempts == 2
+    assert "OperationalError" in caplog.text
+    assert "sensitive-path" not in caplog.text
+    assert (
+        action(studio, "report_read", {"report_id": queued["report"]["id"]})["report"]["content"]
+        == "Recovered"
+    )
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+
+
+async def test_supervisor_shutdown_interrupts_backoff(workspace, monkeypatch):
+    module, config, _, _ = workspace
+    worker = module.StudioWorker(config)
+    stop = asyncio.Event()
+
+    async def exit_early(stop):
+        asyncio.get_running_loop().call_soon(stop.set)
+
+    monkeypatch.setattr(worker, "serve", exit_early)
+    await asyncio.wait_for(worker.supervise(stop), 1)
+
+
+@pytest.mark.parametrize("damage", ["messages", "reports", "sessions", "document", "private"])
+@pytest.mark.parametrize("state", ["queued", "running"])
+async def test_worker_quarantines_damaged_job_before_next_claim(workspace, monkeypatch, state, damage):
+    module, config, store, studio = workspace
+    bad = action(studio, "report_create")["job"]
+    good = action(studio, "report_create")
+    with store.db:
+        module._job_save(store.db, bad | {"status": state})
+        if damage in {"document", "private"}:
+            store.db.execute(f"UPDATE studio_jobs SET {damage}='invalid' WHERE id=?", (bad["id"],))
+        else:
+            store.db.execute(f"DELETE FROM studio_{damage} WHERE id=?", (bad[damage[:-1] + "_id"],))
+
+    async def invoke(self, prompt):
+        return "Healthy"
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    worker = module.StudioWorker(config)
+    assert await worker.run_once()
+    assert not await worker.run_once()
+    assert studio._get("jobs", bad["id"], "Job")["status"] == "failed"
+    if damage != "sessions":
+        read = action(studio, "session_read", {"session_id": bad["session_id"]})
+        assert read["session"]["active_job_id"] is None
+        assert read["jobs"][0]["status"] == "failed"
+        if damage == "private":
+            assert read["context"]["sources"] == []
+            assert read["context"]["generated_at"] is None
+            assert "damaged" in read["context"]["notes"][0]
+    if damage != "messages":
+        assert studio._get("messages", bad["message_id"], "Message")["status"] == "failed"
+    if damage != "reports":
+        report = studio._get("reports", bad["report_id"], "Report")
+        assert report["status"] == "failed"
+        assert report["content"] is None
+    assert studio._get("reports", good["report"]["id"], "Report")["content"] == "Healthy"
+    records = store.db.execute("SELECT detail FROM audit WHERE action='studio_job_quarantined'").fetchall()
+    assert [json.loads(row[0]) for row in records] == [{"job_id": bad["id"]}]
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+
+
+def test_quarantine_does_not_hide_storage_faults(workspace):
+    module, config, store, studio = workspace
+    action(studio, "report_create")
+    with store.db:
+        store.db.execute("DROP TABLE studio_messages")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        module.StudioWorker(config)._claim(studio)
+    assert store.db.execute("SELECT status FROM studio_jobs").fetchone()[0] == "queued"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_retry_save_without_repeating_inference(workspace, monkeypatch, cancel):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    calls = []
+    answer = "x" * 17108
+
+    def release():
+        store.db.rollback()
+        if cancel:
+            action(studio, "job_cancel", {"job_id": queued["job"]["id"]})
+
+    async def invoke(self, prompt):
+        calls.append(prompt)
+        store.db.execute("BEGIN IMMEDIATE")
+        asyncio.get_running_loop().call_later(0.15, release)
+        return answer
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    worker = module.StudioWorker(config)
+    await asyncio.wait_for(worker.run_once(), 4)
+    assert not await worker.run_once()
+    assert len(calls) == 1
+    report = studio._get("reports", queued["report"]["id"], "Report")
+    assert report["status"] == ("cancelled" if cancel else "succeeded")
+    assert report["content"] == (None if cancel else answer)
+    assert [row[0] for row in store.db.execute("SELECT response FROM agent_runs")] == [
+        "cancelled" if cancel else answer[:2500]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "limit"), [("x" * 12001, 12000), ("y" * 24001, 24000), ("調" * 9000, 24000)]
+)
+def test_response_truncation_is_visible_and_bounded(answer, limit):
+    saved = studio_module()._reply(answer, limit)
+    assert len(saved) <= limit
+    assert len(json.dumps(saved)) <= 32000
+    assert "Response truncated" in saved
+
+
+@pytest.mark.parametrize("extra", ["", "commentary"])
+async def test_improvement_json_validated_before_redaction_and_saved_whole(workspace, monkeypatch, extra):
+    module, config, store, studio = workspace
+    queued = action(studio, "improvement_create")
+    problem = {
+        "title": "Improve checkout",
+        "summary": "A" * 4000,
+        "priority": "high",
+        "evidence_refs": ["OW-0001"],
+        "validation": "B" * 2000,
+    }
+    text = json.dumps({"summary": "Review checkout", "problems": [problem, problem, problem]})
+    monkeypatch.setenv("FAKE_API_TOKEN", "evidence_refs")
+
+    async def invoke(self, prompt):
+        assert str(module.IMPROVEMENT_LIMIT) in prompt
+        return "```json\n" + text + "\n```" + extra
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    await module.StudioWorker(config).run_once()
+    job = studio._get("jobs", queued["job"]["id"], "Job")
+    assert job["status"] == ("failed" if extra else "succeeded")
+    assert store.db.execute("SELECT count(*) FROM studio_problems").fetchone()[0] == (0 if extra else 3)
+
+
+def test_one_broken_historical_document_cannot_hide_healthy_jobs_or_break_the_relay(workspace):
+    from opswatch.cloud_bridge import relay_snapshot
+    from opswatch.cloud_relay import validate_sync
+
+    module, config, store, studio = workspace
+    bad = action(studio, "report_create")
+    good = action(studio, "report_create")
+    with store.db:
+        for table, identity in (
+            ("studio_jobs", bad["job"]["id"]),
+            ("studio_reports", bad["report"]["id"]),
+            ("studio_sessions", bad["session"]["id"]),
+        ):
+            store.db.execute(f"UPDATE {table} SET document='broken' WHERE id=?", (identity,))
+    overview = module.studio_snapshot(config)
+    assert overview["worker"]["unreadable_records"] == 2
+    for key in ("sessions", "reports"):
+        assert overview[key][0]["id"] == good[key[:-1]]["id"]
+        assert not overview["has_more"][key]
+        page = action(studio, "collection_read", {"collection": key})
+        assert page["items"] == overview[key]
+        assert not page["has_more"]
+    validate_sync({"snapshot": relay_snapshot(config)})
+
+
+async def test_saved_budget_change_releases_waiting_job(tmp_path, monkeypatch):
+    module = studio_module()
+    path = tmp_path / "config.yaml"
+    path.write_text("data_dir: runtime\nagent: {max_per_hour: 1}")
+    config = module.load_config(path)
+    store = Store(config.data_dir)
+    try:
+        studio = module.Studio(config, store)
+        action(studio, "report_create")
+        with store.db:
+            store.db.execute("INSERT INTO agent_runs(created) VALUES (?)", (time.time(),))
+        worker = module.StudioWorker(config)
+        assert not await worker.run_once()
+        path.write_text("data_dir: runtime\nagent: {max_per_hour: 2}")
+
+        async def invoke(self, prompt):
+            return "Available"
+
+        monkeypatch.setattr(Agent, "invoke", invoke)
+        assert await worker.run_once()
+        assert store.db.execute("SELECT status FROM studio_jobs").fetchone()[0] == "succeeded"
+    finally:
+        store.close()
+
+
+def test_failed_check_survives_unknown_check_limit(workspace):
+    module, config, store, _ = workspace
+    with store.db:
+        store.db.executemany(
+            "INSERT INTO checks(target,key,kind,healthy,title,evidence,checked) "
+            "VALUES ('shop',?,'http',NULL,'Unknown','{}',?)",
+            [(str(i), time.time()) for i in range(41)],
+        )
+    context = module._context(config, store.db, {"kind": "workspace", "id": None})
+    assert len(context["checks"]) == 40
+    assert context["checks"][0]["healthy"] == 0
+    assert context["checks"][1]["healthy"] is None
+
+
+async def test_real_run_matching_legacy_budget_error_is_never_reinvoked(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+
+    async def invoke(self, prompt):
+        raise RuntimeError(module.HOURLY_LIMIT)
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    worker = module.StudioWorker(config)
+    assert await worker.run_once()
+    assert not await worker.run_once()
+    job = studio._get("jobs", queued["job"]["id"], "Job")
+    assert job["status"] == "failed"
+    assert job["error"] == "Agent execution failed. " + module.HOURLY_LIMIT
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+
+
+async def test_storage_error_cleans_up_live_provider_and_recovers_receipt(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    started, finished = asyncio.Event(), asyncio.Event()
+    original = Store.set
+
+    async def invoke(self, prompt):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    def fault(current, key, value):
+        if key == "studio_heartbeat" and started.is_set() and not finished.is_set():
+            raise sqlite3.OperationalError("disk I/O error")
+        original(current, key, value)
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    monkeypatch.setattr(Store, "set", fault)
+    worker = module.StudioWorker(config)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        await asyncio.wait_for(worker.run_once(), 3)
+    assert finished.is_set()
+    assert not await worker.run_once()
+    assert studio._get("jobs", queued["job"]["id"], "Job")["status"] == "interrupted"
+    assert store.db.execute("SELECT response FROM agent_runs").fetchone()[0] == "interrupted"
+
+
+async def test_quarantine_preserves_newer_work_and_settles_only_linked_receipt(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    worker = module.StudioWorker(config)
+    bad = action(studio, "report_create")["job"]
+    worker._claim(studio)
+    linked = worker._reserve(studio)
+    with store.db:
+        unrelated = store.db.execute(
+            "INSERT INTO agent_runs(created,response) VALUES (?, 'pending')", (time.time(),)
+        ).lastrowid
+        session = studio._get("sessions", bad["session_id"], "Session")
+        module._save(store.db, "studio_sessions", session | {"active_job_id": None})
+    newer = action(studio, "message_send", {"session_id": bad["session_id"], "content": "New question"})
+    with store.db:
+        store.db.execute("UPDATE studio_messages SET document='broken' WHERE id=?", (bad["message_id"],))
+    calls = []
+
+    async def invoke(self, prompt):
+        calls.append(prompt)
+        return "Current answer"
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    assert await worker.run_once()
+    assert not await worker.run_once()
+    assert len(calls) == 1
+    read = action(studio, "session_read", {"session_id": bad["session_id"]})
+    assert read["session"]["last_message"] == "Current answer"
+    assert read["messages"][0]["role"] == "user"
+    assert read["messages"][0]["status"] == "complete"
+    assert read["messages"][-1]["content"] == "Current answer"
+    assert studio._get("reports", newer["job"]["report_id"], "Report")["status"] == "succeeded"
+    assert studio._get("reports", bad["report_id"], "Report")["status"] == "failed"
+    receipts = dict(store.db.execute("SELECT id,response FROM agent_runs"))
+    assert receipts[unrelated] == "pending"
+    assert "damaged" in receipts[linked]
+
+
+async def test_malformed_terminal_record_preserves_polling_and_session_reads(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    old = action(studio, "report_create")["job"]
+    action(studio, "job_cancel", {"job_id": old["id"]})
+    with store.db:
+        store.db.execute("UPDATE studio_jobs SET document='broken',private='broken' WHERE id=?", (old["id"],))
+    read = action(studio, "session_read", {"session_id": old["session_id"]})
+    assert read["context"]["generated_at"] is None
+    action(studio, "message_send", {"session_id": old["session_id"], "content": "New question"})
+
+    async def invoke(self, prompt):
+        return "Current answer"
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    assert await module.StudioWorker(config).run_once()
+    read = action(studio, "session_read", {"session_id": old["session_id"]})
+    assert read["messages"][-1]["content"] == "Current answer"

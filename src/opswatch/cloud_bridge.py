@@ -20,11 +20,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+import yaml
 
 from .cloud_store import READ_RESULT_RETENTION
 from .config import Config, load_config, secret
 from .dashboard import public_repair, snapshot
 from .favicons import Favicons
+from .redact import display_text
 from .repairs import Repairs
 from .selection import set_selection
 from .storage import Store
@@ -32,6 +34,45 @@ from .studio_protocol import READ_ACTIONS, validate_action
 
 log = logging.getLogger(__name__)
 REQUEST_LIMIT = 4 * 1024 * 1024
+COMMAND_CLOCK_SKEW = 30
+# Only these exact, static messages can cross the boundary. Exceptions can
+# otherwise contain provider responses, environment values or local paths.
+ACTION_ERRORS = frozenset(
+    {
+        "The problem revision changed. Reload before saving.",
+        "Preferences changed. Reload their current revision before saving.",
+        "This session already has queued or running agent work.",
+        "The agent queue is full. Try again after existing work finishes.",
+        "The selected service or project scope is no longer configured.",
+        "The incident or its monitored service is no longer available.",
+        "This incident or its monitored service is no longer available.",
+        "Original failure evidence is unavailable for this incident.",
+        "Restore the archived session before sending a message.",
+        "The source report must complete before an improvement review.",
+        "The source report scope must match the requested improvement scope.",
+        "The agent result exceeded the cloud page size. Use a smaller page.",
+        "The saved session detail exceeds the cloud response limit.",
+        "The saved record exceeds the cloud detail limit.",
+        "Session was not found.",
+        "Report was not found.",
+        "Agent job was not found.",
+        "Only failed or interrupted jobs can be retried.",
+        "The saved request is incomplete. Start a new session.",
+        "A newer request already covers this work. Open the latest result.",
+        "The original scope is unavailable. Start a new session.",
+    }
+)
+
+
+def _display_data(value):
+    """Repair text in existing SQLite records too, without altering local history."""
+    if isinstance(value, str):
+        return display_text(value)
+    if isinstance(value, dict):
+        return {display_text(str(key)): _display_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_display_data(item) for item in value]
+    return value
 
 
 def encoded(payload: dict) -> bytes:
@@ -44,6 +85,19 @@ def relay_snapshot(config: Config) -> dict | None:
         from .studio import studio_snapshot
 
         value["studio"] = studio_snapshot(config)
+    # Project rows repeat the service data. Send each potentially large list
+    # of checks once. The public API restores it for project detail views.
+    value = _display_data(value)
+    checks = {item["id"]: item.get("checks") for item in value.get("services", [])}
+    for project in value.get("projects", []):
+        for item in project.get("services", []):
+            if item.get("checks") and item["checks"] == checks.get(item["id"]):
+                item.update(checks=[], checks_from_service=True)
+    # Query samples are newest first. Bound their collection even when the
+    # entries are small enough to fit the byte limit.
+    if len(value.get("queries", [])) > 5000:
+        value["queries"] = value["queries"][:5000]
+        value["history_limited"] = True
     if len(encoded(value)) <= REQUEST_LIMIT // 2:
         return value
 
@@ -62,14 +116,35 @@ def relay_snapshot(config: Config) -> dict | None:
         return item[:2000] + "…" if isinstance(item, str) and len(item) > 2000 else item
 
     value = compact(value)
+    value["history_limited"] = True
     while len(encoded(value)) > REQUEST_LIMIT // 2:
         protected = {
             "incidents": lambda item: item.get("status") == "open",
-            "repairs": lambda item: item.get("status") not in {"pr_open", "blocked", "cancelled"},
+            "repairs": lambda item: (
+                item.get("status") not in {"blocked", "cancelled", "closed", "merged", "superseded"}
+            ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
             "queries": lambda item: False,
         }
         changed = False
+        # Old event samples also live in each service. Trimming only the
+        # separate query list cannot keep an active workspace within budget.
+        # Keep every periodic check and all recent signals, including failures.
+        for service in value.get("services", []):
+            observations = service.get("checks", [])
+            history = sorted(
+                (
+                    item
+                    for item in observations
+                    if item.get("stale")
+                    and item.get("kind") in {"application error", "security", "query performance"}
+                ),
+                key=lambda item: item.get("checked") or 0,
+            )
+            if history:
+                omitted = {id(item) for item in history[: (len(history) + 1) // 2]}
+                service["checks"] = [item for item in observations if id(item) not in omitted]
+                changed = True
         for key, keep in protected.items():
             records = value.get(key, [])
             history = [item for item in records if not keep(item)]
@@ -146,6 +221,8 @@ class CloudBridge:
         self.icons: dict[str, dict] = {}
         self.icon_hashes: dict[str, str] = {}
         self.next_snapshot = 0.0
+        self.settings_invalid = False
+        self.active_until = 0.0
         self.stop = asyncio.Event()
         with self.store.db:
             self.store.db.execute("""CREATE TABLE IF NOT EXISTS cloud_bridge_commands (
@@ -156,22 +233,39 @@ class CloudBridge:
             if "discard_after" not in columns:
                 self.store.db.execute("ALTER TABLE cloud_bridge_commands ADD COLUMN discard_after REAL")
 
-    def current_config(self) -> Config:
+    def current_config(self, *, display_only=False) -> Config:
         if self.config._source_path:
-            latest = load_config(self.config._source_path)
+            try:
+                latest = load_config(self.config._source_path)
+            except (OSError, ValueError, yaml.YAMLError):
+                if not display_only:
+                    raise
+                if not self.settings_invalid:
+                    log.warning("Invalid local settings. Only the last valid view is available.")
+                    self.next_snapshot = 0
+                self.settings_invalid = True
+                return self.config
             if Path(latest.data_dir).resolve() != Path(self.config.data_dir).resolve():
                 raise ValueError("Local data directory changed; restart the cloud bridge")
+            if self.settings_invalid:
+                self.next_snapshot = 0
+                self.settings_invalid = False
             self.config = latest
         return self.config
 
     def pending_results(self) -> list[dict]:
         self.prune_read_results()
-        return [
-            json.loads(row[0])
-            for row in self.store.db.execute(
-                "SELECT result FROM cloud_bridge_commands WHERE acknowledged=0 ORDER BY rowid LIMIT 50"
-            )
-        ]
+        batch, size = [], 0
+        for row in self.store.db.execute(
+            "SELECT result FROM cloud_bridge_commands WHERE acknowledged=0 ORDER BY rowid LIMIT 50"
+        ):
+            result = _display_data(json.loads(row[0]))
+            size += len(encoded(result)) + 2
+            # Leave space for the snapshot, envelope and JSON delimiters.
+            if batch and size > REQUEST_LIMIT // 2 - 256:
+                break
+            batch.append(result)
+        return batch
 
     def prune_read_results(self):
         with self.store.db:
@@ -183,7 +277,7 @@ class CloudBridge:
                 "INSERT INTO cloud_bridge_commands(id,result,acknowledged,discard_after) VALUES (?,?,0,?) "
                 "ON CONFLICT(id) DO UPDATE SET result=excluded.result,acknowledged=0,"
                 "discard_after=COALESCE(cloud_bridge_commands.discard_after,excluded.discard_after)",
-                (result["id"], json.dumps(result, allow_nan=False), discard_after),
+                (result["id"], json.dumps(_display_data(result), allow_nan=False), discard_after),
             )
 
     def process_command(self, command) -> tuple[bool, bool]:
@@ -232,13 +326,16 @@ class CloudBridge:
                     targets = set_selection(config, command["kind"], command["target"], enabled)
                     result["result"] = {"enabled": enabled, "targets": targets}
                 result["error"] = None
-            except Exception:
-                # Exception text can contain provider secrets, filesystem paths or remote bodies.
-                result["error"] = (
-                    "Command could not be completed locally. Review local configuration and state."
-                )
+            except Exception as error:
+                result["result"] = None
+                if isinstance(error, ValueError) and str(error) in ACTION_ERRORS:
+                    result["error"] = str(error)
+                else:
+                    result["error"] = (
+                        "Command could not be completed locally. Review local configuration and state."
+                    )
         self.save_result(result, discard_after)
-        return True, result["error"] is None
+        return True, result["error"] is None and discard_after is None
 
     def valid_command(self, command: dict) -> bool:
         if set(command) != {"id", "kind", "target", "payload", "expires_at"}:
@@ -246,7 +343,8 @@ class CloudBridge:
         expiry = command["expires_at"]
         if type(expiry) not in {int, float} or not math.isfinite(expiry):
             return False
-        if not self.clock() < expiry <= self.clock() + 120:
+        now = self.clock()
+        if not now < expiry <= now + 120 + COMMAND_CLOCK_SKEW:
             return False
         target, payload, kind = command["target"], command["payload"], command["kind"]
         if not isinstance(target, str) or not 1 <= len(target) <= 200 or not isinstance(payload, dict):
@@ -324,7 +422,9 @@ class CloudBridge:
 
     async def sync_once(self) -> bool:
         try:
-            self.current_config()
+            # Only publication may use the last valid settings during a partial
+            # edit. Every command reloads the file strictly before execution.
+            self.current_config(display_only=True)
             payload = {}
             if self.clock() >= self.next_snapshot:
                 if (current := relay_snapshot(self.config)) is not None:
@@ -336,7 +436,7 @@ class CloudBridge:
             ):
                 self.icon_task = asyncio.create_task(self.collect_icons())
                 self.next_icons = self.clock() + 3600
-            for _ in range(8):
+            for batch_index in range(8):
                 pending = self.pending_results()
                 if pending:
                     payload["results"] = pending
@@ -369,11 +469,19 @@ class CloudBridge:
                 received, mutated = self.process_command(response.get("command"))
                 if not received:
                     return True
-                current = relay_snapshot(self.config) if mutated else None
+                self.active_until = self.clock() + 30
+                # Keep the update due until the relay actually accepts it,
+                # including a mutation in the final slot of a full batch.
+                if mutated:
+                    self.next_snapshot = 0
+                current = relay_snapshot(self.config) if mutated and batch_index < 7 else None
                 payload = {"snapshot": current} if current is not None else {}
             return True
-        except Exception:
-            log.warning("Cloud dashboard synchronization failed; retrying on the next poll")
+        except Exception as error:
+            status = f" HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
+            log.warning(
+                "Cloud dashboard sync failed (%s%s). Retrying next poll.", type(error).__name__, status
+            )
             return False
 
     async def serve(self):
@@ -388,12 +496,13 @@ class CloudBridge:
                 loop.add_signal_handler(signum, self.stop.set)
             from .studio import StudioWorker
 
-            studio_task = asyncio.create_task(StudioWorker(self.config).serve(self.stop))
+            studio_task = asyncio.create_task(StudioWorker(self.config).supervise(self.stop))
             try:
                 while not self.stop.is_set():
-                    await self.sync_once()
+                    ok = await self.sync_once()
+                    interval = 2 if ok and self.clock() < self.active_until else 10
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self.stop.wait(), timeout=10)
+                        await asyncio.wait_for(self.stop.wait(), timeout=interval)
             finally:
                 self.stop.set()
                 studio_task.cancel()

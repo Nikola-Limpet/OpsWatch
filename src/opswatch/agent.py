@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -163,21 +164,37 @@ class Agent:
         env["HERMES_HOME"] = str(home)
         env["HERMES_IGNORE_RULES"] = "1"
         # A native Hermes profile shares the root's provider credentials and refresh lock.
-        return await run(
-            [
-                "hermes",
-                "--provider",
-                settings.provider,
-                "--model",
-                self.model(),
-                "--ignore-rules",
-                "--oneshot",
-                prompt,
-            ],
-            env=env,
-            timeout=settings.timeout_seconds,
-            cwd=str(home),
-        )
+        # Hermes chat's quiet mode exits after the single piped query. Never
+        # fall back to --oneshot PROMPT, which exposes evidence in process lists.
+        try:
+            reply = await run(
+                [
+                    "hermes",
+                    "--provider",
+                    settings.provider,
+                    "--model",
+                    self.model(),
+                    "--ignore-rules",
+                    "chat",
+                    "--quiet",
+                    "--query-file",
+                    "-",
+                ],
+                env=env,
+                stdin=prompt,
+                timeout=settings.timeout_seconds,
+                cwd=str(home),
+            )
+        except (RuntimeError, BrokenPipeError, ConnectionResetError):
+            # stderr may include upstream request details or credential paths.
+            raise RuntimeError(
+                "Hermes execution failed. Check provider access and support for chat --quiet --query-file -."
+            ) from None
+        # Some Hermes versions print the terminal retry failure and exit zero.
+        # Match only a standalone envelope, not a report quoting an error.
+        if re.fullmatch(r"API call failed after [0-9]+ retr(?:y|ies): [^\r\n]+", reply.strip()):
+            raise RuntimeError("Hermes could not complete the provider request after retries.")
+        return reply
 
     def model(self) -> str:
         return self.store.get("agent_model", self.config.agent.model)

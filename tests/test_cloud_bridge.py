@@ -72,6 +72,220 @@ def test_studio_commands_are_bounded_actions_not_arbitrary_worker_instructions(w
     assert not worker.valid_command(command("studio", "other", valid["payload"]))
 
 
+def test_bridge_accepts_small_clock_lag_without_extending_expired_leases(workspace):
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    assert worker.valid_command(command(expires_at=1122))
+    assert not worker.valid_command(command(expires_at=1000))
+    assert not worker.valid_command(command(expires_at=1151))
+
+
+def test_old_evidence_and_command_text_cannot_block_sync(workspace, monkeypatch):
+    from opswatch import cloud_bridge
+    from opswatch.cloud_relay import validate_sync
+    from opswatch.redact import redact_text
+
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    bad = {"label\x00": "A\x00B\ud800C 🎒"}
+    good = {"label�": "A�B�C 🎒"}
+    assert redact_text(bad["label\x00"]) == good["label�"]
+    monkeypatch.setattr(cloud_bridge, "snapshot", lambda _: {"queries": [bad]})
+    result = {"id": str(uuid4()), "result": bad, "error": None}
+    # Include a legacy receipt persisted before cleaning was introduced.
+    with store.db:
+        store.db.execute(
+            "INSERT INTO cloud_bridge_commands(id,result) VALUES (?,?)",
+            (result["id"], json.dumps(result)),
+        )
+    worker.save_result({**result, "id": str(uuid4())})
+    sync = {"snapshot": cloud_bridge.relay_snapshot(config), "results": worker.pending_results()}
+    validate_sync(sync)
+    assert sync["snapshot"]["queries"] == [good]
+    assert [item["result"] for item in sync["results"]] == [good, good]
+
+
+def test_mirrored_project_checks_only_travel_once_and_remain_readable(workspace):
+    from opswatch.cloud_bridge import relay_snapshot
+    from opswatch.cloud_relay import public_snapshot, validate_sync
+
+    _, config, store = workspace
+    store.observe(Observation("web", "http", "availability", True, "Up", {"status": 200}), config)
+    wire = relay_snapshot(config)
+    validate_sync({"snapshot": wire})
+    entry = next(s for p in wire["projects"] for s in p["services"] if s["id"] == "web")
+    assert not entry["checks"] and entry["checks_from_service"]
+    data = public_snapshot(wire, 1000, 1001)
+    project = next(s for p in data["projects"] for s in p["services"] if s["id"] == "web")
+    assert project["checks"] and project["checks"] == data["services"][0]["checks"]
+    assert "checks_from_service" not in project
+    assert not entry["checks"]
+
+
+def test_large_event_history_keeps_current_checks_and_marks_partial_history(monkeypatch):
+    from opswatch import cloud_bridge
+    from opswatch.cloud_relay import public_snapshot, validate_sync
+
+    history = [
+        {
+            "kind": "query performance",
+            "key": str(i),
+            "checked": i,
+            "stale": True,
+            "evidence": {"query": "q" * 500},
+        }
+        for i in range(40)
+    ]
+    checks = [
+        {"kind": "monitoring", "key": "collector", "stale": True, "healthy": None},
+        {"kind": "application error", "key": "active", "stale": False, "healthy": 0},
+        *history,
+    ]
+    original = {
+        "services": [{"id": "db", "checks": checks, "status": "warning"}],
+        "projects": [{"id": "app", "services": [{"id": "db", "checks": checks}]}],
+        "queries": history[::-1],
+    }
+    monkeypatch.setattr(cloud_bridge, "snapshot", lambda config: original)
+    monkeypatch.setattr(cloud_bridge, "REQUEST_LIMIT", 14000)
+    result = cloud_bridge.relay_snapshot(None)
+    assert result and result["history_limited"]
+    assert len(cloud_bridge.encoded(result)) <= 7000
+    validate_sync({"snapshot": result})
+    public = public_snapshot(result, 100, 100)
+    seen = public["services"][0]["checks"]
+    assert seen == public["projects"][0]["services"][0]["checks"]
+    assert seen[:2] == checks[:2] and seen[-1] == history[-1]
+    assert public["queries"][0] == history[-1]
+    assert len(original["services"][0]["checks"]) == 42
+
+
+@pytest.mark.parametrize("invalid", ["targets: [broken", "timezone: Invalid/Clock"])
+async def test_incomplete_config_edit_keeps_read_only_status_and_refuses_mutations(workspace, invalid):
+    from opswatch.studio import studio_snapshot
+
+    path, config, store = workspace
+    sent = []
+    original = path.read_text()
+    path.write_text(invalid)
+
+    def exchange(request):
+        sent.append(body(request))
+        return httpx.Response(
+            200, json={"acknowledged": [], "command": command() if len(sent) == 1 else None}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+        worker = bridge(config, store, client)
+        assert await worker.sync_once()
+        assert sent[0]["snapshot"]["studio"]["worker"]["settings_invalid"]
+        assert sent[0]["snapshot"]["summary"]["total"] == 1
+        assert sent[1]["results"][0]["error"]
+        assert path.read_text() == invalid
+        path.write_text(original + "\nagent: {max_per_hour: 17}\n")
+        assert await worker.sync_once()
+    assert not sent[2]["snapshot"]["studio"]["worker"].get("settings_invalid")
+    assert studio_snapshot(config)["worker"]["budget"]["limit"] == 17
+
+
+async def test_last_mutation_in_a_full_batch_schedules_a_fresh_snapshot(workspace):
+    path, config, store = workspace
+    items = [
+        command("studio", "workspace", {"action": "collection_read", "payload": {"collection": "reports"}})
+        for _ in range(7)
+    ] + [command()]
+    sent = []
+
+    def exchange(request):
+        payload = body(request)
+        sent.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "acknowledged": [entry["id"] for entry in payload.get("results", [])],
+                "command": items.pop(0) if items else None,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+        worker = bridge(config, store, client)
+        worker.next_snapshot = 1030
+        assert await worker.sync_once()
+        assert not load_config(path).targets[0].enabled
+        assert await worker.sync_once()
+    assert all("snapshot" not in payload for payload in sent[:8])
+    assert sent[8]["snapshot"]["summary"]["total"] == 0
+
+
+def test_pending_result_batch_leaves_room_for_the_next_snapshot(workspace):
+    from opswatch.cloud_bridge import REQUEST_LIMIT, encoded
+
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    for _ in range(50):
+        worker.save_result({"id": str(uuid4()), "result": {"content": "x" * 59000}, "error": None})
+    results = worker.pending_results()
+    assert 0 < len(results) < 50
+    assert len(encoded({"snapshot": "a" * (REQUEST_LIMIT // 2), "results": results})) < REQUEST_LIMIT
+    with store.db:
+        store.db.executemany(
+            "UPDATE cloud_bridge_commands SET acknowledged=1 WHERE id=?", [(item["id"],) for item in results]
+        )
+    assert len(results) + len(worker.pending_results()) == 50
+
+
+async def test_history_read_sends_only_the_receipt(workspace, monkeypatch):
+    from opswatch import cloud_bridge
+
+    _, config, store = workspace
+    read = command("studio", "workspace", {"action": "collection_read", "payload": {"collection": "reports"}})
+    sent = []
+
+    def exchange(request):
+        sent.append(body(request))
+        return httpx.Response(200, json={"acknowledged": [], "command": read if len(sent) == 1 else None})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+        worker = bridge(config, store, client)
+        worker.next_snapshot = 1030
+        monkeypatch.setattr(cloud_bridge, "relay_snapshot", lambda _: pytest.fail("Unnecessary snapshot"))
+        assert await worker.sync_once()
+    assert sent[0] == {}
+    assert list(sent[1]) == ["results"]
+    assert sent[1]["results"][0]["error"] is None
+
+
+def test_only_allowlisted_action_errors_reach_the_browser(workspace, monkeypatch):
+    from opswatch.studio import Studio
+
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+
+    def refuse(*args):
+        raise ValueError(detail)
+
+    monkeypatch.setattr(Studio, "dispatch", refuse)
+    conflict = "The problem revision changed. Reload before saving."
+    for detail in (conflict, conflict + " Private path /private/config.yaml"):
+        action = command("studio", "workspace", {"action": "session_create", "payload": {}})
+        assert worker.process_command(action) == (True, False)
+        error = worker.pending_results()[-1]["error"]
+        assert (error == conflict) == (detail == conflict)
+        assert "private" not in error.lower()
+
+
+async def test_sync_log_is_useful_without_private_urls_or_bodies(workspace, caplog):
+    _, config, store = workspace
+
+    def reject(request):
+        return httpx.Response(400, text="private response")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        assert not await bridge(config, store, client).sync_once()
+    assert "HTTPStatusError" in caplog.text and "400" in caplog.text
+    assert all(word not in caplog.text for word in ["private response", "localhost", "bridge-secret-test"])
+
+
 def test_studio_bridge_commands_persist_sessions_once_and_publish_them(workspace):
     from opswatch.studio import studio_snapshot
 

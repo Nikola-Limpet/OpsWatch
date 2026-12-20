@@ -30,6 +30,23 @@ afterEach(() => {
 });
 
 describe('Monitoring workspace', () => {
+  it('links the search icon to the input and keeps it in the keyboard tab order', async () => {
+    const { user } = renderWorkspace();
+    const search = await screen.findByRole('searchbox', {
+      name: 'Search incidents',
+    });
+    const label = screen.getByText('Search incidents').closest('label');
+    expect(label?.control).toBe(search);
+    await user.click(label!);
+    expect(search).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(search).not.toHaveFocus();
+    await user.tab();
+    expect(search).toHaveFocus();
+    await user.keyboard('OW-0001');
+    expect(search).toHaveValue('OW-0001');
+  });
+
   it('keeps the queue reachable when a linked incident cannot be found', async () => {
     const data = snapshotFixture();
     data.incidents = [];

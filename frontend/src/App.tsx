@@ -95,6 +95,14 @@ function ThemeToggle() {
   );
 }
 
+function monitorLabel(status: string | undefined, disconnected: boolean) {
+  if (disconnected) return 'Dashboard disconnected';
+  if (!status) return 'Connecting';
+  if (status === 'running') return 'Local monitor online';
+  if (status === 'stale') return 'Monitor data is stale';
+  return 'Monitor not started';
+}
+
 function Shell() {
   const path = useRouterState({ select: (state) => state.location.pathname });
   const page = navigation.find((item) => item.to === path);
@@ -108,15 +116,8 @@ function Shell() {
   const menuButton = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
   const nav = useRef<HTMLElement>(null);
-  const monitorState = query.isError
-    ? 'Dashboard disconnected'
-    : !data
-      ? 'Connecting'
-      : health?.fresh
-        ? 'Local monitor online'
-        : data.monitor.status === 'stale'
-          ? 'Monitor data is stale'
-          : 'Monitor not started';
+  const monitorState = monitorLabel(data?.monitor.status, query.isError);
+  const updateLabel = query.isError ? 'Last received ' : 'Updated ';
   useEffect(() => {
     document.title = 'OpsWatch · ' + (page?.label ?? 'Page not found');
     setMenuOpen(false);
@@ -260,8 +261,7 @@ function Shell() {
                 }
               >
                 {data
-                  ? (query.isError ? 'Last received ' : 'Updated ') +
-                    age(data.generated_at)
+                  ? updateLabel + age(data.generated_at)
                   : 'Waiting for data'}
               </span>
               <Button

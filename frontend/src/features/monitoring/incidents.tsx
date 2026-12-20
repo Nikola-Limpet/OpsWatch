@@ -1,9 +1,17 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   useIsMutating,
   useMutation,
   useQuery,
   useQueryClient,
+  type UseQueryResult,
 } from '@tanstack/react-query';
 import { Bot, ArrowLeft, Wrench, ChevronRight, Search } from 'lucide-react';
 import { action, request, useSnapshot } from '../../api';
@@ -82,12 +90,49 @@ function originalEvidence(item: Incident) {
   );
 }
 
+function ScrollRegion({
+  label,
+  className,
+  ref,
+  children,
+}: {
+  readonly label: string;
+  readonly className: string;
+  readonly ref?: RefObject<HTMLElement | null>;
+  readonly children: ReactNode;
+}) {
+  const local = useRef<HTMLElement>(null);
+  const viewport = ref ?? local;
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    if (!node || !globalThis.ResizeObserver) return;
+    // Offer a keyboard scroll target only while the panel actually scrolls.
+    // The queue and evidence can grow without the outer pane changing size.
+    const observer = new ResizeObserver(() => {
+      if (
+        node.scrollHeight > node.clientHeight &&
+        getComputedStyle(node).overflowY === 'auto'
+      )
+        node.tabIndex = 0;
+      else node.removeAttribute('tabindex');
+    });
+    observer.observe(node);
+    if (node.firstElementChild) observer.observe(node.firstElementChild);
+    return () => observer.disconnect();
+  }, [viewport]);
+  return (
+    <section className={className} ref={viewport} aria-label={label}>
+      <div>{children}</div>
+    </section>
+  );
+}
+
 export function IncidentsPage({
   initialRef,
   onChangeRef,
 }: {
-  initialRef?: string;
-  onChangeRef?: (ref?: string, back?: boolean) => void;
+  readonly initialRef?: string;
+  readonly onChangeRef?: (ref?: string, back?: boolean) => void;
 } = {}) {
   const query = useSnapshot();
   const data = query.data;
@@ -102,7 +147,7 @@ export function IncidentsPage({
   const opener = useRef<HTMLButtonElement | null>(null);
   const detail = useRef<HTMLElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLElement>(null);
   const queueScroll = useRef({ list: 0, page: 0 });
   const restore = useRef(false);
   useLayoutEffect(() => {
@@ -275,18 +320,19 @@ export function IncidentsPage({
           </ToggleGroup>
           <InputGroup>
             <InputGroupInput
+              id="incident-search"
               ref={searchInput}
               type="search"
               placeholder="Search incidents, services or IDs"
-              aria-label="Search incidents"
               value={search}
               onChange={(event) => {
                 setSearch(event.target.value);
                 resetSelection();
               }}
             />
-            <InputGroupAddon>
+            <InputGroupAddon htmlFor="incident-search">
               <Search aria-hidden="true" />
+              <span className="sr-only">Search incidents</span>
             </InputGroupAddon>
           </InputGroup>
           {filter === 'all' || filter === 'resolved' ? (
@@ -302,12 +348,10 @@ export function IncidentsPage({
             </NativeSelect>
           ) : null}
         </div>
-        <div
+        <ScrollRegion
           className="incidents-list"
           ref={list}
-          aria-label="Incident list"
-          role="region"
-          tabIndex={0}
+          label="Incident list"
         >
           {groups.slice(0, limit).map((group) => {
             const incident = group.items[0];
@@ -386,15 +430,16 @@ export function IncidentsPage({
               </div>
             );
           })}
-          {!data.incidents.length ? (
+          {data.incidents.length === 0 && (
             <Empty title="No incidents recorded">
               This snapshot has no incident history.
             </Empty>
-          ) : !groups.length ? (
+          )}
+          {data.incidents.length > 0 && groups.length === 0 && (
             <Empty title="No matching incidents">
               Change your search or filter to see other recorded evidence.
             </Empty>
-          ) : null}
+          )}
           {groups.length > limit ? (
             <div className="load-more">
               <Button
@@ -408,18 +453,13 @@ export function IncidentsPage({
               </span>
             </div>
           ) : null}
-        </div>
+        </ScrollRegion>
         <p className="workspace-caption">
-          {number(filtered.length)}{' '}
-          {filter === 'open' &&
-          !search.trim() &&
-          filtered.length === groups.length
-            ? 'open'
-            : 'matching'}{' '}
-          {filtered.length === 1 ? 'incident' : 'incidents'}
-          {groups.length !== filtered.length
-            ? ` · ${number(groups.length)} ${groups.length === 1 ? 'issue' : 'issues'}`
-            : null}
+          {queueCaption(
+            filtered.length,
+            groups.length,
+            filter === 'open' && !search.trim(),
+          )}
         </p>
       </div>
       <aside
@@ -443,28 +483,62 @@ export function IncidentsPage({
             )}
             onSelect={select}
           />
-        ) : older.isFetching ? (
-          <div className="loading" role="status">
-            Loading recorded incident…
-          </div>
-        ) : older.isError ? (
-          <Alert variant="destructive">
-            <AlertDescription>
-              {older.error.message}
-              <Button variant="outline" onClick={() => void older.refetch()}>
-                Try again
-              </Button>
-            </AlertDescription>
-          </Alert>
         ) : (
-          <Empty title="No incident selected" mascot="investigating">
-            Select an incident to inspect its evidence, next step, and agent
-            activity.
-          </Empty>
+          <IncidentPlaceholder older={older} />
         )}
       </aside>
     </section>
   );
+}
+
+function IncidentPlaceholder({
+  older,
+}: {
+  readonly older: UseQueryResult<Incident, Error>;
+}) {
+  if (older.isFetching)
+    return <output className="loading">Loading recorded incident…</output>;
+  if (older.isError)
+    return (
+      <Alert variant="destructive">
+        <AlertDescription>
+          {older.error.message}
+          <Button variant="outline" onClick={() => void older.refetch()}>
+            Try again
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  return (
+    <Empty title="No incident selected" mascot="investigating">
+      Select an incident to inspect its evidence, next step, and agent activity.
+    </Empty>
+  );
+}
+
+function queueCaption(count: number, groups: number, openOnly: boolean) {
+  const scope = openOnly && count === groups ? 'open' : 'matching';
+  const incidents = count === 1 ? 'incident' : 'incidents';
+  const caption = `${number(count)} ${scope} ${incidents}`;
+  if (groups === count) return caption;
+  const issues = groups === 1 ? 'issue' : 'issues';
+  return `${caption} · ${number(groups)} ${issues}`;
+}
+
+function investigationLabel(pending: boolean, retry: boolean) {
+  if (pending) return 'Starting agent…';
+  if (retry) return 'Investigate again';
+  return (
+    <>
+      Investigate <span className="sr-only">with agent</span>
+    </>
+  );
+}
+
+function dailyLimitLabel(limit?: number | null) {
+  if (limit == null) return '';
+  const unit = limit === 1 ? 'attempt' : 'attempts';
+  return ` · ${number(limit)} ${unit} per day`;
 }
 
 function IncidentDetail({
@@ -474,11 +548,11 @@ function IncidentDetail({
   group,
   onSelect,
 }: {
-  item: Incident;
-  data: Snapshot;
-  failed: boolean;
-  group?: IncidentGroup;
-  onSelect(ref: string): void;
+  readonly item: Incident;
+  readonly data: Snapshot;
+  readonly failed: boolean;
+  readonly group?: IncidentGroup;
+  readonly onSelect: (ref: string) => void;
 }) {
   const service = data.services.find(
     (candidate) => candidate.id === item.target,
@@ -491,13 +565,19 @@ function IncidentDetail({
     evidence.error || evidence.message || evidence.exception || evidence.reason;
   const hasEvidence = originalEvidence(item);
   const investigation = useIncidentInvestigation(item, data);
-  const repair = useRepair(item, data, failed, investigation.active);
+  const repair = useRepair(
+    item,
+    data,
+    failed,
+    investigation.active,
+    hasEvidence,
+  );
   // An in-flight request outlives its detail panel if the operator switches rows.
   const busy = investigation.pending || repair.pending;
   const monitoringGap = item.kind === 'monitoring' && item.status === 'open';
   const canInvestigate =
     !investigation.active && hasEvidence && !repair.status.active;
-  const limit = data.automation?.daily_limit;
+  const repairLabel = repair.job ? 'Retry fix' : 'Start fix';
   return (
     <>
       <div className="incident-heading">
@@ -514,11 +594,7 @@ function IncidentDetail({
             {item.title}
           </h2>
         </div>
-        <div
-          className="incident-actions"
-          aria-label="Incident actions"
-          role="group"
-        >
+        <fieldset className="incident-actions" aria-label="Incident actions">
           <div className="action-buttons">
             {canInvestigate ? (
               <Button
@@ -534,14 +610,9 @@ function IncidentDetail({
                 ) : (
                   <Bot data-icon="inline-start" aria-hidden="true" />
                 )}
-                {investigation.pending ? (
-                  'Starting agent…'
-                ) : investigation.job ? (
-                  'Investigate again'
-                ) : (
-                  <>
-                    Investigate <span className="sr-only">with agent</span>
-                  </>
+                {investigationLabel(
+                  investigation.pending,
+                  Boolean(investigation.job),
                 )}
               </Button>
             ) : null}
@@ -560,11 +631,7 @@ function IncidentDetail({
                 ) : (
                   <Wrench data-icon="inline-start" aria-hidden="true" />
                 )}
-                {repair.pending
-                  ? 'Starting fix…'
-                  : repair.job
-                    ? 'Retry fix'
-                    : 'Start fix'}
+                {repair.pending ? 'Starting fix…' : repairLabel}
               </Button>
             ) : null}
             {investigation.job ? (
@@ -577,9 +644,7 @@ function IncidentDetail({
           {repair.available ? (
             <p className="action-note">
               Opens a draft PR for review
-              {limit != null
-                ? ` · ${number(limit)} ${limit === 1 ? 'attempt' : 'attempts'} per day`
-                : ''}
+              {dailyLimitLabel(data.automation?.daily_limit)}
               <span>No automatic merge or deploy.</span>
             </p>
           ) : null}
@@ -588,14 +653,9 @@ function IncidentDetail({
               Worker offline or unverified. The fix may wait in the queue.
             </p>
           ) : null}
-        </div>
+        </fieldset>
       </div>
-      <div
-        className="detail-body"
-        role="region"
-        aria-label="Incident details"
-        tabIndex={0}
-      >
+      <ScrollRegion className="detail-body" label="Incident details">
         <dl className="incident-facts">
           <div>
             <dt>First seen</dt>
@@ -658,8 +718,8 @@ function IncidentDetail({
           </p>
         ) : null}
         {repair.message ? (
-          <p className="detail-intro" role="status">
-            {repair.message}
+          <p className="detail-intro">
+            <output>{repair.message}</output>
           </p>
         ) : null}
         {repair.job ? (
@@ -677,11 +737,13 @@ function IncidentDetail({
               <h3>Agent investigation</h3>
               <InvestigationStatus job={investigation.job} />
             </div>
-            <p role="status">
-              {investigation.job.summary ||
-                (investigation.active
-                  ? 'The local agent is investigating. You can leave this page while it works.'
-                  : 'Open the saved investigation to review the outcome.')}
+            <p>
+              <output>
+                {investigation.job.summary ||
+                  (investigation.active
+                    ? 'The local agent is investigating. You can leave this page while it works.'
+                    : 'Open the saved investigation to review the outcome.')}
+              </output>
             </p>
           </section>
         ) : null}
@@ -716,25 +778,21 @@ function IncidentDetail({
           {lead && typeof lead === 'string' ? (
             <p className="evidence-lead">{lead}</p>
           ) : null}
-          {!originalEvidence(item) ? (
+          {!hasEvidence ? (
             <p className="evidence-warning">
               The original failure was not retained for this older incident.
               Inspect provider logs before requesting a repair.
             </p>
           ) : null}
-          <pre tabIndex={0} role="region" aria-label="Recorded incident data">
-            {JSON.stringify(evidence, null, 2)}
-          </pre>
+          <section aria-label="Recorded incident data">
+            <pre>{JSON.stringify(evidence, null, 2)}</pre>
+          </section>
           {recovery ? (
             <details>
               <summary>Recovery observation</summary>
-              <pre
-                tabIndex={0}
-                role="region"
-                aria-label="Recorded recovery data"
-              >
-                {JSON.stringify(recovery, null, 2)}
-              </pre>
+              <section aria-label="Recorded recovery data">
+                <pre>{JSON.stringify(recovery, null, 2)}</pre>
+              </section>
             </details>
           ) : null}
         </section>
@@ -759,9 +817,51 @@ function IncidentDetail({
             </External>
           ))}
         </div>
-      </div>
+      </ScrollRegion>
     </>
   );
+}
+
+function repairReadiness(
+  item: Incident,
+  fresh: boolean,
+  hasEvidence: boolean,
+  investigating: boolean,
+) {
+  if (item.status !== 'open') return { allowed: false, reason: null };
+  if (!fresh)
+    return {
+      allowed: false,
+      reason:
+        'Fresh monitor readings are required before starting a new fix. Refresh after monitoring reconnects.',
+    };
+  if (!hasEvidence)
+    return {
+      allowed: false,
+      reason:
+        'The original failure evidence is unavailable. Wait for a new recorded failure before requesting a repair.',
+    };
+  if (!item.repair?.available)
+    return {
+      allowed: false,
+      reason:
+        item.repair?.reason ||
+        'No verified repair mapping is available for this incident.',
+    };
+  if (investigating)
+    return {
+      allowed: false,
+      reason: 'A fix can be started when the current investigation finishes.',
+    };
+  return { allowed: true, reason: null };
+}
+
+function repairMessage(job: Repair, label: string) {
+  const covered = job.superseded_by
+    ? `Covered by ${job.superseded_by}. Original attempt: `
+    : '';
+  const summary = job.summary || 'The worker will record its progress here.';
+  return `${job.id} · ${label}. ${covered}${summary}`;
 }
 
 function useRepair(
@@ -769,17 +869,15 @@ function useRepair(
   data: Snapshot,
   failed: boolean,
   investigating: boolean,
+  hasEvidence: boolean,
 ) {
   const client = useQueryClient();
   const job = data.repairs.find((candidate) => candidate.incident === item.ref);
   const status = jobPresentation(job);
   const fresh = !failed && data.monitor.status === 'running';
+  const readiness = repairReadiness(item, fresh, hasEvidence, investigating);
   const available =
-    item.status === 'open' &&
-    item.repair?.available &&
-    fresh &&
-    !investigating &&
-    originalEvidence(item) &&
+    readiness.allowed &&
     (!job || ['blocked', 'cancelled'].includes(job.status));
   const mutationKey = ['incident-work', item.ref, 'repair'];
   const pending = useIsMutating({ mutationKey }) > 0;
@@ -804,19 +902,6 @@ function useRepair(
       );
     },
   });
-  const message = job
-    ? `${job.id} · ${status.label}. ${job.superseded_by ? `Covered by ${job.superseded_by}. Original attempt: ` : ''}${job.summary || 'The worker will record its progress here.'}`
-    : item.status !== 'open'
-      ? null
-      : !fresh
-        ? 'Fresh monitor readings are required before starting a new fix. Refresh after monitoring reconnects.'
-        : !originalEvidence(item)
-          ? 'The original failure evidence is unavailable. Wait for a new recorded failure before requesting a repair.'
-          : !item.repair?.available
-            ? item.repair?.reason ||
-              'No verified repair mapping is available for this incident.'
-            : investigating
-              ? 'A fix can be started when the current investigation finishes.'
-              : null;
+  const message = job ? repairMessage(job, status.label) : readiness.reason;
   return { job, status, available, mutation, message, pending };
 }

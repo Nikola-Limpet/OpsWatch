@@ -453,6 +453,23 @@ function PromptCoverage({ coverage }: { coverage: InputCoverage }) {
     </details>
   );
 }
+function ContextCount({
+  available,
+  included,
+}: {
+  readonly available?: number;
+  readonly included?: number;
+}) {
+  if (available == null) return <dd className="muted">Unverified</dd>;
+  if (available === 0) return <dd className="muted">None recorded</dd>;
+  return (
+    <dd>
+      {included ?? "–"}
+      <span className="muted"> / {available}</span>
+    </dd>
+  );
+}
+
 export function ContextPanel({
   context,
   preferences,
@@ -484,24 +501,12 @@ export function ContextPanel({
           <span>Built {formatTime(context.generated_at)}</span>
         </div>
         <dl className="studio-count-list">
-          {Object.entries(labels).map(([key, label]) => {
-            const available = counts[key];
-            return (
-              <div key={key}>
-                <dt>{label}</dt>
-                {available == null ? (
-                  <dd className="muted">Unverified</dd>
-                ) : available === 0 ? (
-                  <dd className="muted">None recorded</dd>
-                ) : (
-                  <dd>
-                    {included[key] ?? "–"}
-                    <span className="muted"> / {available}</span>
-                  </dd>
-                )}
-              </div>
-            );
-          })}
+          {Object.entries(labels).map(([key, label]) => (
+            <div key={key}>
+              <dt>{label}</dt>
+              <ContextCount available={counts[key]} included={included[key]} />
+            </div>
+          ))}
         </dl>
         <p className="studio-small muted">
           Included / available in the recorded snapshot

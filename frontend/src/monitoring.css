@@ -286,7 +286,7 @@
 .detail-intro {
   margin: 0 0 16px;
 }
-.detail-body > [data-slot='alert'] {
+.detail-body > div > [data-slot='alert'] {
   margin-bottom: 14px;
 }
 .section-heading,
@@ -304,11 +304,6 @@
 .detail-section > .evidence-lead {
   font-size: 13px;
   color: var(--foreground);
-}
-.evidence-section pre {
-  overflow-x: auto;
-  white-space: pre;
-  overflow-wrap: normal;
 }
 .affected-services {
   display: grid;

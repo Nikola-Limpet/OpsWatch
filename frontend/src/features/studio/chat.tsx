@@ -41,7 +41,7 @@ import {
   type StudioSession,
 } from "./model";
 import { useSession, useStudioAction } from "./queries";
-import { BrandSymbol, Mascot } from "../../brand";
+import { BrandSymbol, Mascot, studioPose } from "../../brand";
 
 const convertMessage = (message: StudioMessage): ThreadMessageLike => ({
   id: message.id,
@@ -387,13 +387,7 @@ export function Conversation({
                 <ThreadPrimitive.Empty>
                   <div className="studio-conversation-empty">
                     <Mascot
-                      pose={
-                        latest.session.role === "report"
-                          ? "glasses"
-                          : latest.session.role === "improvement"
-                            ? "repairing"
-                            : "investigating"
-                      }
+                      pose={studioPose(latest.session.role, "investigating")}
                     />
                     <h3>
                       {ROLE_LABELS[latest.session.role]} is ready for a question

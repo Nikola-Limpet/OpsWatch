@@ -175,12 +175,9 @@ export function jobPresentation(job?: Repair) {
   if (job?.status === 'blocked' && job.blocked_phase) {
     const blocked = states[job.blocked_phase];
     if (blocked) phase = blocked[2];
-    label =
-      job.blocked_phase === 'validating'
-        ? 'Validation failed'
-        : job.blocked_phase === 'coding'
-          ? 'Investigation blocked'
-          : 'Workspace setup failed';
+    if (job.blocked_phase === 'validating') label = 'Validation failed';
+    else if (job.blocked_phase === 'coding') label = 'Investigation blocked';
+    else label = 'Workspace setup failed';
   }
   return { label, tone, phase, active };
 }

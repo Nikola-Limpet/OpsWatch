@@ -57,27 +57,88 @@ export function orderedServices(services: Service[]) {
   );
 }
 
+type SummaryProps = {
+  readonly data: Snapshot;
+  readonly health: Summary;
+};
+
+function Coverage({ data, health }: SummaryProps) {
+  const { fresh, gaps } = health;
+  if (!fresh) {
+    return (
+      <span>
+        <CircleHelp size={14} aria-hidden="true" />
+        Current coverage unverified
+      </span>
+    );
+  }
+  if (!gaps.size) {
+    return (
+      <span>
+        <ShieldCheck size={14} aria-hidden="true" />
+        No collection errors recorded
+      </span>
+    );
+  }
+  const firstGap =
+    gaps.size === 1 ? data.services.find((s) => gaps.has(s.id)) : undefined;
+  return (
+    <span>
+      <span className="dot warning" />
+      {number(gaps.size)}{' '}
+      {gaps.size === 1 ? 'collection gap' : 'collection gaps'}
+      {firstGap ? ' · ' + firstGap.name : ''}
+    </span>
+  );
+}
+
+function workerPresentation(status: string) {
+  switch (status) {
+    case 'running':
+      return { label: 'Online', pose: 'welcome' } as const;
+    case 'stale':
+      return { label: 'Heartbeat stale', pose: 'warning' } as const;
+    case 'not_started':
+      return { label: 'Not started', pose: 'disconnected' } as const;
+    default:
+      return { label: 'Unverified', pose: 'disconnected' } as const;
+  }
+}
+
+function WorkerSummary({ data, health }: SummaryProps) {
+  const { worker } = health;
+  const heartbeat = data.repair_worker?.last_cycle;
+  const { label, pose } = workerPresentation(worker);
+  return (
+    <Link to="/agents" className="health-item worker">
+      <div>
+        <h2>
+          <span className="health-qualifier">Repair </span>worker
+        </h2>
+        <div className="health-values">
+          <span>
+            <span
+              className={worker === 'running' ? 'dot healthy' : 'dot warning'}
+            />
+            {label}
+          </span>
+          {heartbeat ? <span>Heartbeat {age(heartbeat)}</span> : null}
+          {health.active > 0 ? <span>{health.active} active</span> : null}
+          {health.review > 0 ? <span>{health.review} to review</span> : null}
+          {health.blocked > 0 ? <span>{health.blocked} blocked</span> : null}
+        </div>
+      </div>
+      <Mascot pose={pose} size={40} />
+    </Link>
+  );
+}
+
 export function HealthStrip({
   data,
   health,
   showServices,
-}: {
-  data: Snapshot;
-  health: Summary;
-  showServices: boolean;
-}) {
-  const { fresh, worker, gaps } = health;
-  const heartbeat = data.repair_worker?.last_cycle;
-  const firstGap =
-    gaps.size === 1 ? data.services.find((s) => gaps.has(s.id)) : undefined;
-  const workerLabel =
-    worker === 'running'
-      ? 'Online'
-      : worker === 'stale'
-        ? 'Heartbeat stale'
-        : worker === 'not_started'
-          ? 'Not started'
-          : 'Unverified';
+}: SummaryProps & { readonly showServices: boolean }) {
+  const { fresh } = health;
   const visible = showServices
     ? orderedServices(data.services).slice(0, 6)
     : [];
@@ -108,61 +169,10 @@ export function HealthStrip({
         <div className="health-item">
           <h2>Coverage</h2>
           <div className="health-values">
-            {!fresh ? (
-              <span>
-                <CircleHelp size={14} aria-hidden="true" />
-                Current coverage unverified
-              </span>
-            ) : gaps.size ? (
-              <span>
-                <span className="dot warning" />
-                {number(gaps.size)}{' '}
-                {gaps.size === 1 ? 'collection gap' : 'collection gaps'}
-                {firstGap ? ' · ' + firstGap.name : ''}
-              </span>
-            ) : (
-              <span>
-                <ShieldCheck size={14} aria-hidden="true" />
-                No collection errors recorded
-              </span>
-            )}
+            <Coverage data={data} health={health} />
           </div>
         </div>
-        <Link to="/agents" className="health-item worker">
-          <div>
-            <h2>
-              <span className="health-qualifier">Repair </span>worker
-            </h2>
-            <div className="health-values">
-              <span>
-                <span
-                  className={
-                    worker === 'running' ? 'dot healthy' : 'dot warning'
-                  }
-                />
-                {workerLabel}
-              </span>
-              {heartbeat ? <span>Heartbeat {age(heartbeat)}</span> : null}
-              {health.active > 0 ? <span>{health.active} active</span> : null}
-              {health.review > 0 ? (
-                <span>{health.review} to review</span>
-              ) : null}
-              {health.blocked > 0 ? (
-                <span>{health.blocked} blocked</span>
-              ) : null}
-            </div>
-          </div>
-          <Mascot
-            pose={
-              worker === 'running'
-                ? 'welcome'
-                : worker === 'stale'
-                  ? 'warning'
-                  : 'disconnected'
-            }
-            size={40}
-          />
-        </Link>
+        <WorkerSummary data={data} health={health} />
       </div>
       {visible.length ? (
         <div className="service-strip">
@@ -192,22 +202,26 @@ export function HealthStrip({
   );
 }
 
+function noticeMessage(data: Snapshot, failed: boolean) {
+  if (failed)
+    return 'Connection lost. Showing the last received snapshot. Current service health is unverified.';
+  if (data.monitor.status === 'not_started')
+    return 'Waiting for monitor data. Run opswatch run to start collecting checks.';
+  if (data.monitor.status !== 'running')
+    return 'Monitor readings are stale. Check the local monitor before relying on these results.';
+  if (!data.summary.total)
+    return 'Enable services in Projects to begin monitoring.';
+  return null;
+}
+
 export function HealthNotice({
   data,
   failed,
 }: {
-  data: Snapshot;
-  failed: boolean;
+  readonly data: Snapshot;
+  readonly failed: boolean;
 }) {
-  const message = failed
-    ? 'Connection lost. Showing the last received snapshot. Current service health is unverified.'
-    : data.monitor.status === 'not_started'
-      ? 'Waiting for monitor data. Run opswatch run to start collecting checks.'
-      : data.monitor.status !== 'running'
-        ? 'Monitor readings are stale. Check the local monitor before relying on these results.'
-        : !data.summary.total
-          ? 'Enable services in Projects to begin monitoring.'
-          : null;
+  const message = noticeMessage(data, failed);
   if (!message) return null;
   return (
     <Alert role="status" className="health-notice">

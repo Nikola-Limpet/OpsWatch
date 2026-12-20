@@ -2,11 +2,19 @@ import { Button } from '@/components/ui/button';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
 import { Badge, Empty, number, timestamp } from '../../components';
+import type { Health, QuerySample } from '../../types';
+
+function queryHealth(query: QuerySample, fresh: boolean): Health {
+  if (!fresh || query.stale) return 'stale';
+  if (query.healthy == null) return 'unknown';
+  return query.healthy ? 'healthy' : 'warning';
+}
 
 export function QueriesPage() {
   const { data, isError } = useSnapshot();
   const [limit, setLimit] = useState(20);
   if (!data) return null;
+  const fresh = !isError && data.monitor.status === 'running';
   return (
     <section className="panel">
       <div className="panel-header">
@@ -24,17 +32,7 @@ export function QueriesPage() {
         >
           <div className="query-heading">
             <strong>{query.name}</strong>
-            <Badge
-              status={
-                isError || query.stale || data.monitor.status !== 'running'
-                  ? 'stale'
-                  : query.healthy == null
-                    ? 'unknown'
-                    : query.healthy
-                      ? 'healthy'
-                      : 'warning'
-              }
-            />
+            <Badge status={queryHealth(query, fresh)} />
           </div>
           <div className="query-meta">
             <span>

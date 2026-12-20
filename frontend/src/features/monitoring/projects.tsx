@@ -263,8 +263,8 @@ export function ProjectsPage() {
           <div className="filters service-filters">
             <InputGroup className="search">
               <InputGroupInput
+                id="service-search"
                 type="search"
-                aria-label="Search projects or services"
                 placeholder="Search projects or services…"
                 value={search}
                 onChange={(event) => {
@@ -272,8 +272,9 @@ export function ProjectsPage() {
                   resetPage();
                 }}
               />
-              <InputGroupAddon>
+              <InputGroupAddon htmlFor="service-search">
                 <Search aria-hidden="true" />
+                <span className="sr-only">Search projects or services</span>
               </InputGroupAddon>
             </InputGroup>
             <NativeSelect

@@ -21,7 +21,7 @@ import {
   WandSparkles,
 } from "lucide-react";
 import { Conversation } from "./chat";
-import { Mascot } from "../../brand";
+import { Mascot, studioPose } from "../../brand";
 import {
   ContextPanel,
   ErrorNotice,
@@ -184,13 +184,14 @@ export function StudioPage() {
               </div>
               <InputGroup className="studio-search">
                 <InputGroupInput
-                  aria-label="Search sessions"
+                  id="session-search"
                   placeholder="Search sessions…"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
                 />
-                <InputGroupAddon>
+                <InputGroupAddon htmlFor="session-search">
                   <Search aria-hidden="true" />
+                  <span className="sr-only">Search sessions</span>
                 </InputGroupAddon>
               </InputGroup>
               <label className="studio-archive-toggle">
@@ -266,16 +267,7 @@ export function StudioPage() {
             ) : (
               <>
                 <section className="panel studio-start">
-                  <Mascot
-                    pose={
-                      role === "report"
-                        ? "glasses"
-                        : role === "improvement"
-                          ? "repairing"
-                          : "welcome"
-                    }
-                    size={96}
-                  />
+                  <Mascot pose={studioPose(role, "welcome")} size={96} />
                   <h2>Start with your application context</h2>
                   <p>
                     Create a scoped conversation to investigate recorded

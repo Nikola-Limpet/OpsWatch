@@ -27,10 +27,10 @@ const styleNotices: Plugin = {
         'tw-animate-css': './node_modules/tw-animate-css/LICENSE',
       };
       for (const [name, path] of Object.entries(files)) {
-        const license = readFileSync(
-          new URL(path, import.meta.url),
-          'utf8',
-        ).replace(/[ \t]+$/gm, '');
+        const license = readFileSync(new URL(path, import.meta.url), 'utf8')
+          .split('\n')
+          .map((line) => line.trimEnd())
+          .join('\n');
         notices.source += `\n\n## ${name}\n\n${license.trim()}\n`;
       }
     },

@@ -23,7 +23,7 @@ const poses = {
 
 export type MascotPose = keyof typeof poses;
 
-export function BrandSymbol({ size = 28 }: { size?: number }) {
+export function BrandSymbol({ size = 28 }: { readonly size?: number }) {
   return (
     <img
       className="brand-symbol"
@@ -41,8 +41,8 @@ export function Mascot({
   pose = 'welcome',
   size = 112,
 }: {
-  pose?: MascotPose;
-  size?: number;
+  readonly pose?: MascotPose;
+  readonly size?: number;
 }) {
   return (
     <img
@@ -56,6 +56,15 @@ export function Mascot({
       decoding="async"
     />
   );
+}
+
+export function studioPose(
+  role: string,
+  chatPose: 'welcome' | 'investigating',
+): MascotPose {
+  if (role === 'report') return 'glasses';
+  if (role === 'improvement') return 'repairing';
+  return chatPose;
 }
 
 export function workPose(status: string): MascotPose {

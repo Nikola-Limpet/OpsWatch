@@ -140,9 +140,15 @@ function preferReview(job: PullRequestReview, previous: PullRequestReview) {
 
 // A favorable verdict on the visible portion cannot clear the entire PR.
 function withCoverage(job: PullRequestReview): PullRequestReview {
-  return job.coverage_limited && job.status === 'passed'
-    ? { ...job, status: 'partial' }
-    : job;
+  const progress = job.review_progress;
+  const filtered =
+    progress && (progress.omitted_files > 0 || progress.masked_lines > 0);
+  if (!job.coverage_limited && !filtered) return job;
+  return {
+    ...job,
+    coverage_limited: true,
+    status: job.status === 'passed' ? 'partial' : job.status,
+  };
 }
 
 export function reviewWork(data: Snapshot) {

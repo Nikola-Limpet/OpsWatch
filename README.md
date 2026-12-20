@@ -228,9 +228,10 @@ systemctl --user enable --now opswatch-reviews
 Manual requests never post to GitHub. To review new PRs and new pushes to open PRs across
 your own repositories, replace `YOUR_LOGIN` with the signed-in GitHub username. Include
 `--post-comments` only if you want one GitHub comment with both reviewers' findings.
-Account mode includes accessible private repositories. The local filter hides detected
-secrets before sending code to Codex. When only part of a PR can be reviewed, the dashboard
-and GitHub comment flag it for manual inspection. A fully hidden diff stays local.
+Account mode includes accessible private repositories. OpsWatch filters each file locally
+before either agent sees it. Both agents review all eligible changes in batches of up to
+128 KiB each. The dashboard and GitHub comment show coverage and identify how many files
+or lines need manual inspection. Fully hidden, unverified or oversized diffs stay local.
 
 ```sh
 uv run opswatch auto-reviews on --account YOUR_LOGIN --post-comments
@@ -239,8 +240,10 @@ uv run opswatch reviews
 ```
 
 Activation records existing PRs without reviewing them. The worker checks every two
-minutes while online. By default, manual and automatic requests share four review pairs
-per rolling 24 hours. Excess automatic requests wait for capacity. Run
+minutes while online. By default, manual and automatic requests share four PR reviews
+per rolling 24 hours. One PR revision uses one slot and two Codex calls per batch.
+A diff near the 32 MiB input limit can use hundreds of calls. Excess automatic requests
+wait for capacity. Run
 `uv run opswatch auto-reviews off` to stop discovery and pending comments. See the
 [review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
 drafts, revision checks and delivery retries.

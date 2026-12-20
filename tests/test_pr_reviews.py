@@ -125,6 +125,8 @@ class ReviewCommands:
             "baseRefOid": "b" * 40,
             "headRefOid": HEAD,
             "changedFiles": 1,
+            "additions": 1,
+            "deletions": 1,
         }
         self.diff = DIFF
         self.prompts = []
@@ -132,6 +134,9 @@ class ReviewCommands:
         self.after_review = {}
 
     async def run(self, argv, **kwargs):
+        if argv[:2] == ["gh", "api"]:
+            # An incomplete provider diff without a verifiable merge base must fail closed.
+            return ""
         if argv[:3] in (["gh", "pr", "view"], ["gh", "pr", "diff"]):
             assert argv[3] == "17"
             assert argv[argv.index("--repo") + 1] == "owner/web"
@@ -224,6 +229,7 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
     config, store, jobs = workspace
     commands.metadata["isDraft"] = False
     commands.diff = DIFF + '+token = "sensitive-input"\n'
+    commands.metadata["additions"] = 2
     commands.results[1] = {
         "verdict": verdict,
         "summary": "cart.py:1 ghp_sensitiveoutput",
@@ -598,3 +604,127 @@ def test_changed_mapping_does_not_reuse_old_base_or_its_reservation(workspace):
     assert new["id"] != old["id"]
     assert jobs.claim()["base"] == "next"
     assert jobs.claim() is None
+
+
+def large_pr(commands, *, filtered=False):
+    files = []
+    for n in range(3):
+        path = f"part{n}.py"
+        files.append(
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1 +1 @@\n-old()\n+run_part_{n}('" + "x" * 73000 + "')\n"
+        )
+    if filtered:
+        files[1] = files[1].replace("+1 @@", "+1,2 @@") + '+token = "synthetic-hidden-value"\n'
+        files.append("diff --git a/.env b/.env\n@@ -0,0 +1 @@\n+synthetic-hidden-file\n")
+    commands.diff = "".join(files)
+    commands.metadata.update(
+        changedFiles=len(files), additions=5 if filtered else 3, deletions=3, isDraft=False
+    )
+    commands.results = [dict(verdict="pass", summary=f"Batch notes {n}", findings=[]) for n in range(6)]
+
+
+async def run_account_pr(workspace):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
+    store.set("review_account", scope)
+    repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
+    jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
+    await jobs.execute(jobs.claim())
+    return review_snapshot(config, store.db)["pr_reviews"][0]
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot(
+    workspace, commands, monkeypatch, filtered
+):
+    config, store, jobs = workspace
+    config.repair.max_reviews_per_day = 1
+    large_pr(commands, filtered=filtered)
+    gate = asyncio.Barrier(2)
+    progress = []
+
+    async def run_pair(argv, **kwargs):
+        if argv[0] == "codex":
+            row = review_snapshot(config, store.db)["pr_reviews"][0]
+            assert row["status"] == "reviewing"
+            progress.append(row["review_progress"]["completed"])
+            await gate.wait()
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", run_pair)
+    async with asyncio.timeout(10):
+        result = await run_account_pr(workspace)
+    assert progress == [0, 0, 1, 1, 2, 2]
+    assert result["status"] == ("partial" if filtered else "passed")
+    assert result["comment_status"] == "pending"
+    assert result["review_progress"] == dict(
+        batches=3,
+        completed=3,
+        files=4 if filtered else 3,
+        omitted_files=int(filtered),
+        masked_lines=int(filtered),
+    )
+    assert len(result["reviews"]) == 2
+    for n in range(3):
+        first, second = commands.prompts[2 * n : 2 * n + 2]
+        assert first != second
+        for prompt in (first, second):
+            assert f"batch {n + 1} of 3" in prompt
+            assert f"run_part_{n}" in prompt
+            assert "synthetic-hidden" not in prompt
+            assert ("partial review" in prompt) is filtered
+    body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "completed all 3 batches" in body
+    assert ("Partial review" in body) is filtered
+    assert "synthetic-hidden" not in body
+    assert "run_part_" not in str(result)
+    assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
+    with pytest.raises(ValueError, match="Daily PR review limit"):
+        jobs.enqueue(result["repository"], 18)
+
+
+async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comment(workspace, commands):
+    large_pr(commands)
+    commands.results[0].update(
+        verdict="changes_requested",
+        summary="ghp_synthetic_hidden_summary",
+        findings=["first.py:1 regression"],
+    )
+    commands.results[5].update(
+        verdict="changes_requested", findings=["last.py:9 bug", "last.py:10 ghp_synthetic_hidden_report"]
+    )
+    result = await run_account_pr(workspace)
+    assert result["status"] == "changes_requested"
+    assert result["comment_status"] == "pending"
+    body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert body.count("first.py:1 regression") == body.count("last.py:9 bug") == 1
+    assert "last.py:10 [redacted]" in body
+    assert "synthetic_hidden" not in str(commands.prompts) + str(result) + body
+    assert "Batch notes 1" not in commands.prompts[2]
+    assert "Batch notes 1" in commands.prompts[3]
+
+
+async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
+    large_pr(commands)
+    commands.results[2] = TimeoutError("private failure")
+    result = await run_account_pr(workspace)
+    assert len(commands.prompts) == 4
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert result["review_progress"]["completed"] == 1
+    assert "private failure" not in str(result)
+    with pytest.raises(ValueError):
+        _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+
+
+async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands):
+    large_pr(commands)
+    commands.after_review = {"headRefOid": "f" * 40}
+    result = await run_account_pr(workspace)
+    assert len(commands.prompts) == 2
+    assert result["review_progress"]["completed"] == 1
+    assert result["status"] == "blocked"
+    assert not result["reviews"]
+    assert result["comment_status"] == "skipped"

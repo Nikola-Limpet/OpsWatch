@@ -383,3 +383,47 @@ async def test_ambiguous_post_is_not_reported_as_delivered(github):
     respond(github, ACTOR, [], ACTOR, PULL, POSTED | {"user": {"id": 99}})
     with pytest.raises(RuntimeError, match="did not confirm"):
         await publish()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"completed": 1},
+        {"files": False},
+        {"omitted_files": 1},
+        {"masked_lines": 1},
+        {"batches": "2"},
+        {"completed": 3},
+    ],
+)
+async def test_incomplete_or_inconsistent_batch_counts_prevent_publication(github, change):
+    progress = dict(batches=2, completed=2, files=3, omitted_files=0, masked_lines=0)
+    records = [dict(r, coverage_limited=False, review_progress=progress) for r in [BUGS, QUALITY]]
+    records[1]["review_progress"] = progress | change
+    with pytest.raises(ValueError):
+        await publish(results=records)
+    records[0]["review_progress"] = progress | change
+    with pytest.raises(ValueError):
+        await publish(results=records)
+    github.assert_not_awaited()
+
+
+async def test_combined_comment_fits_after_escaping_all_findings(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    progress = dict(batches=4, completed=4, files=5, omitted_files=1, masked_lines=1)
+    records = [
+        dict(
+            BUGS,
+            role=role,
+            coverage_limited=True,
+            review_progress=progress,
+            findings=[f"app.py:{n} " + "@🌱" * 280 for n in range(20)],
+        )
+        for role in ("bugs", "quality")
+    ]
+    await publish(results=records)
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert len(body.encode()) < 65536
+    assert body.count("app.py:19") == 2 and "@" not in body
+    assert "1 file excluded" in body and "1 line masked" in body
+    assert body.endswith(MARKER)

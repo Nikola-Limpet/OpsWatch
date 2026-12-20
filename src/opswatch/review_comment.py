@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from .process import run
 from .repairs import _github_environment, repair_environment
 from .review_safety import safe_report_text
-from .reviewers import Review
+from .reviewers import CombinedReview, Review, completed_progress
 
 _LABELS = {"bugs": "Bug review", "quality": "Code quality"}
 _PAGE_SIZE = 100
@@ -33,7 +33,16 @@ def _line(text: str) -> str:
     # cannot emit Markdown, HTML, bot commands, or a second delivery marker.
     clean = _SENSITIVE.sub("[redacted]", safe_report_text(text, 700))
     plain = " ".join(clean.split()).replace("`", "'").replace("@", "[at]").replace("<!--", "[comment]")
-    return "`" + "".join(c for c in plain if c.isprintable()) + "`"
+    # Escaping can expand model output. Keep the combined comment bounded even
+    # when each reviewer has twenty long, multibyte findings.
+    printable = "".join(c for c in plain if c.isprintable())
+    if len(printable.encode()) > 1400:
+        printable = printable.encode()[:1397].decode(errors="ignore") + "…"
+    return "`" + printable + "`"
+
+
+def _count(value, noun):
+    return f"{value} {noun}" if value == 1 else f"{value} {noun}s"
 
 
 def _marker(head: str, base_sha: str) -> str:
@@ -42,7 +51,8 @@ def _marker(head: str, base_sha: str) -> str:
 
 def _checked_review(record: dict) -> Review:
     try:
-        result = Review.model_validate({key: record.get(key) for key in Review.model_fields})
+        schema = CombinedReview if record.get("review_progress", {}).get("batches", 1) > 1 else Review
+        result = schema.model_validate({key: record.get(key) for key in Review.model_fields})
     except ValidationError:
         raise ValueError("Incomplete review results") from None
     if result.verdict == "blocked":
@@ -58,13 +68,28 @@ def _body(head: str, reviews: list[dict], *, base_sha: str) -> str:
     if not all(isinstance(flag, bool) for flag in coverage) or coverage[0] != coverage[1]:
         raise ValueError("Both reviewers must agree on review coverage")
     limited = coverage[0]
+    progress = completed_progress(reviews)
     lines = [f"## OpsWatch review · `{head[:12]}`"]
+    if progress:
+        lines.extend(
+            (
+                "",
+                (
+                    f"Both reviewers completed all {progress['batches']} batches. "
+                    if progress["batches"] > 1
+                    else ""
+                )
+                + f"{_count(progress['files'], 'file')} changed · "
+                f"{_count(progress['omitted_files'], 'file')} excluded · "
+                f"{_count(progress['masked_lines'], 'line')} masked",
+            )
+        )
     if limited:
         lines.extend(
             (
                 "",
                 "> **Partial review**",
-                "> Some changes were omitted by the privacy, file type or size filters. "
+                "> Some changes were omitted by the local safety filters. "
                 "Please inspect those changes manually.",
             )
         )

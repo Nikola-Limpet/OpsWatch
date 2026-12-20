@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 import sys
+from io import StringIO
 from typing import NamedTuple
 
 from .redact import SECRET_KEY, redact_text
+from .review_batches import MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
 
-MAX_PATCH_BYTES = 128 * 1024
 _KEY_BOUNDARY = re.compile(r"-----(?:BEGIN|END) [^\r\n]*PRIVATE KEY-----", re.I)
 _TOKEN = re.compile(
     r"(?i)(?:gh[oprsu]_|github_pat_|(?<!\w)sk-|xox[baprs]-|glpat-|sk_live_|rk_live_)"
@@ -25,11 +26,27 @@ _LOCATION = re.compile(r"^[\w./-]+\.\w{1,12}:\d+\b")
 _FILE = re.compile(r"^diff --git ", re.MULTILINE)
 _HEADER = re.compile(r"diff --git a/([^\s\"\\]+) b/([^\s\"\\]+)")
 _OMITTED = "[line omitted]"
+_YAML = re.compile(r"\.ya?ml(?:[.\s]|$)", re.I)
 
 
 class ReviewInput(NamedTuple):
-    text: str
-    limited: bool
+    batches: tuple[str, ...]
+    files: int
+    omitted_files: int
+    masked_lines: int
+
+    @property
+    def limited(self):
+        return bool(self.omitted_files or self.masked_lines)
+
+    def progress(self, completed: int):
+        return {
+            "batches": len(self.batches),
+            "completed": completed,
+            "files": self.files,
+            "omitted_files": self.omitted_files,
+            "masked_lines": self.masked_lines,
+        }
 
 
 def _sensitive_fields(text):
@@ -53,7 +70,7 @@ def safe_report_text(text: str, limit: int) -> str:
 
 
 def _unsafe_file(block):
-    if len(block.encode()) > MAX_PATCH_BYTES or "\ufffd" in block or "\x00" in block:
+    if "\ufffd" in block or "\x00" in block:
         return True
     header = _HEADER.fullmatch(block.partition("\n")[0])
     if not header or any(_PATH.search(path) for path in header.groups()):
@@ -67,61 +84,76 @@ def _unsafe_file(block):
     return False
 
 
-def _visible_changes(lines):
-    # If the only new lines are hidden, do not present the removed code as a deletion.
-    additions = [line for line in lines if line.startswith("+") and not line.startswith("+++ ")]
-    changes = additions or [line for line in lines if line.startswith("-") and not line.startswith("--- ")]
-    return any(line[1:].strip() not in {"", _OMITTED} for line in changes)
+def _ambiguous_value(content, yaml_file):
+    for field in _sensitive_fields(content):
+        if not _SCALAR.fullmatch(content, field.end()):
+            return True
+        # In YAML even a plain scalar can continue on later indented lines,
+        # including a context line on just one side of a replacement.
+        if yaml_file and ":" in field[0] and content[field.end()] not in "\"'":
+            return True
+    return False
 
 
 def _safe_file(block):
     if _unsafe_file(block):
-        return ""
-    # Compare with the full existing redactor to catch environment secrets, userinfo,
-    # email addresses and encoded parameters. A change across lines hides the file.
-    lines = block.split("\n")
-    masked = redact_text(block, sys.maxsize).split("\n")
-    if len(lines) != len(masked):
-        return ""
-    for index, (line, clean) in enumerate(zip(lines, masked, strict=True)):
-        if line == clean and not _sensitive(line):
-            continue
-        if not line.startswith((" ", "+", "-")) or line.startswith(("--- ", "+++ ")):
-            return ""
-        if any(not _SCALAR.fullmatch(line, field.end()) for field in _sensitive_fields(line)):
-            return ""
-        lines[index] = line[0] + _OMITTED
-    return "\n".join(lines) if _visible_changes(lines) else ""
-
-
-def _priority(block):
-    path = block.partition("\n")[0].casefold()
-    if "/tests/" in path or ".test." in path or path.endswith((".md", ".lock")):
-        return 2
-    if "/dashboard_assets/" in path or path.endswith((".min.js", ".min.css", "package-lock.json")):
-        return 3
-    return 1
+        return "", 0
+    # Screen the WHOLE file first. Splitting anything earlier can put a credential's
+    # name and value or the ends of a private key in separate reviewer prompts.
+    masked = redact_text(block, sys.maxsize)
+    if block.count("\n") != masked.count("\n"):
+        return "", 0
+    lines = StringIO()
+    yaml_file = _YAML.search(block.partition("\n")[0])
+    hidden = 0
+    added = visible_addition = visible_deletion = False
+    for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
+        content = line.removesuffix("\n")
+        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
+        if change and content.startswith("+"):
+            added = True
+        if line != clean or _sensitive(content):
+            if not change or _ambiguous_value(content, yaml_file):
+                return "", 0
+            lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
+            hidden += 1
+        else:
+            lines.write(line)
+            if change and content[1:].strip():
+                visible_addition |= content[0] == "+"
+                visible_deletion |= content[0] == "-"
+    # Do not misrepresent a hidden replacement as a deletion.
+    if hidden and not (visible_addition if added else visible_deletion):
+        return "", 0
+    if (
+        not added
+        and not visible_deletion
+        and not re.search(
+            r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", block, re.M
+        )
+    ):
+        return "", 0
+    return lines.getvalue(), hidden
 
 
 def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
-    """Keep whole files within the prompt budget. Repairs require complete coverage."""
+    """Filter locally, then batch eligible PR changes. Repair publication stays single-pass."""
     if not patch.startswith("diff --git "):
         raise ValueError("Review requires a nonempty unified diff")
+    size = len(patch.encode())
+    if size > MAX_DIFF_BYTES:
+        raise ValueError("The PR diff exceeds the 32 MiB local review limit. Inspect it manually.")
+    if not allow_partial and size > MAX_PATCH_BYTES:
+        raise ValueError("This repair exceeds the single-review limit. Inspect the changes manually.")
     starts = [match.start() for match in _FILE.finditer(patch)]
-    blocks = [patch[start:end] for start, end in zip(starts, [*starts[1:], len(patch)], strict=True)]
-    remaining = MAX_PATCH_BYTES
-    included = {}
-    limited = False
-    for index in sorted(range(len(blocks)), key=lambda i: _priority(blocks[i])):
-        block = blocks[index]
-        safe = _safe_file(block)
-        size = len(safe.encode())
-        if not safe or size > remaining:
-            limited = True
-            continue
-        included[index] = safe
-        limited |= safe != block
-        remaining -= size
-    if not included or (limited and not allow_partial):
+    included = []
+    masked_lines = 0
+    for start, end in zip(starts, [*starts[1:], len(patch)], strict=True):
+        safe, hidden = _safe_file(patch[start:end])
+        if safe:
+            included.append(safe)
+            masked_lines += hidden
+    omitted = len(starts) - len(included)
+    if not included or (not allow_partial and (omitted or masked_lines)):
         raise ValueError("No safe complete review is available. Inspect the changes manually.")
-    return ReviewInput("".join(included[i] for i in sorted(included)), limited)
+    return ReviewInput(tuple(pack_files(included)), len(starts), omitted, masked_lines)

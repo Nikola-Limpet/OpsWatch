@@ -1,6 +1,7 @@
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Field, FieldLabel } from '@/components/ui/field';
+import { Progress } from '@/components/ui/progress';
 import { Hint } from '@/components/hint';
 import { SelectMenu } from '@/components/select-menu';
 import {
@@ -155,8 +156,9 @@ export function ReviewForm({
       <div>
         <h3>Review a pull request</h3>
         <p className="muted">
-          Two local agents check an open PR’s diff for bugs and code quality.
-          Manual reviews stay local. These results won’t be posted on GitHub.
+          Both agents check each batch for bugs and code quality. Large PRs
+          use more Codex calls but still take one review slot. Manual reviews
+          stay local.
         </p>
       </div>
       <div className="pr-review-fields">
@@ -289,15 +291,51 @@ function ReviewMetadata({
   );
 }
 
+function BatchProgress({ job }: { readonly job: PullRequestReview }) {
+  const progress = job.review_progress;
+  if (!progress || progress.batches <= 1) return null;
+  const { completed, batches, files } = progress;
+  const label = `${completed} of ${batches} batches reviewed by both agents`;
+  return (
+    <div className="agent-row-meta tabular-nums">
+      {job.status === 'reviewing' ? (
+        <Progress
+          className="max-w-40"
+          aria-label={`Review batches for ${job.id}`}
+          value={(completed / batches) * 100}
+          aria-valuetext={label}
+        />
+      ) : null}
+      <span>{label}</span>
+      <span>
+        {files} changed {files === 1 ? 'file' : 'files'}
+      </span>
+    </div>
+  );
+}
+
+function coverageNotice(progress: PullRequestReview['review_progress']) {
+  const omitted = progress?.omitted_files ?? 0;
+  const masked = progress?.masked_lines ?? 0;
+  const details = [
+    omitted && `${omitted} ${omitted === 1 ? 'file' : 'files'} omitted`,
+    masked && `${masked} ${masked === 1 ? 'line' : 'lines'} masked`,
+  ].filter(Boolean);
+  return details.length
+    ? details.join(' and ')
+    : 'Partial review. Sensitive lines or files, binary data, or generated code were omitted';
+}
+
 function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   const limited = job.status === 'partial' || job.coverage_limited;
   return (
     <>
+      <BatchProgress job={job} />
       {limited ? (
         <p className="agent-summary">
           <span className="warning">
-            Partial review. Sensitive lines or files, binary data, or generated
-            code were omitted. Check the hidden changes manually.
+            {coverageNotice(job.review_progress)}. Check the hidden changes
+            manually.
           </span>
         </p>
       ) : null}
@@ -309,7 +347,9 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
       <ReviewFindings
         limited={limited}
         reviews={job.reviews}
-        reviewing={job.status === 'reviewing'}
+        reviewing={
+          job.status === 'reviewing' && (job.review_progress?.batches ?? 1) <= 1
+        }
       />
     </>
   );

@@ -79,6 +79,13 @@ export interface PullRequestReview {
   automatic?: boolean;
   superseded?: boolean;
   coverage_limited?: boolean;
+  review_progress?: {
+    batches: number;
+    completed: number;
+    files: number;
+    omitted_files: number;
+    masked_lines: number;
+  } | null;
   comment_status?: 'pending' | 'posted' | 'failed' | 'skipped' | null;
   comment_url?: string | null;
   repository: string;

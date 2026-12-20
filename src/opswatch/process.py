@@ -18,6 +18,7 @@ async def run(
     timeout: int = 30,
     stdin: str | None = None,
     cwd: str | None = None,
+    stdout_limit: int = MAX_OUTPUT,
 ) -> str:
     process = await asyncio.create_subprocess_exec(
         *argv,
@@ -29,11 +30,11 @@ async def run(
         stderr=asyncio.subprocess.PIPE,
     )
 
-    async def read(stream):
+    async def read(stream, limit):
         result = bytearray()
         while chunk := await stream.read(65536):
             result.extend(chunk)
-            if len(result) > MAX_OUTPUT:
+            if len(result) > limit:
                 raise RuntimeError(f"{argv[0]} exceeded the output limit")
         return result.decode("utf-8", errors="replace")
 
@@ -47,7 +48,12 @@ async def run(
     # the cap, cancel its siblings before draining the killed child to EOF.
     tasks = [
         asyncio.create_task(operation)
-        for operation in (read(process.stdout), read(process.stderr), write(), process.wait())
+        for operation in (
+            read(process.stdout, stdout_limit),
+            read(process.stderr, MAX_OUTPUT),
+            write(),
+            process.wait(),
+        )
     ]
     try:
         stdout, stderr, _, code = await asyncio.wait_for(asyncio.gather(*tasks), timeout)

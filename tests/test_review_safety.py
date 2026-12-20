@@ -240,3 +240,53 @@ def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):
     monkeypatch.setattr("opswatch.review_safety.MAX_DIFF_BYTES", len(VISIBLE.encode()) - 1)
     with pytest.raises(ValueError, match="local review limit"):
         prepare_review(VISIBLE, allow_partial=True)
+
+
+def test_minified_paired_replacement_elides_unchanged_edges_into_single_batch():
+    prefix = "a" * 10000 + "ខ" * 300 + ".before{display:flex}"
+    suffix = ".after{gap:4px}" + "🌿" * 400 + "b" * 150000
+    inserted = ".max-w-40{max-width:calc(var(--spacing) * 40)}"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n+{prefix}{inserted}{suffix}\n"
+    )
+    result = prepare_review(raw, allow_partial=True)
+    assert not result.limited
+    assert len(result.batches) == 1
+    batch = result.batches[0]
+    assert len(batch.encode()) < 4096
+    assert "[paired fragments at UTF-8 bytes -" in batch
+    assert "unchanged edges elided]" in batch
+    assert inserted in batch
+    assert ".before{display:flex}" in batch
+    assert ".after{gap:4px}" in batch
+
+
+def test_minified_paired_replacement_with_large_middle_preserves_true_offsets():
+    prefix = "p" * 20000
+    suffix = "s" * 20000
+    old_mid = "ខ" * 54000
+    new_mid = "🌿" * 41000
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{old_mid}{suffix}\n+{prefix}{new_mid}{suffix}\n"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert len(batches) >= 2
+    first_header = [line for line in batches[0].splitlines() if line.startswith("@@ ")][0]
+    expected_start = len(prefix.encode()) - 512
+    assert f"-{expected_start} +{expected_start}; unchanged edges elided]" in first_header
+    reconstructed_old = "".join(
+        line[1:]
+        for b in batches
+        for line in b.splitlines()
+        if line.startswith("-") and not line.startswith("--- ")
+    )
+    reconstructed_new = "".join(
+        line[1:]
+        for b in batches
+        for line in b.splitlines()
+        if line.startswith("+") and not line.startswith("+++ ")
+    )
+    assert old_mid in reconstructed_old
+    assert new_mid in reconstructed_new

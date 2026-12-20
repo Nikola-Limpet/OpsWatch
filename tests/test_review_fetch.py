@@ -164,3 +164,16 @@ async def test_real_git_fallback_reads_over_four_mib_without_checking_out_or_dif
     assert "generated text" not in patch
     assert "unrelated" not in patch
     assert patch.endswith("+last line\n")
+
+    # GitHub's PR metadata counts text lines even for .gitattributes -diff files.
+    patch_with_github_counts = await fetch_diff(
+        JOB, ARGS, env, Revision(base, head, 3, "main", 4100, 0), runner=local
+    )
+    assert patch_with_github_counts == patch
+
+
+async def test_git_fallback_still_rejects_missing_file_even_when_binary_present():
+    binary_only = "diff --git a/app.css b/app.css\nBinary files a/app.css and b/app.css differ\n"
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", binary_only])
+    with pytest.raises(ValueError, match="does not cover"):
+        await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)

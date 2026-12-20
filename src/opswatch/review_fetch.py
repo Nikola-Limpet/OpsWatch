@@ -23,11 +23,11 @@ class Revision(NamedTuple):
     deletions: int
 
 
-def _complete(patch, revision):
+def _complete(patch, revision, *, allow_binary_omission=False):
     # A truncated last file can still have a perfectly valid file header.
     if not patch.startswith("diff --git ") or not patch.endswith("\n"):
         return False
-    files = additions = deletions = 0
+    files = additions = deletions = binary_files = 0
     hunk = False
     for line in diff_lines(patch):
         if line.startswith("diff --git "):
@@ -35,10 +35,23 @@ def _complete(patch, revision):
             hunk = False
         elif line.startswith("@@ "):
             hunk = True
+        elif not hunk and (line.startswith("Binary files ") or line.startswith("GIT binary patch")):
+            binary_files += 1
         elif hunk:
             additions += line.startswith("+")
             deletions += line.startswith("-")
-    return (files, additions, deletions) == (revision.files, revision.additions, revision.deletions)
+    if files != revision.files:
+        return False
+    if (additions, deletions) == (revision.additions, revision.deletions):
+        return True
+    # Pinned local git diff honors .gitattributes (-diff), emitting binary
+    # markers for marked text assets while GitHub still counts their lines.
+    return (
+        allow_binary_omission
+        and binary_files > 0
+        and additions <= revision.additions
+        and deletions <= revision.deletions
+    )
 
 
 async def _git_diff(github, base, head, env, runner):
@@ -144,6 +157,6 @@ async def fetch_diff(job, args, env, revision, *, runner):
             limit = MAX_DIFF_BYTES // (1024 * 1024)
             raise ValueError(f"PR diff exceeded the {limit} MiB input limit. Review manually.") from None
         raise RuntimeError("Could not read the pinned PR diff") from None
-    if not _complete(patch, revision):
+    if not _complete(patch, revision, allow_binary_omission=True):
         raise ValueError("The diff does not cover all reported files and changes. Review manually.")
     return patch

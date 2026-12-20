@@ -731,12 +731,30 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
 
-async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands):
+async def test_inconclusive_batch_still_allows_later_findings_but_no_comment(workspace, commands):
     large_pr(commands)
+    commands.results[2].update(verdict="blocked", summary="Cannot assess this fragment.")
+    commands.results[5].update(verdict="changes_requested", findings=["part2.py:1 missing validation"])
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 6
+    assert result["review_progress"]["completed"] == 2
+    assert "part2.py:1 missing validation" in str(result["reviews"])
+    assert "Batch 2 of 3 was blocked" in str(result["reviews"])
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    with pytest.raises(ValueError):
+        _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+
+
+@pytest.mark.parametrize("inconclusive", [False, True])
+async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands, inconclusive):
+    large_pr(commands)
+    if inconclusive:
+        commands.results[0].update(verdict="blocked", summary="Cannot assess this fragment.")
     commands.after_review = {"headRefOid": "f" * 40}
     result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
-    assert result["review_progress"]["completed"] == 1
+    assert result["review_progress"]["completed"] == int(not inconclusive)
     assert result["status"] == "blocked"
     assert not result["reviews"]
     assert result["comment_status"] == "skipped"

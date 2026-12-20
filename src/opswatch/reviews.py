@@ -419,7 +419,7 @@ class PullRequests:
                 self._start(job, identity, revision)
                 started = True
 
-            async def progress(counts):
+            async def progress(counts, *, check_revision=False):
                 with self.db as db:
                     active = db.execute(
                         "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
@@ -427,10 +427,7 @@ class PullRequests:
                     ).rowcount
                 if not active:
                     raise ValueError("This review request is no longer active.")
-                if (
-                    0 < counts["completed"] < counts["batches"]
-                    and await self._revision(job, args, env) != revision
-                ):
+                if check_revision and await self._revision(job, args, env) != revision:
                     raise ValueError("PR changed between review batches. Request a new review.")
 
             # Published reviews never include private workspace preferences or incident context.

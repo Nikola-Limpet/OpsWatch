@@ -171,7 +171,8 @@ def test_huge_utf8_line_is_covered_by_numbered_fragments_without_losing_characte
     long_line = "xច🌿" * 52000 + "END"
     raw = patch("big.ts", "+" + long_line + "\n+after()")
     result = prepare_review(raw, allow_partial=True)
-    assert not result.limited and len(result.batches) >= 3
+    assert not result.limited
+    assert len(result.batches) >= 3
     reconstructed = ""
     for batch in result.batches:
         assert len(batch.encode()) <= MAX_PATCH_BYTES
@@ -189,12 +190,40 @@ def test_split_hunk_keeps_correct_old_and_new_line_numbers():
     raw = (
         "diff --git a/work.py b/work.py\n--- a/work.py\n+++ b/work.py\n"
         "@@ -70,3 +100,3 @@ method\n"
-        " context\n-" + "x" * 70000 + "\n+" + "y" * 70000 + "\n tail\n"
+        "-" + "x" * 70000 + "\n context\n+" + "y" * 70000 + "\n tail\n"
     )
     first, second = prepare_review(raw, allow_partial=True).batches
-    assert "@@ -70,2 +100,1 @@\n context\n-" in first
+    assert "@@ -70,2 +100,1 @@\n-" in first
+    assert first.endswith("\n context\n")
     assert "@@ -72,1 +101,2 @@\n+" in second
     assert second.endswith("\n tail\n")
+
+
+@pytest.mark.parametrize("marker", ["", "\\ No newline at end of file\n"])
+def test_paired_replacements_show_both_versions_and_preserve_every_utf8_byte(marker):
+    old = "ខ" * 54000 + "old end"
+    new = "🌿" * 41000 + "new end"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{old}\n{marker}+{new}\n{marker}"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert len(batches) == 3
+    before = after = ""
+    for index, batch in enumerate(batches):
+        assert len(batch.encode()) <= MAX_PATCH_BYTES
+        if marker:
+            assert batch.count(marker) == (2 if index == len(batches) - 1 else 0)
+            batch = batch.replace(marker, "")
+        header, deletion, addition = batch.splitlines()[-3:]
+        assert header.startswith("@@ -2,1 +2,1 @@ [paired fragments")
+        assert header.endswith(f"-{len(before.encode())} +{len(after.encode())}]")
+        assert deletion.startswith("-")
+        assert addition.startswith("+")
+        before += deletion[1:]
+        after += addition[1:]
+    assert before == old
+    assert after == new
 
 
 def test_mode_changes_and_renames_do_not_require_partial_coverage():
@@ -203,7 +232,8 @@ def test_mode_changes_and_renames_do_not_require_partial_coverage():
         "diff --git a/a.py b/b.py\nsimilarity index 100%\nrename from a.py\nrename to b.py\n"
     )
     result = prepare_review(raw, allow_partial=True)
-    assert not result.limited and result.batches == (raw,)
+    assert not result.limited
+    assert result.batches == (raw,)
 
 
 def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):

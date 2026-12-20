@@ -97,8 +97,10 @@ reviewer receives its own last four filtered summaries as context. **Agent revie
 shows completed batches, changed files, excluded files and masked lines.
 
 The worker checks the PR identity, open state, base branch and both commit IDs around the
-fetch, between batches and after review. A changed revision or failed batch stops the
-review and prevents a GitHub comment. The dashboard and combined comment show up to 20
+fetch, between batches and after review. A changed revision, invalid response or process
+failure stops the review. If an agent cannot assess a particular fragment, the reviewers
+continue with the remaining changes. The incomplete verdict and any findings stay local.
+The dashboard and combined comment show up to 20
 distinct findings from each reviewer, with a count when more findings were reported.
 A review cannot start a repair.
 

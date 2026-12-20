@@ -60,6 +60,16 @@ def _checked_review(record: dict) -> Review:
     return result
 
 
+def _coverage_summary(progress: dict) -> str:
+    batches = progress["batches"]
+    prefix = f"Both reviewers completed all {batches} batches. " if batches > 1 else ""
+    return (
+        f"{prefix}{_count(progress['files'], 'file')} changed · "
+        f"{_count(progress['omitted_files'], 'file')} excluded · "
+        f"{_count(progress['masked_lines'], 'line')} masked"
+    )
+
+
 def _body(head: str, reviews: list[dict], *, base_sha: str) -> str:
     by_role = {r["role"]: r for r in reviews if isinstance(r, dict) and isinstance(r.get("role"), str)}
     if len(reviews) != len(_LABELS) or by_role.keys() != _LABELS.keys():
@@ -71,19 +81,7 @@ def _body(head: str, reviews: list[dict], *, base_sha: str) -> str:
     progress = completed_progress(reviews)
     lines = [f"## OpsWatch review · `{head[:12]}`"]
     if progress:
-        lines.extend(
-            (
-                "",
-                (
-                    f"Both reviewers completed all {progress['batches']} batches. "
-                    if progress["batches"] > 1
-                    else ""
-                )
-                + f"{_count(progress['files'], 'file')} changed · "
-                f"{_count(progress['omitted_files'], 'file')} excluded · "
-                f"{_count(progress['masked_lines'], 'line')} masked",
-            )
-        )
+        lines.extend(("", _coverage_summary(progress)))
     if limited:
         lines.extend(
             (

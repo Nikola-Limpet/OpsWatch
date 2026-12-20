@@ -26,6 +26,9 @@ _FILE = re.compile(r"^diff --git ", re.MULTILINE)
 _HEADER = re.compile(r"diff --git a/([^\s\"\\]+) b/([^\s\"\\]+)")
 _OMITTED = "[line omitted]"
 _YAML = re.compile(r"\.ya?ml(?:[.\s]|$)", re.I)
+_METADATA_CHANGE = re.compile(
+    r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", re.M
+)
 
 
 class ReviewInput(NamedTuple):
@@ -94,6 +97,21 @@ def _ambiguous_value(content, yaml_file):
     return False
 
 
+def _change_marker(line):
+    if line.startswith(("--- ", "+++ ")):
+        return ""
+    return line[0] if line.startswith((" ", "+", "-")) else ""
+
+
+def _filtered_line(line, clean, marker, yaml_file):
+    content = line.removesuffix("\n")
+    if line == clean and not _sensitive(content):
+        return line
+    if not marker or _ambiguous_value(content, yaml_file):
+        return None
+    return marker + _OMITTED + ("\n" if line.endswith("\n") else "")
+
+
 def _safe_file(block):
     if _unsafe_file(block):
         return "", 0
@@ -105,32 +123,22 @@ def _safe_file(block):
     lines = StringIO()
     yaml_file = _YAML.search(block.partition("\n")[0])
     hidden = 0
-    added = visible_addition = visible_deletion = False
+    added = False
+    visible = set()
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
-        content = line.removesuffix("\n")
-        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
-        if change and content.startswith("+"):
-            added = True
-        if line != clean or _sensitive(content):
-            if not change or _ambiguous_value(content, yaml_file):
-                return "", 0
-            lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
-            hidden += 1
-        else:
-            lines.write(line)
-            if change and content[1:].strip():
-                visible_addition |= content[0] == "+"
-                visible_deletion |= content[0] == "-"
+        marker = _change_marker(line)
+        filtered = _filtered_line(line, clean, marker, yaml_file)
+        if filtered is None:
+            return "", 0
+        lines.write(filtered)
+        added |= marker == "+"
+        hidden += filtered != line
+        if line == filtered and line[1:].strip():
+            visible.add(marker)
     # Do not misrepresent a hidden replacement as a deletion.
-    if hidden and not (visible_addition if added else visible_deletion):
+    if hidden and ("+" if added else "-") not in visible:
         return "", 0
-    if (
-        not added
-        and not visible_deletion
-        and not re.search(
-            r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", block, re.M
-        )
-    ):
+    if not added and "-" not in visible and not _METADATA_CHANGE.search(block):
         return "", 0
     return lines.getvalue(), hidden
 

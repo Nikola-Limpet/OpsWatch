@@ -424,6 +424,8 @@ async def test_combined_comment_fits_after_escaping_all_findings(github):
     await publish(results=records)
     body = json.loads(github.await_args.kwargs["stdin"])["body"]
     assert len(body.encode()) < 65536
-    assert body.count("app.py:19") == 2 and "@" not in body
-    assert "1 file excluded" in body and "1 line masked" in body
+    assert body.count("app.py:19") == 2
+    assert "@" not in body
+    assert "1 file excluded" in body
+    assert "1 line masked" in body
     assert body.endswith(MARKER)

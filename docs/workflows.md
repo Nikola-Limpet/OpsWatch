@@ -48,11 +48,25 @@ The configured base branch must match. The worker checks the PR identity, open s
 both commit IDs around the diff fetch and after the reviews. If they change, request a fresh
 review. The recorded verdict applies only to the displayed revision.
 
-These reads do not write to GitHub, run PR code or start a fix. Each request can spawn two
-reviewers. Duplicate active requests share a job. The separate rolling 24-hour limit
-`repair.max_reviews_per_day` defaults to four requests, including failed attempts.
-The hourly diagnosis and Studio budget is unchanged. A worker restart marks an in-progress
-review interrupted. Request a fresh review when ready.
+**Automatic PR reviews.** Discovery starts disabled. Run `opswatch auto-reviews on`
+on the machine running the repair worker. The worker saves the activation time locally
+and checks GitHub every two minutes. Repeating the command preserves the original time.
+It checks open PRs created since activation in repositories mapped to enabled services,
+on their configured base branches. A new draft becomes eligible when marked ready.
+When the machine reconnects, the worker catches up on eligible PRs that are still open.
+
+The worker queues the oldest eligible PRs first. Each repository and PR number gets one
+automatic review. A prior manual request counts, and later pushes need a manual re-review.
+Automatic and manual requests share `repair.max_reviews_per_day`, which defaults to four
+per rolling 24 hours including failed attempts. New PRs beyond the limit remain eligible
+on later scans. These reviews never post to GitHub, execute PR code or start a fix.
+
+Check **Agent work** for results and scan warnings, or use `opswatch auto-reviews status`.
+If a GitHub read fails before review, the worker retries the same automatic request for
+up to 24 hours. A restart can resume an interrupted fetch. Once reviewers have started,
+an interrupted job needs a manual re-review. Run `opswatch auto-reviews off` to stop
+discovery and withdraw queued automatic requests. Manual reviews remain available.
+Turning discovery back on starts a new interval.
 
 Both paths require a readable text diff no larger than 128 KiB. Binary changes or content
 that would be masked by the secret filter require manual inspection. Reviewers only see

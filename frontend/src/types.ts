@@ -76,6 +76,7 @@ export interface CodeReview {
 }
 export interface PullRequestReview {
   id: string;
+  automatic?: boolean;
   repository: string;
   number: number;
   pr_url: string;
@@ -142,6 +143,18 @@ export interface Snapshot {
   repairs: Repair[];
   review_repositories?: { id: string; github: string }[];
   pr_reviews?: PullRequestReview[];
+  auto_reviews?: {
+    enabled: boolean;
+    interval_seconds: number;
+    max_per_day: number;
+    last_scan?: {
+      checked: number;
+      failed: number;
+      queued: number;
+      finished_at: number;
+      limit_reached: boolean;
+    } | null;
+  };
   investigations?: Investigation[];
   repair_incidents?: Incident[];
   automation?: {

@@ -61,6 +61,8 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("number", type=int, help="Pull request number")
     review.add_argument("--repo", required=True, help="Configured repository ID")
     commands.add_parser("reviews", help="List recent PR reviews and findings")
+    automatic = commands.add_parser("auto-reviews", help="Control local discovery of new GitHub PRs")
+    automatic.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
     retry = commands.add_parser(
         "retry-repair", help="Retry an eligible interrupted, blocked, cancelled or closed unmerged repair"
     )
@@ -160,11 +162,13 @@ WantedBy=default.target
         )
         print(f"Installed {unit}")
         return
-    if args.command in {"review-pr", "reviews"}:
+    if args.command in {"review-pr", "reviews", "auto-reviews"}:
         from .reviews import PullRequests, review_snapshot
 
         if args.command == "review-pr":
             result = PullRequests(config, store).enqueue(args.repo, args.number)
+        elif args.command == "auto-reviews":
+            result = PullRequests(config, store).configure_automatic(args.action)
         else:
             result = review_snapshot(config, store.db)["pr_reviews"]
         print(json.dumps(result, indent=2, ensure_ascii=False))

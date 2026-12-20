@@ -760,6 +760,88 @@ describe('Local code reviews', () => {
     },
   );
 
+  const automatic = {
+    enabled: true,
+    interval_seconds: 120,
+    max_per_day: 4,
+  };
+
+  it('shows the automatic scan interval and shared budget and marks only automatic jobs', () => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.auto_reviews = automatic;
+    data.pr_reviews = [
+      { ...request, automatic: true },
+      {
+        ...request,
+        id: 'PR-0002',
+        number: 28,
+        pr_url: 'https://github.com/example/store/pull/28',
+      },
+    ];
+    mount(<RepairsPage />, data);
+    expect(
+      screen.getByText(/new non-draft PRs every 2 minutes/),
+    ).toHaveTextContent(
+      'Automatic and manual reviews share a limit of 4 per 24 hours.',
+    );
+    expect(
+      screen.getByText('Queued automatically').closest('article'),
+    ).toHaveTextContent('example/store #27');
+  });
+
+  it('keeps manual review available when only the monitor is online', async () => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.auto_reviews = automatic;
+    data.repair_worker = { status: 'stale' };
+    mount(<RepairsPage />, data);
+    expect(screen.getByText(/Automatic reviews will resume/)).toBeVisible();
+    expect(screen.queryByText(/new non-draft PRs every/)).toBeNull();
+    await userEvent.selectOptions(screen.getByLabelText('Repository'), 'store');
+    await userEvent.type(screen.getByLabelText('PR number'), '27');
+    expect(screen.getByRole('button', { name: 'Queue review' })).toBeEnabled();
+  });
+
+  it.each([
+    [1, false, 'scan failed for 1 repository'],
+    [2, false, 'scan failed for 2 repositories'],
+    [0, true, 'paused at the shared limit of 4 per 24 hours'],
+  ] as const)(
+    'explains scan failures (%i) and quota pauses (%s)',
+    (failed, limitReached, message) => {
+      const data = snapshotFixture();
+      data.review_repositories = repositories;
+      data.auto_reviews = {
+        ...automatic,
+        last_scan: {
+          checked: 2,
+          failed,
+          queued: 0,
+          finished_at: data.generated_at,
+          limit_reached: limitReached,
+        },
+      };
+      mount(<RepairsPage />, data);
+      const form = within(
+        screen.getByRole('form', { name: 'Review a pull request' }),
+      );
+      expect(
+        form.getByRole('status', { name: 'Automatic PR reviews' }),
+      ).toHaveTextContent(message);
+      expect(form.queryByText(/new non-draft PRs every/)).toBeNull();
+    },
+  );
+
+  it('omits the automatic review status when discovery is disabled', () => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.auto_reviews = { ...automatic, enabled: false };
+    mount(<RepairsPage />, data);
+    expect(screen.queryByText(/new non-draft PRs every/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Queue review' })).toBeVisible();
+  });
+
   it.each(['running', 'stale'])(
     'checks the %s worker heartbeat for PR review if the monitor is stale',
     async (status) => {

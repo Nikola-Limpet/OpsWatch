@@ -19,7 +19,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useSnapshot } from './api';
-import { reviewWork } from './features/monitoring/work-status';
+import { reviewDeliveryFailures, reviewWork } from './features/monitoring/work-status';
 import { age, number, timestamp } from './components';
 import { BrandSymbol, Mascot } from './brand';
 import {
@@ -142,7 +142,8 @@ function Shell() {
     '/projects': data?.projects.length,
     '/incidents': data?.summary.open_incidents,
     '/reviews': data
-      ? reviewWork(data).filter((item) => item.active || item.attention).length
+      ? reviewWork(data).filter((item) => item.active || item.attention).length +
+        reviewDeliveryFailures(data).omitted
       : undefined,
     '/agents': health
       ? health.active + health.review + health.blocked

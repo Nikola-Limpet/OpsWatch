@@ -495,6 +495,24 @@ def test_snapshot_compaction_preserves_open_incidents_and_active_repairs(monkeyp
     assert len(snapshot["incidents"]) == 31
 
 
+def test_compaction_retains_pending_comments_and_total_failure_count(monkeypatch):
+    from opswatch import cloud_bridge
+
+    pending = {"id": "PR-9900", "status": "passed", "comment_status": "pending"}
+    failed = {"status": "passed", "comment_status": "failed", "summary": "x" * 180}
+    snapshot = {
+        "pr_reviews": [dict(failed, id=f"PR-{n:04d}") for n in range(80)] + [pending],
+        "review_failed_deliveries": 80,
+    }
+    monkeypatch.setattr(cloud_bridge, "snapshot", lambda config: snapshot)
+    monkeypatch.setattr(cloud_bridge, "REQUEST_LIMIT", 4000)
+    result = cloud_bridge.relay_snapshot(None)
+    assert result["review_failed_deliveries"] == 80
+    assert pending in result["pr_reviews"]
+    assert len(result["pr_reviews"]) < 80
+    assert len(snapshot["pr_reviews"]) == 81
+
+
 def bridge(config, store, client):
     from opswatch.cloud_bridge import CloudBridge
 

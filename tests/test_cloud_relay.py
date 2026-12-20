@@ -282,6 +282,8 @@ async def test_store_failures_do_not_expose_database_details(client):
         {**SNAPSHOT, "review_repositories": [{"id": "../web", "github": "owner/web"}]},
         {**SNAPSHOT, "review_repositories": [{"id": "web", "github": "https://other.example"}]},
         {**SNAPSHOT, "pr_reviews": ["bad"]},
+        {**SNAPSHOT, "review_failed_deliveries": -1},
+        {**SNAPSHOT, "review_failed_deliveries": True},
         {**SNAPSHOT, "summary": {"total": "invalid"}},
         {**SNAPSHOT, "monitor": {"status": []}},
         {**SNAPSHOT, "bad\x00key": "value"},

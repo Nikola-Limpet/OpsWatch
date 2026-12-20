@@ -63,12 +63,20 @@ async def deliver_one(requests):
     if row is None:
         return
     status, url = await _send(requests, row)
-    retry_at = time.time() + 60 * (2 ** row["comment_attempts"])
+    now = time.time()
+    retry_at = now + 60 * (2 ** row["comment_attempts"]) if status == "pending" else 0
+    # Revocation may have skipped this row during the POST. Only a verified
+    # receipt for this exact revision can replace that decision. Keep publish=0.
     with requests.db as db:
         db.execute(
-            "UPDATE pr_reviews SET comment_status=?,comment_url=?,comment_retry_at=?,"
-            "comment_attempts=comment_attempts+1,updated=? WHERE id=? AND comment_status='pending'",
-            (status, url, retry_at, time.time(), row["id"]),
+            "UPDATE pr_reviews SET comment_status=:outcome,comment_url=:url,comment_retry_at=:retry_at,"
+            "comment_attempts=comment_attempts+1,updated=:now "
+            "WHERE id=:id AND created=:created AND github=:github AND number=:number AND base=:base "
+            "AND auto_since IS :auto_since AND expected_head IS :expected_head "
+            "AND head_sha IS :head_sha AND base_sha IS :base_sha "
+            "AND (comment_status='pending' OR (comment_status='skipped' AND publish=0 "
+            "AND :outcome='posted' AND :url IS NOT NULL))",
+            dict(row, outcome=status, url=url, retry_at=retry_at, now=now),
         )
 
 

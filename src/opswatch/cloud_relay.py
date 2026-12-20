@@ -123,6 +123,9 @@ def validate_snapshot(snapshot):
             raise ValueError("Invalid incident reference")
         if "repair" in incident and not isinstance(incident["repair"], dict):
             raise ValueError("Invalid repair capability")
+    failures = snapshot.get("review_failed_deliveries", 0)
+    if type(failures) is not int or failures < 0:
+        raise ValueError("Invalid review delivery count")
     for count in snapshot.get("summary", {}).values():
         if type(count) is not int or count < 0:
             raise ValueError("Invalid summary count")

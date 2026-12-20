@@ -175,17 +175,13 @@ def _refresh_reservations(requests, candidates, since, scope):
 
 def _reserve(requests, candidates, since, scope):
     queued = 0
-    reviewed = {
-        (github.casefold(), number, head)
-        for github, number, head in requests.db.execute(
-            "SELECT github,number,coalesce(expected_head,head_sha) FROM pr_reviews "
-            "WHERE (expected_head IS NOT NULL OR head_sha IS NOT NULL) "
-            "AND (status!='interrupted' OR started IS NOT NULL)"
-        )
-    }
-    for index, (_, github, pull) in enumerate(candidates):
-        if (github.casefold(), pull.number, pull.head) in reviewed:
-            continue
+    # Each lookup uses the PR index. No candidates means no history reads.
+    fresh = [
+        (github, pull)
+        for _, github, pull in candidates
+        if not requests.recorded(github, pull.number, pull.head)
+    ]
+    for index, (github, pull) in enumerate(fresh):
         try:
             job = requests.enqueue(
                 _repo_id(github),
@@ -196,10 +192,7 @@ def _reserve(requests, candidates, since, scope):
                 approval=scope,
             )
         except DailyLimitReached:
-            pending = sum(
-                (name.casefold(), pr.number, pr.head) not in reviewed for _, name, pr in candidates[index:]
-            )
-            return queued, pending
+            return queued, len(fresh) - index
         if job:
             queued += 1
     return queued, 0

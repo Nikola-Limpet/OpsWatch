@@ -153,6 +153,37 @@ describe("workflow pipeline", () => {
     },
   );
 
+  it.each(["pending", "failed"] as const)(
+    "keeps a passed repair PR ready while delivery is %s",
+    (comment_status) => {
+      const job = review(1, { status: "passed", automatic: true, comment_status });
+      const result = run({
+        incidents: [incident(1)],
+        repairs: [repair(1, "pr_open", { pr_url: job.pr_url })],
+        pr_reviews: [job],
+      });
+      expect(result.tasks.find((task) => task.ref === "OW-1")).toMatchObject({
+        state: "Pull request ready", href: job.pr_url,
+      });
+      expect(result.running.review).toBe(comment_status === "pending" ? 1 : 0);
+      const deliveries = result.tasks.filter((task) => task.state === "GitHub comment failed");
+      expect(deliveries).toHaveLength(comment_status === "failed" ? 1 : 0);
+    },
+  );
+
+  it.each([true, undefined])(
+    "uses the server's current head before a higher job ID (superseded=%s)",
+    (superseded) => {
+      const current = review(1, { superseded: false });
+      const later = review(1, { id: "PR-0002", status: "passed", superseded });
+      for (const pr_reviews of [[current, later], [later, current]]) {
+        expect(run({ pr_reviews }).tasks).toMatchObject([
+          { id: current.id, state: "Agents suggest changes" },
+        ]);
+      }
+    },
+  );
+
   it("keeps only delivery work when newer review attempts are outside the snapshot", () => {
     const result = run({
       pr_reviews: [

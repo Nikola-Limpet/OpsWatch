@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
     repairs: [] as object[],
     investigations: [] as object[],
     pr_reviews: [] as Snapshot["pr_reviews"],
+    review_failed_deliveries: undefined as number | undefined,
     review_repositories: [] as Snapshot["review_repositories"],
     auto_reviews: undefined as Snapshot["auto_reviews"],
     review_worker: undefined as Snapshot["review_worker"],
@@ -1232,6 +1233,7 @@ describe("workflow board", () => {
     Object.assign(api.snapshot, {
       automation: undefined, services: [], incidents: [], repairs: [], investigations: [],
       auto_reviews: undefined, review_worker: undefined, review_repositories: [], pr_reviews: [],
+      review_failed_deliveries: undefined,
       monitor: { status: "running", last_cycle: 1 },
     });
   });
@@ -1293,6 +1295,15 @@ describe("workflow board", () => {
     await user.click(board.getByRole("button", { name: /Fix: 0 waiting. Clear/ }));
     expect(board.getByRole("link", { name: "Agent work" })).toHaveAttribute("href", "/agents");
     expect(board.queryByText("example/other #4")).toBeNull();
+  });
+
+  it("accounts for delivery failures omitted from the review history", async () => {
+    api.snapshot.review_failed_deliveries = 3;
+    mount(<WorkflowPage />);
+    const reviews = await screen.findByRole("button", { name: /Review: 3 waiting. Needs you/ });
+    await userEvent.click(reviews);
+    expect(screen.getByText(/3 total · 3 outside the available history/)).toBeVisible();
+    expect(screen.queryByText("Nothing waiting in Review")).toBeNull();
   });
 
   it("never reports a clear Review stage after a failed account scan", async () => {

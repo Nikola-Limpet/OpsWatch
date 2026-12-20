@@ -1021,6 +1021,20 @@ describe('Local code reviews', () => {
     expect(screen.getByText('Missing empty-list guard.')).toBeVisible();
   });
 
+  it('counts omitted GitHub delivery failures even with no visible review rows', async () => {
+    const data = snapshotFixture();
+    data.review_failed_deliveries = 3;
+    mount(<ReviewsPage />, data);
+    expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+      '0 active · 3 need attention',
+    );
+    expect(screen.getByText(/3 total · 3 outside the available history/)).toBeVisible();
+    expect(screen.queryByText('No reviews yet')).toBeNull();
+    await choose(screen.getByLabelText('Filter agent reviews'), 'Needs attention');
+    expect(screen.queryByText('No matching reviews')).toBeNull();
+    expect(screen.queryByRole('article')).toBeNull();
+  });
+
   it('shows failed deliveries for each attempt even if a newer review is pending', async () => {
     const data = snapshotFixture();
     data.auto_reviews = { ...automatic, account: 'example', post_comments: true };

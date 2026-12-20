@@ -4,7 +4,11 @@ import { useSnapshot } from '../../api';
 import { age, Empty } from '../../components';
 import type { Snapshot } from '../../types';
 import { PullRequestReviewRow, ReviewForm } from './pull-request-review';
-import { reviewWork, reviewWorkerOnline } from './work-status';
+import {
+  reviewDeliveryFailures,
+  reviewWork,
+  reviewWorkerOnline,
+} from './work-status';
 
 const filters = [
   { value: 'all', label: 'All reviews' },
@@ -79,6 +83,10 @@ export function ReviewsPage({
   const online = !query.isError && reviewWorkerOnline(data);
   const fresh = !query.isError && (online || data.monitor.status === 'running');
   const reviews = reviewWork(data);
+  const { omitted, notice } = reviewDeliveryFailures(data);
+  const attentionCount =
+    reviews.filter((entry) => entry.attention).length + omitted;
+  const hiddenResults = omitted > 0 && ['all', 'attention'].includes(filter);
   const jobs = reviews
     .filter(({ job, active, attention, current }) => {
       switch (filter) {
@@ -108,9 +116,12 @@ export function ReviewsPage({
               ? 'Review worker online'
               : 'Review worker is not confirmed online'}{' '}
             · {reviews.filter((entry) => entry.active).length} active ·{' '}
-            {reviews.filter((entry) => entry.attention).length} need attention
+            {attentionCount} need attention
           </p>
           <ReviewScope settings={data.auto_reviews} />
+          {notice ? (
+            <output className="block text-xs warning">{notice}</output>
+          ) : null}
         </div>
         <SelectMenu
           aria-label="Filter agent reviews"
@@ -139,7 +150,7 @@ export function ReviewsPage({
           linked={linked}
         />
       ))}
-      {!jobs.length ? (
+      {!jobs.length && !hiddenResults ? (
         <Empty
           title={filter === 'all' ? 'No reviews yet' : 'No matching reviews'}
         >

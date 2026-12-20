@@ -4,11 +4,11 @@ import asyncio
 import json
 import time
 from contextlib import closing
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from opswatch.account_reviews import enable_account
+from opswatch.account_reviews import _reserve, enable_account
 from opswatch.auto_reviews import scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
@@ -108,6 +108,13 @@ async def test_account_scan_ignores_initial_heads_and_does_not_authorize_repairs
     await scan(jobs)
     assert jobs.claim()["expected_head"] == NEW
     assert jobs.claim() is None
+
+
+def test_idle_reservation_does_not_read_review_history():
+    jobs = Mock()
+    assert _reserve(jobs, [], 0, {}) == (0, 0)
+    jobs.db.execute.assert_not_called()
+    jobs.recorded.assert_not_called()
 
 
 async def test_new_repo_and_new_pr_caught_after_offline_scan(account):
@@ -386,7 +393,6 @@ async def test_local_publication_revocation_succeeds_offline(account, reviewer, 
 
 @pytest.mark.parametrize("reactivate", [False, True])
 async def test_stale_scan_cannot_restore_publication_during_reservation(account, reactivate):
-    from opswatch.account_reviews import _reserve
 
     jobs, _, _ = account
     before = jobs.store.get("review_account")
@@ -571,3 +577,45 @@ async def test_delivery_never_revives_an_older_verdict_after_snapshot_truncation
     assert entries[-1]["comment_status"] == "failed"
     assert entries[-1]["superseded"]
     assert not entries[0]["superseded"]
+
+
+async def test_reverting_a_push_restores_the_matching_verdict_even_outside_recent_history(account):
+    jobs, repos, _ = account
+    second = "d" * 40
+    with jobs.db:
+        jobs.db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,head_sha,created,updated) "
+            "VALUES('web',?,'main',?,?,?,1,2)",
+            [(FIRST, 10, "changes_requested", NEW), (FIRST.upper(), 10, "passed", second)],
+        )
+    set_head(repos, second)
+    await scan(jobs)
+    assert [r["superseded"] for r in public(jobs)["pr_reviews"]] == [False, True]
+    set_head(repos, NEW)
+    await scan(jobs)
+    assert jobs.claim() is None
+    assert [r["superseded"] for r in public(jobs)["pr_reviews"]] == [True, False]
+    with jobs.db:
+        jobs.db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated) "
+            "VALUES('web',?,'main',?,'passed',1,2)",
+            [(FIRST, n) for n in range(11, 32)],
+        )
+    restored = public(jobs)["pr_reviews"][-1]
+    assert restored["head_sha"] == NEW
+    assert restored["status"] == "changes_requested"
+    assert not restored["superseded"]
+
+
+async def test_failed_delivery_details_are_bounded_without_losing_the_total(account):
+    jobs, _, _ = account
+    with jobs.db:
+        jobs.db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,comment_status,created,updated) "
+            "VALUES('web',?,'main',?,'passed','failed',1,2)",
+            [(FIRST, n) for n in range(11, 71)],
+        )
+    data = public(jobs)
+    assert data["review_failed_deliveries"] == 60
+    assert [row["number"] for row in data["pr_reviews"]] == list(range(70, 50, -1))
+    assert jobs.db.execute("SELECT count(*) FROM pr_reviews").fetchone()[0] == 60

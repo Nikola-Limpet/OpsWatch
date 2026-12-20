@@ -149,6 +149,7 @@ export interface Snapshot {
   repairs: Repair[];
   review_repositories?: { id: string; github: string }[];
   pr_reviews?: PullRequestReview[];
+  review_failed_deliveries?: number;
   auto_reviews?: {
     account?: string | null;
     post_comments?: boolean;

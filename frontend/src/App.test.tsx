@@ -165,6 +165,16 @@ describe('React dashboard routing and freshness', () => {
     const reviews = await screen.findByRole('link', { name: 'Agent reviews' });
     expect(reviews.parentElement).toHaveTextContent(/^Agent reviews2$/);
     await act(async () => {
+      client.setQueryData(['snapshot'], { ...data, review_failed_deliveries: 4 });
+    });
+    await waitFor(() =>
+      expect(reviews.parentElement).toHaveTextContent(/^Agent reviews5$/),
+    );
+    expect(screen.getByText(/Review worker online/)).toHaveTextContent(
+      '1 active · 4 need attention',
+    );
+    expect(screen.getByText(/4 total · 3 outside the available history/)).toBeVisible();
+    await act(async () => {
       client.setQueryData(['snapshot'], {
         ...data,
         pr_reviews: [

@@ -79,38 +79,60 @@ def auto_status(config, db):
     }
 
 
+def _visible_reviews(db, repos, scope):
+    if db is None:
+        return [], 0
+    columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
+    if not columns:
+        return [], 0
+
+    # Read older databases without migrating them from the dashboard process.
+    delivery = "r.comment_status" if "comment_status" in columns else "NULL"
+    revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
+    mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
+    heads = read_state(db, "review_heads", {}) if scope else {}
+    # Rank against the observed commit before limiting history. A force push
+    # can make an earlier verdict current again without another Codex call.
+    rows = db.execute(
+        f"""WITH mapped(repository,github,base) AS (
+              SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+              FROM json_each(?)
+            ), visible AS (
+              SELECT r.id, r.github, r.number, r.status, coalesce(m.repository,r.github) AS mapped_repository,
+                     {delivery} AS delivery, {revision} AS revision,
+                     json_extract(?, '$."' || lower(r.github) || '#' || r.number || '"[0]') AS observed
+              FROM pr_reviews r LEFT JOIN mapped m
+              ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
+                  (m.repository=r.repository AND m.base=r.base))
+              WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
+            ), ranked AS (
+              SELECT *, max(id) OVER pr AS newest_id,
+                     max(id) FILTER (WHERE observed IS NULL OR revision=observed
+                        OR (revision IS NULL AND status!='interrupted')) OVER pr AS latest_id
+              FROM visible WINDOW pr AS (PARTITION BY github COLLATE NOCASE, number)
+            ), selected AS (
+              SELECT * FROM ranked WHERE status IN ('queued','reviewing') OR delivery='pending'
+                OR id IN (SELECT id FROM ranked WHERE delivery='failed' ORDER BY id DESC LIMIT 20)
+                OR id IN (SELECT id FROM ranked ORDER BY id DESC LIMIT 20)
+                OR id IN (SELECT id FROM ranked WHERE id=latest_id AND id!=newest_id
+                          AND revision=observed ORDER BY newest_id DESC LIMIT 20)
+            )
+            SELECT r.*, s.mapped_repository, s.latest_id,
+                   (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
+            FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
+        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
+    ).fetchall()
+    return [_public(row) for row in rows], rows[0]["failures"] if rows else 0
+
+
 def review_snapshot(config, db):
     scope = read_state(db, ACCOUNT)
     repos = account_targets(scope) if scope else _repositories(config)
-    jobs = []
-    if (
-        db is not None
-        and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_reviews'").fetchone()
-    ):
-        # One JSON parameter also supports accounts with thousands of repositories.
-        mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
-        columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
-        outstanding = "OR comment_status IN ('pending','failed')" if "comment_status" in columns else ""
-        rows = db.execute(
-            f"""WITH mapped(repository,github,base) AS (
-                 SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
-                 FROM json_each(?)
-               ), visible AS (
-                 SELECT coalesce(m.repository,r.github) AS mapped_repository,r.*,
-                   max(r.id) OVER (PARTITION BY r.github COLLATE NOCASE, r.number) AS latest_id
-                 FROM pr_reviews r LEFT JOIN mapped m
-                 ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
-                     (m.repository=r.repository AND m.base=r.base))
-                 WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
-               )
-               SELECT * FROM visible WHERE status IN ('queued','reviewing') {outstanding}
-               OR id IN (SELECT id FROM visible ORDER BY id DESC LIMIT 20) ORDER BY id DESC""",
-            (json.dumps(mapped), MANUAL_WITHDRAWN if not scope else None),
-        )
-        jobs = [_public(row) for row in rows]
+    jobs, failures = _visible_reviews(db, repos, scope)
     return {
         "auto_reviews": auto_status(config, db),
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],
+        "review_failed_deliveries": failures,
         "pr_reviews": jobs,
     }
 

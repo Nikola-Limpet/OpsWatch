@@ -128,9 +128,10 @@ export function reviewInProgress(job: PullRequestReview) {
   return workActive(job) || job.comment_status === 'pending';
 }
 
-// A late comment receipt can update an older review after a new push.
-// Compare durable request IDs to avoid reviving superseded findings.
-function laterReview(job: PullRequestReview, previous: PullRequestReview) {
+// A force-push can restore a previously reviewed commit. Prefer the server's
+// explicit match over a legacy job. IDs stay stable when a receipt arrives.
+function preferReview(job: PullRequestReview, previous: PullRequestReview) {
+  if (job.superseded !== previous.superseded) return job.superseded === false;
   const rank = (id: string) => Number(/^PR-(\d+)$/.exec(id)?.[1]);
   return (
     (rank(job.id) - rank(previous.id) || job.updated - previous.updated) > 0
@@ -150,15 +151,15 @@ export function reviewWork(data: Snapshot) {
   const latest = new Map<string, PullRequestReview>();
   for (const job of reviews) {
     const key = prKey(job.pr_url);
-    if (!key) continue;
+    if (!key || job.superseded) continue;
     const previous = latest.get(key);
-    if (!previous || laterReview(job, previous)) latest.set(key, job);
+    if (!previous || preferReview(job, previous)) latest.set(key, job);
   }
   return reviews.map((job) => {
     const key = prKey(job.pr_url);
     const linked = key ? linkedRepairs.get(key) : undefined;
     // A retained delivery can outlive the newer verdict in a limited snapshot.
-    const current = !job.superseded && !!key && latest.get(key) === job;
+    const current = !!key && latest.get(key) === job;
     // A newer verdict supersedes findings, but each GitHub delivery has
     // its own lifecycle, even after the PR is closed or merged.
     const open = current && (!linked || linked.status === 'pr_open');
@@ -176,7 +177,21 @@ export function reviewWork(data: Snapshot) {
       linked,
       active: pending || (open && workActive(job)),
       attention: failed || (open && needsReview),
-      deliveryOnly: !open && (pending || failed),
+      deliveryOnly: (pending || failed) && (!open || job.status === 'passed'),
     };
   });
+}
+
+// Count only missing receipts here. A visible failed comment already contributes
+// one item to the queue, even when that review also has findings.
+export function reviewDeliveryFailures(data: Snapshot) {
+  const visible =
+    data.pr_reviews?.filter((job) => job.comment_status === 'failed').length ??
+    0;
+  const total = data.review_failed_deliveries ?? visible;
+  const omitted = Math.max(0, total - visible);
+  const notice = omitted
+    ? `GitHub comment failures · ${total} total · ${omitted} outside the available history.`
+    : null;
+  return { omitted, notice };
 }

@@ -6,7 +6,11 @@ import { useSnapshot } from "../../api";
 import { age, Empty, safeURL } from "../../components";
 import type { Incident, Snapshot } from "../../types";
 import { useIncidentInvestigation } from "../monitoring/incident-agent";
-import { automaticReviewWarnings, reviewWorkerOnline } from "../monitoring/work-status";
+import {
+  automaticReviewWarnings,
+  reviewDeliveryFailures,
+  reviewWorkerOnline,
+} from "../monitoring/work-status";
 import { ErrorNotice, Loading } from "./components";
 import type { Problem } from "./model";
 import {
@@ -137,6 +141,8 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
   const work = pipeline(data, problems);
   const reviewsOnline = !isError && reviewWorkerOnline(data);
   const warnings = automaticReviewWarnings(data.auto_reviews, reviewsOnline);
+  const { notice, omitted } = reviewDeliveryFailures(data);
+  if (notice) warnings.push(notice);
   const scan = data.auto_reviews?.last_scan;
   const reviewStatus = reviewsOnline && !scan?.failed ? "At limit" : "Unverified";
   const showWarnings = warnings.length > 0 && (!selected || selected === "review");
@@ -151,7 +157,7 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
         {stages.map((item) => {
           const waiting = work.tasks.filter(
             (task) => task.stage === item.id,
-          ).length;
+          ).length + (item.id === "review" ? omitted : 0);
           const note = stageNote(
             item.id, waiting, work, fresh, warnings.length ? reviewStatus : "",
           );

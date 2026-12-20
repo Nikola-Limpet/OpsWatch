@@ -137,7 +137,10 @@ both commit IDs and local authorization. If delivery is uncertain, it looks for 
 review on the same head and base commits before retrying. Each lookup checks up to
 1,000 reviews over at most 20 seconds.
 An incomplete lookup defers publication to avoid a duplicate. **Agent reviews** shows
-pending deliveries, failed attempts and links to posted comments.
+pending deliveries, failed attempts and links to posted comments. The dashboard keeps the
+total failure count even when older details fall outside its 20 most recent failed deliveries
+or the cloud snapshot size limit. A failed comment does not change the review verdict.
+If a force push restores a reviewed commit, the dashboard uses that commit's verdict again.
 
 Run `opswatch auto-reviews on --account YOUR_LOGIN` without `--post-comments` to keep
 scanning with comments disabled. For the configured account this works offline and

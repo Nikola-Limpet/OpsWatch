@@ -775,3 +775,16 @@ async def test_single_batch_minified_window_explains_elided_edges_in_prompt(work
     for prompt in commands.prompts:
         assert "identical prefix/suffix" in prompt
         assert ".new-rule{color:red}" in prompt
+
+
+async def test_ordinary_diff_mentioning_fragment_label_gets_no_elision_instructions(workspace, commands):
+    commands.diff = (
+        "diff --git a/tests/example.py b/tests/example.py\n"
+        "--- a/tests/example.py\n+++ b/tests/example.py\n@@ -1 +1 @@\n"
+        "-old = ''\n+label = '[paired fragments at UTF-8 bytes -0 +0]'\n"
+    )
+    commands.metadata.update(changedFiles=1, additions=1, deletions=1, isDraft=False)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    for prompt in commands.prompts:
+        assert "identical prefix/suffix" not in prompt

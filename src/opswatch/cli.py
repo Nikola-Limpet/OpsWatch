@@ -57,6 +57,14 @@ def parser() -> argparse.ArgumentParser:
     repair.add_argument("id")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
+    retry = commands.add_parser("retry-repair", help="Retry a reviewed interruption or closed unmerged PR")
+    retry.add_argument("id", metavar="RF-0001")
+    retry.add_argument(
+        "--reviewed",
+        action="store_true",
+        required=True,
+        help="Confirm you inspected the worktree and verified there is no open or merged PR",
+    )
     cancel_repair = commands.add_parser("cancel-repair", help="Request cancellation before publication")
     cancel_repair.add_argument("id", metavar="RF-0001", help="Repair reference from opswatch repairs")
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
@@ -147,13 +155,15 @@ WantedBy=default.target
         print(f"Installed {unit}")
         return
     agent = Agent(config, store)
-    if args.command in {"repair-worker", "fix", "repairs", "cancel-repair"}:
+    if args.command in {"repair-worker", "fix", "repairs", "retry-repair", "cancel-repair"}:
         from .repairs import Repairs, RepairWorker, repair_message
 
         if args.command == "repair-worker":
             await RepairWorker(config, store).serve()
         elif args.command == "fix":
             print(repair_message(Repairs(config, store).enqueue(args.id, "local-cli", args.repo)))
+        elif args.command == "retry-repair":
+            print(repair_message(await RepairWorker(config, store).retry_reviewed(args.id.upper())))
         elif args.command == "cancel-repair":
             print(repair_message(Repairs(config, store).cancel(args.id.upper())))
         else:

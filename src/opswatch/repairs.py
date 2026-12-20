@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import logging
 import os
 import re
 import shlex
 import signal
+import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -27,12 +30,24 @@ from .storage import Store
 
 LOCK_FOR_UPDATE = "BEGIN IMMEDIATE"
 RUNNING = {"preparing", "coding", "validating", "publishing", "cancel_requested"}
-DEDUP = RUNNING | {"queued", "pr_open", "interrupted"}
+DEDUP = RUNNING | {"queued", "pr_open", "merged", "closed", "interrupted"}
+
+
+def missing_failure_evidence(item: dict) -> str:
+    evidence = item.get("evidence") or {}
+    if (
+        item.get("kind") == "application error"
+        and "quiet_seconds" in evidence
+        and not any(evidence.get(k) for k in ("message", "error", "stacktrace"))
+    ):
+        return "Original error evidence is unavailable. Wait for another failure before starting a repair."
+    return ""
 
 
 def code_error_evidence(message: str) -> bool:
     infrastructure = re.compile(
-        r"econnrefused|econnreset|enotfound|etimedout|eai_again|connection (?:refused|timed out|reset)|"
+        r"econnrefused|econnreset|enotfound|etimedout|eai_again|"
+        r"connection (?:refused|timed out|reset|closed)|"
         r"network (?:unreachable|timeout)|dns (?:lookup|resolution)|socket hang up|"
         r"unauthori[sz]ed|authentication|invalid (?:api[ _-]?key|credentials|token)|permission denied|"
         r"access denied|(?:http|status)[\s:=\"']+(?:401|403)|security challenge|\bwaf\b|"
@@ -301,6 +316,8 @@ class Repairs:
                 return None
             if self._existing_job(item, automatic=True):
                 return None
+            if self._already_attempted(item, repo.id):
+                return None
             cooldown = max(
                 config.repair.auto_fix_cooldown_seconds, self.config.repair.auto_fix_cooldown_seconds
             )
@@ -322,19 +339,83 @@ class Repairs:
                 return existing
         return None
 
-    def _insert_job(self, item, repo, user, uses_mapping, config, now):
+    def _repair_context(self, target):
+        """Pin a small allowlist of dated observations, excluding headers and URL parameters."""
+        url = urlsplit(target.url or "")
+        origin = f"{url.scheme}://{url.netloc}" if url.hostname and "@" not in url.netloc else None
+        checks = []
+        for row in self.store.db.execute(
+            "SELECT key,kind,healthy,checked,evidence FROM checks WHERE target=? "
+            "AND key IN ('deployment','http','http-probe') ORDER BY key",
+            (target.id,),
+        ):
+            evidence = json.loads(row["evidence"])
+            checks.append(
+                {
+                    **dict(row),
+                    "evidence": {
+                        k: evidence[k]
+                        for k in ("deployment_id", "id", "state", "http_status", "latency_ms", "mitigation")
+                        if k in evidence
+                    },
+                }
+            )
+        return {
+            "target": {"id": target.id, "name": target.name, "kind": target.kind, "url": origin},
+            "checks": checks,
+        }
+
+    def _already_attempted(self, item, repository):
+        """A newly opened incident can still be the same error on the same deployment."""
+
+        def serving(context):
+            for check in context.get("checks", []):
+                if check.get("key") == "deployment" and check.get("healthy"):
+                    evidence = check.get("evidence", {})
+                    return evidence.get("deployment_id") or evidence.get("id")
+            return None
+
+        target = next(t for t in self.config.targets if t.id == item["target"])
+        release = serving(self._repair_context(target))
+        for row in self.store.db.execute(
+            "SELECT payload,status FROM repair_jobs WHERE repository=? AND status!='cancelled' "
+            "AND incident!=? AND json_extract(payload,'$.evidence.target')=? "
+            "AND json_extract(payload,'$.evidence.key')=?",
+            (repository, item["ref"], item["target"], item["key"]),
+        ):
+            previous = json.loads(row["payload"])
+            if row["status"] in RUNNING | {"queued", "pr_open", "interrupted"}:
+                return True
+            prior_release = serving(previous.get("context", {}))
+            if not release or not prior_release or release == prior_release:
+                return True
+            # A delayed log record from a previous deployment cannot authorize another run.
+            reported = item["evidence"].get("deployment_id")
+            if reported and reported != release:
+                return True
+        return False
+
+    def _insert_job(self, item, repo, user, uses_mapping, config, now, *, retry_of=None, prior_pr=None):
         count = self.store.db.execute(
             "SELECT count(*) FROM repair_jobs WHERE created>?", (now - 86400,)
         ).fetchone()[0]
         if count >= min(self.config.repair.max_per_day, config.repair.max_per_day):
             raise DailyLimitReached("Daily repair-job limit reached; monitoring continues")
+        if reason := missing_failure_evidence(item):
+            raise ValueError(reason)
+        target = next(t for t in self.config.targets if t.id == item["target"])
         payload = {
             "requested_by": user,
             "uses_mapping": uses_mapping,
             "destination": [repo.github, repo.base],
             "evidence": item,
+            "context": self._repair_context(target),
             "branch": f"opswatch/{item['ref'].lower()}-{uuid.uuid4().hex[:8]}",
         }
+        if retry_of:
+            payload.update(retry_of=retry_of, reviewed_by="local-cli", reviewed_at=now)
+        if prior_pr:
+            payload["prior_pr"] = prior_pr
         cursor = self.store.db.execute(
             "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
             "VALUES (?,?,'queued',?,?,?)",
@@ -376,6 +457,10 @@ class Repairs:
             for k, v in old.items()
             if k not in {"id", "incident", "repository", "status", "created", "updated", "notified"}
         }
+        if status == "interrupted" and old["status"] in RUNNING:
+            values["interrupted_phase"] = old["status"]
+        if status == "blocked":
+            values["blocked_phase"] = old["status"]
         fields.update(_job_fields(values))
         self.store.db.execute(
             "UPDATE repair_jobs SET status=?,updated=?,payload=? WHERE id=?",
@@ -412,6 +497,92 @@ class Repairs:
             return self._existing_job(current) or self._insert_job(
                 current, repo, user, uses_mapping, config, time.time()
             )
+
+    def record_pull_request(self, ref, url):
+        """Only an acknowledged publication replaces earlier failures on the same destination."""
+        with self._locked_job(ref) as current:
+            if current["status"] != "publishing" or not re.fullmatch(
+                r"https://github\.com/" + re.escape(current["destination"][0]) + r"/pull/[1-9][0-9]*",
+                url,
+                re.ASCII | re.I,
+            ):
+                raise ValueError("Cannot verify the published repair and repository")
+            self._update(current, "pr_open", pr_url=url)
+            for row in self.store.db.execute(
+                "SELECT * FROM repair_jobs WHERE repository=? AND incident=? AND status='blocked' AND id<?",
+                (current["repository"], current["incident"], int(ref[3:])),
+            ).fetchall():
+                old = self.decode(row)
+                if (
+                    old.get("destination") == current["destination"]
+                    and _same_incident(old.get("evidence", {}), current["evidence"])
+                    and not old.get("pr_url")
+                ):
+                    self._update(old, "superseded", pr_url=url, superseded_by=ref)
+
+    def _retry_reviewed(self, ref, verified_pr):
+        """Reserve a fresh attempt after local review. Never reuse a worktree or branch."""
+        refresh_selection(self.config)
+        with self._locked_job(ref) as job:
+            if job["status"] in {"pr_open", "merged"}:
+                raise ValueError(
+                    "Review the existing PR on GitHub. Open or merged repairs cannot be retried."
+                )
+            if job["status"] == "closed":
+                prior = job
+            elif job["status"] == "interrupted":
+                if (
+                    job.get("interrupted_phase") not in {"preparing", "coding", "validating"}
+                    or job.get("commit_sha")
+                    or job.get("pr_url")
+                ):
+                    raise ValueError("Publication cannot be ruled out. Inspect the branch and PRs on GitHub.")
+                prior = self.get(job["prior_pr"]) if job.get("prior_pr") else None
+            else:
+                raise ValueError("Select an interrupted or closed job from opswatch repairs")
+            if (prior or job.get("prior_pr")) and (
+                not prior or prior != verified_pr or prior["status"] != "closed"
+            ):
+                raise ValueError("Cannot verify the prior GitHub PR is still closed and unmerged")
+            reason = self._execution_skip_reason(job)
+            if reason:
+                raise ValueError(reason)
+            item = self.store.incident(job["incident"])
+            if item["status"] != "open" or item["kind"] in {"monitoring", "security"}:
+                raise ValueError("Review the current incident. It is no longer eligible for repair.")
+            for row in self.store.db.execute(
+                "SELECT * FROM repair_jobs WHERE incident=?", (job["incident"],)
+            ):
+                other = self.decode(row)
+                if other["id"] == job["id"] or not _same_incident(other.get("evidence", {}), item):
+                    continue
+                if other == prior:
+                    continue
+                if other["status"] in {"blocked", "cancelled", "superseded"} and not other.get("pr_url"):
+                    continue
+                if (
+                    other["status"] == "interrupted"
+                    and other.get("retried_by")
+                    and row["id"] < int(job["id"][3:])
+                ):
+                    continue
+                raise ValueError(f"Review {other['id']} before requesting another repair")
+            repo = next(r for r in self.config.repair.repositories if r.id == job["repository"])
+            config = self._execution_config()
+            if config is None or repo not in config.repair.repositories or not config.repair.enabled:
+                raise ValueError("Cannot verify saved repair settings")
+            retry = self._insert_job(
+                item,
+                repo,
+                job["requested_by"],
+                job["uses_mapping"],
+                config,
+                time.time(),
+                retry_of=job["id"],
+                prior_pr=prior["id"] if prior else None,
+            )
+            self._update(job, job["status"], retried_by=retry["id"])
+            return retry
 
     def claim(self):
         db = self.store.db
@@ -473,6 +644,16 @@ class Repairs:
         current = self.store.incident(job["incident"])
         if not _same_incident(job.get("evidence", {}), current):
             return "Original incident is missing or its reference was reused"
+        if reason := missing_failure_evidence(current):
+            return reason
+        if job.get("prior_pr"):
+            prior = self.get(job["prior_pr"])
+            if not prior or prior["status"] != "closed" or prior["destination"] != job["destination"]:
+                return "Prior PR no longer confirmed closed"
+        if job.get("retry_of") and (
+            current["status"] != "open" or current["kind"] in {"monitoring", "security"}
+        ):
+            return "Incident no longer eligible for retry"
         if job.get("requested_by") == "automatic":
             reason = self.automatic_skip_reason(current, repository=job["repository"], config=config)
             if not reason and job["status"] in {"queued", "preparing"}:
@@ -516,16 +697,31 @@ class Repairs:
                 self._update(old, "publishing", **publish)
             return True
 
-    def recover_interrupted(self):
-        for row in self.store.db.execute("SELECT * FROM repair_jobs").fetchall():
-            job = self.decode(row)
+    def settle_interrupted(self, ref):
+        with self._locked_job(ref) as job:
             if job["status"] in RUNNING:
-                self.update(
-                    job["id"],
+                self._update(
+                    job,
                     "interrupted",
-                    summary="Worker stopped during this job. Worktree retained. "
-                    "Inspect the saved branch and any existing PR before retrying.",
+                    summary="Execution stopped without a saved outcome. "
+                    "Inspect the worktree, branch and any existing PR before retrying.",
                 )
+
+    def recover_interrupted(self):
+        for row in self.store.db.execute("SELECT id,status FROM repair_jobs").fetchall():
+            if row["status"] in RUNNING:
+                self.settle_interrupted(f"RF-{row['id']:04d}")
+
+
+@contextmanager
+def _repair_poll():
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        logging.getLogger(__name__).warning("Repair database busy. Retrying on the next worker poll.")
 
 
 def repair_message(job: dict) -> str:
@@ -543,12 +739,128 @@ class RepairWorker:
     def __init__(self, config: Config, store: Store):
         self.config, self.store = config, store
         self.jobs = Repairs(config, store)
+        self._pr_cursor = 0
+
+    def _verified_pr_repo(self, job):
+        config = self.jobs._execution_config()
+        repo = next((r for r in self.config.repair.repositories if r.id == job["repository"]), None)
+        if (
+            not config
+            or not config.repair.enabled
+            or not self.config.repair.enabled
+            or not repo
+            or repo not in config.repair.repositories
+            or ("destination" in job and job["destination"] != [repo.github, repo.base])
+            or (
+                "destination" not in job
+                and not any(
+                    target.id == job.get("evidence", {}).get("target")
+                    and target.enabled
+                    and target.repair_repo == repo.id
+                    for target in config.targets
+                )
+            )
+            or not re.fullmatch(r"OW-[0-9]{4,}", job["incident"])
+            or not re.fullmatch(
+                r"https://github\.com/" + re.escape(repo.github) + r"/pull/[1-9][0-9]*",
+                str(job.get("pr_url")),
+                re.ASCII | re.I,
+            )
+            or not re.fullmatch(
+                "opswatch/" + re.escape(job["incident"].lower()) + "-[a-f0-9]{8}", str(job.get("branch"))
+            )
+        ):
+            return None
+        return repo
+
+    async def reconcile_pr(self):
+        """Round-robin one candidate. A closed pull request may subsequently reopen."""
+        row = self.store.db.execute(
+            "SELECT * FROM repair_jobs WHERE status IN ('pr_open','closed') ORDER BY id<=?, id LIMIT 1",
+            (self._pr_cursor,),
+        ).fetchone()
+        if not row:
+            return
+        self._pr_cursor = row["id"]
+        job = self.jobs.decode(row)
+        status = await self._remote_pr_status(job)
+        if status and status != job["status"]:
+            # Revalidate after the network wait. Never hold a database lock over GitHub I/O.
+            with self.jobs._locked_job(job["id"]) as current:
+                if current == job and self._verified_pr_repo(current):
+                    self.jobs._update(current, status)
+
+    async def _remote_pr_status(self, job):
+        repo = self._verified_pr_repo(job)
+        if not repo:
+            return
+        try:
+            info = json.loads(
+                await run(
+                    [
+                        "gh",
+                        "pr",
+                        "view",
+                        job["pr_url"],
+                        "--repo",
+                        repo.github,
+                        "--json",
+                        "url,state,mergedAt,isCrossRepository,headRefName,baseRefName",
+                    ],
+                    env=_github_environment(repair_environment()),
+                    timeout=8,
+                    cwd=str(self.config.data_dir),
+                )
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            logging.getLogger(__name__).warning(
+                "PR lookup failed for %s (%s)", job["id"], type(error).__name__
+            )
+            return
+        if (
+            not isinstance(info, dict)
+            or str(info.get("url")).lower() != job["pr_url"].lower()
+            or info.get("isCrossRepository") is not False
+            or info.get("headRefName") != job["branch"]
+            or info.get("baseRefName") != repo.base
+            or "mergedAt" not in info
+        ):
+            return
+        status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}.get(str(info.get("state")))
+        if not status:
+            return
+        if status == "merged":
+            if not isinstance(info["mergedAt"], str) or not info["mergedAt"]:
+                return
+        elif info["mergedAt"] is not None:
+            return
+        return status
+
+    async def _verify_closed(self, ref):
+        prior = self.jobs.get(ref)
+        if not prior or prior["status"] != "closed" or await self._remote_pr_status(prior) != "closed":
+            raise ValueError("Cannot verify the prior GitHub PR is still closed and unmerged")
+        return prior
+
+    async def retry_reviewed(self, ref):
+        job = self.jobs.get(ref)
+        if not job:
+            raise ValueError("Repair job not found")
+        prior = job["id"] if job["status"] == "closed" else job.get("prior_pr")
+        return self.jobs._retry_reviewed(ref, await self._verify_closed(prior) if prior else None)
 
     async def notify_pending(self, bot):
         for job in self.jobs.pending_notifications()[:20]:
             try:
                 important = self.config.telegram.notifications == "important"
-                terminal = job["status"] in {"pr_open", "blocked", "interrupted", "cancelled"}
+                terminal = job["status"] in {
+                    "pr_open",
+                    "merged",
+                    "closed",
+                    "blocked",
+                    "interrupted",
+                    "cancelled",
+                }
                 if not important or job.get("requested_by") != "automatic" or terminal:
                     await bot.send(text_message(repair_message(job)), repair_markup(job, self.config))
                 with self.store.db:
@@ -585,16 +897,27 @@ class RepairWorker:
         async def command(argv, seconds=120, cwd=None, *, environment=env):
             return await run(argv, env=environment, timeout=seconds, cwd=str(cwd or root))
 
-        async def run_steps(commands):
-            for argv in commands:
+        async def run_steps(commands, label):
+            for number, argv in enumerate(commands, start=1):
                 if not self.jobs.checkpoint(job):
                     return False
-                await command(argv, self.config.repair.check_timeout_seconds, tree, environment=task_env)
+                try:
+                    await command(argv, self.config.repair.check_timeout_seconds, tree, environment=task_env)
+                except (OSError, RuntimeError, ValueError) as error:
+                    # Name the configured step without disclosing arguments or private paths.
+                    check = f"{label} {number} of {len(commands)} ({Path(argv[0]).name})"
+                    self.jobs.update(
+                        job["id"],
+                        "blocked",
+                        failed_check=check,
+                        error=redact_text(str(error) or type(error).__name__, 1800),
+                    )
+                    return False
             return self.jobs.checkpoint(job)
 
         remote = f"https://github.com/{repo.github}.git"
         base = await self._checkout(job, repo, command, tree, github_env, remote)
-        if not base or not await run_steps(repo.setup):
+        if not base or not await run_steps(repo.setup, "Setup"):
             return
         if not await self._generate_patch(job, repo, tree, task_env):
             return
@@ -602,7 +925,7 @@ class RepairWorker:
         if not paths:
             self.jobs.update(job["id"], "blocked", summary="Agent produced no code change; no PR created")
             return
-        if not await run_steps(repo.checks):
+        if not await run_steps(repo.checks, "Check"):
             return
         title = f"fix: address OpsWatch incident {job['incident']}"
         commit = await _commit_patch(command, tree, base, job["branch"], staged, title)
@@ -611,6 +934,8 @@ class RepairWorker:
             "checks": [shlex.join(argv) for argv in repo.checks],
             "commit_sha": commit,
         }
+        if job.get("prior_pr"):
+            await self._verify_closed(job["prior_pr"])
         if not self.jobs.checkpoint(job, publish=publication):
             return
         await command(
@@ -626,6 +951,8 @@ class RepairWorker:
             "Review the diff and the local repair record before merging. "
             "Confirm recovery separately after deployment.\n"
         )
+        if job.get("prior_pr"):
+            await self._verify_closed(job["prior_pr"])
         if not self.jobs.checkpoint(job, pushed=True):
             return
         url = (
@@ -654,7 +981,7 @@ class RepairWorker:
             raise ValueError(
                 "PR publication returned an unexpected response; inspect the branch before retrying"
             )
-        self.jobs.update(job["id"], "pr_open", pr_url=url)
+        self.jobs.record_pull_request(job["id"], url)
 
     async def _checkout(self, job, repo, command, tree, github_env, remote) -> str | None:
         gitdir = tree.parent / "repository.git"
@@ -731,6 +1058,7 @@ class RepairWorker:
                         "repository": repo.github,
                         "branch": job["branch"],
                         "incident": job["evidence"],
+                        "recorded_context": job.get("context", {}),
                         "required_checks": repo.checks,
                     }
                 )
@@ -783,10 +1111,10 @@ class RepairWorker:
         if not self.config.repair.enabled:
             raise ValueError("Repairs are disabled")
         lock = (Path(self.config.data_dir) / "repair.lock").open("w")
-        task = None
+        task = pr_task = None
         active = None
         stopped = asyncio.Event()
-        next_automatic = 0
+        next_automatic = next_pr_check = 0
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.jobs.recover_interrupted()
@@ -800,25 +1128,44 @@ class RepairWorker:
                     else None
                 )
                 while not stopped.is_set():
-                    self.store.set("repair_heartbeat", time.time())
-                    if time.time() >= next_automatic:
-                        self.jobs.enqueue_automatic()
-                        next_automatic = time.time() + 30
-                    if task and task.done():
-                        await asyncio.gather(task, return_exceptions=True)
-                        task = None
-                    if task and self.jobs.get(active["id"])["status"] == "cancel_requested":
-                        task.cancel()
-                    if not task and (active := self.jobs.claim()):
-                        task = asyncio.create_task(self.execute(active))
-                    if bot:
-                        await self.notify_pending(bot)
+                    with _repair_poll():
+                        self.store.set("repair_heartbeat", time.time())
+                        if time.time() >= next_automatic:
+                            self.jobs.enqueue_automatic()
+                            next_automatic = time.time() + 30
+                        if task and task.done():
+                            await asyncio.gather(task, return_exceptions=True)
+                            self.jobs.settle_interrupted(active["id"])
+                            task = None
+                        if task and self.jobs.get(active["id"])["status"] == "cancel_requested":
+                            task.cancel()
+                        if not task and (active := self.jobs.claim()):
+                            task = asyncio.create_task(self.execute(active))
+                        if pr_task and pr_task.done():
+                            completed, pr_task = pr_task, None
+                            try:
+                                await completed
+                            except (ValueError, TypeError, KeyError) as error:
+                                logging.getLogger(__name__).warning(
+                                    "Cannot reconcile repair record (%s)", type(error).__name__
+                                )
+                        if not pr_task and loop.time() >= next_pr_check:
+                            next_pr_check = loop.time() + 60
+                            pr_task = asyncio.create_task(self.reconcile_pr())
+                        if bot:
+                            await self.notify_pending(bot)
                     try:
                         await asyncio.wait_for(stopped.wait(), 3)
                     except TimeoutError:
                         pass
         finally:
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            lock.close()
+            try:
+                if pr_task:
+                    pr_task.cancel()
+                    await asyncio.gather(pr_task, return_exceptions=True)
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    self.jobs.settle_interrupted(active["id"])
+            finally:
+                lock.close()

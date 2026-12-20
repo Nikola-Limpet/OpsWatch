@@ -54,6 +54,40 @@ async def action_headers(client):
     return {"Origin": "http://localhost", "X-OpsWatch-CSRF": token[1]}
 
 
+def test_validation_error_survives_an_optimistic_agent_summary(repair_dashboard, monkeypatch):
+    from opswatch.dashboard import snapshot
+
+    config, store, item = repair_dashboard
+    monkeypatch.setenv("DEMO_PRIVATE_TOKEN", "secret-value-for-test")
+    jobs = Repairs(config, store)
+    job = jobs.enqueue(item["ref"], "test")
+    jobs.update(job["id"], "validating", summary="Fixed the error")
+    jobs.update(job["id"], "blocked", failed_check="Check 2 of 3", error="Test failed secret-value-for-test")
+    record = snapshot(config)["repairs"][0]
+    assert record["blocked_phase"] == "validating"
+    assert record["failed_check"] == "Check 2 of 3"
+    assert record["error"] == "Test failed [redacted]"
+    assert "secret-value-for-test" not in str(record)
+    assert "worktree" not in record and "checks" not in record
+
+
+def test_legacy_failure_diagnostics_stay_local(repair_dashboard):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    job = Repairs(config, store).enqueue(item["ref"], "owner")
+    job.pop("destination")
+    job.update(
+        status="interrupted",
+        failed_check="python /private/check --flag sensitive",
+        error="/private/check exited 42: sensitive",
+    )
+    public = public_repair(job)
+    assert public["legacy_destination"]
+    assert "sensitive" not in str(public) and "/private" not in str(public)
+    assert "inspect locally" in public["failed_check"]
+
+
 async def test_agent_work_includes_jobs_outside_incident_history(repair_dashboard):
     config, store, item = repair_dashboard
     jobs = Repairs(config, store)

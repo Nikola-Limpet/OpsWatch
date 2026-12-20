@@ -53,7 +53,7 @@ import { cn } from '@/lib/utils';
 import { latestRepairs } from './work-status';
 
 type IncidentGroup = { id: string; items: Incident[] };
-function groupsFor(items: Incident[], data: Snapshot): IncidentGroup[] {
+export function groupsFor(items: Incident[], data: Snapshot): IncidentGroup[] {
   const groups = new Map<string, IncidentGroup>();
   const services = new Map(
     data.services.map((service) => [service.id, service]),

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReportsPage, StudioPage, WorkflowPage } from "./pages";
@@ -16,6 +16,11 @@ const api = vi.hoisted(() => ({
     },
     projects: [] as { id: string; name: string }[],
     services: [] as { id: string; name: string; environment: string }[],
+    incidents: [] as object[],
+    repairs: [] as object[],
+    investigations: [] as object[],
+    monitor: { status: "running", last_cycle: 1 },
+    summary: { total: 0, unknown: 0 },
   },
 }));
 vi.mock("../../api", () => ({
@@ -38,6 +43,7 @@ const pstack = {
   name: "pstack",
   repository: "https://github.com/cursor/plugins",
   revision: "9580c23600000000000000000000000000000000",
+  synced: "2026-01-01",
   license: "MIT",
   adaptation:
     "Read-only workflow guidance adapted for OpsWatch investigations.",
@@ -46,6 +52,7 @@ const pstack = {
       id: "investigation",
       title: "Investigation",
       description: "Understand the recorded issue.",
+      used_for: "Chats, reports and all other incidents",
       url: "https://github.com/cursor/plugins/tree/main/pstack",
       steps: ["Collect evidence", "Compare hypotheses"],
     },
@@ -516,18 +523,44 @@ describe("persistent Studio interfaces", () => {
       }),
     );
   });
-  it("shows the pinned pstack source and actual playbook steps in Workflow", async () => {
+  it("states when each playbook is used and where its text came from", async () => {
+    const user = userEvent.setup();
     mount(<WorkflowPage />);
-    const source = await screen.findByRole("link", { name: /Source revision/ });
+    await user.click(await screen.findByRole("button", { name: /^Agent playbooks/ }));
+    const source = screen.getByRole("link", { name: /Source revision/ });
     expect(source).toHaveAttribute(
       "href",
       `https://github.com/cursor/plugins/commit/${pstack.revision}`,
+    );
+    await user.click(
+      screen.getByRole("button", { name: /Chats, reports and all other incidents/ }),
     );
     expect(screen.getByText("Collect evidence")).toBeInTheDocument();
     expect(
       screen.getByText("Explain conclusions with recorded observations."),
     ).toBeInTheDocument();
     expect(screen.getByText(pstack.adaptation)).toBeInTheDocument();
+  });
+  it("asks for a guidance check only after a monthly comparison was missed", async () => {
+    const user = userEvent.setup();
+    const synced = (days: number) =>
+      overview({
+        pstack: {
+          ...pstack,
+          synced: new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10),
+        },
+      });
+    api.request.mockResolvedValue(synced(10));
+    const recent = mount(<WorkflowPage />);
+    expect(await screen.findByText(/^Synced 1\d days ago$/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Agent playbooks/ }));
+    expect(screen.queryByText(/update-pstack/)).toBeNull();
+    recent.unmount();
+    api.request.mockResolvedValue(synced(60));
+    mount(<WorkflowPage />);
+    expect(await screen.findByText(/Check for updates/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Agent playbooks/ }));
+    expect(screen.getByText(/update-pstack\.py --check/)).toBeInTheDocument();
   });
   it("sends the typed message to the selected saved session and preserves server evidence", async () => {
     const user = userEvent.setup();
@@ -669,7 +702,10 @@ describe("persistent Studio interfaces", () => {
       new Error("Preference revision conflict. Reload saved preferences."),
     );
     mount(<WorkflowPage />);
-    const field = await screen.findByRole("textbox", {
+    await user.click(
+      await screen.findByRole("button", { name: /^Engineering preferences/ }),
+    );
+    const field = screen.getByRole("textbox", {
       name: "Engineering principles",
     });
     await user.clear(field);
@@ -688,6 +724,21 @@ describe("persistent Studio interfaces", () => {
       }),
     );
   });
+  it("keeps a preferences draft when its section is closed and reopened", async () => {
+    const user = userEvent.setup();
+    mount(<WorkflowPage />);
+    const section = await screen.findByRole("button", {
+      name: /^Engineering preferences/,
+    });
+    await user.click(section);
+    const name = "Engineering principles";
+    await user.clear(screen.getByRole("textbox", { name }));
+    await user.type(screen.getByRole("textbox", { name }), "Keep this draft");
+    await user.click(section);
+    expect(screen.queryByRole("textbox", { name })).toBeNull();
+    await user.click(section);
+    expect(screen.getByRole("textbox", { name })).toHaveValue("Keep this draft");
+  });
   it("reloads the current saved preference revision after a conflict", async () => {
     const user = userEvent.setup();
     api.action.mockRejectedValue(
@@ -696,7 +747,10 @@ describe("persistent Studio interfaces", () => {
       ),
     );
     mount(<WorkflowPage />);
-    const field = await screen.findByRole("textbox", {
+    await user.click(
+      await screen.findByRole("button", { name: /^Engineering preferences/ }),
+    );
+    const field = screen.getByRole("textbox", {
       name: "Engineering principles",
     });
     await user.clear(field);
@@ -1077,8 +1131,16 @@ describe("persistent Studio interfaces", () => {
       return {};
     });
     mount(<WorkflowPage />);
-    await screen.findByRole("heading", { name: "Review repeated errors" });
-    await choose(screen.getByRole("combobox", { name: "Review status" }), "Accepted", user);
+    expect(
+      within(await screen.findByRole("article")).getByRole("heading", {
+        name: "Review repeated errors",
+      }),
+    ).toBeVisible();
+    await choose(
+      screen.getByRole("combobox", { name: "Review status" }),
+      "Accepted",
+      user,
+    );
     await user.type(
       screen.getByRole("textbox", { name: "Your review notes" }),
       "Investigate next",
@@ -1156,27 +1218,66 @@ it("preserves a draft when overview order changes and reads only the changed con
   expect(api.action.mock.calls[1][1].payload.session_id).toBe(sessionId);
 });
 
-it("shows the current notification delay and each workflow handoff without starting work", async () => {
-  api.snapshot.automation = {
-    notifications: "important", telegram_enabled: true, warning_after_seconds: 600,
+describe("workflow board", () => {
+  const incident = {
+    ref: "OW-0007", target: "web", title: "Checkout failed", kind: "application error",
+    status: "open", severity: "critical", opened: 1, updated: 2, evidence: { message: "Timeout" },
   };
-  const user = userEvent.setup();
-  mount(<WorkflowPage />);
-  await screen.findByRole("tablist", { name: "Engineering workflow" });
-  expect(screen.getByText(/Telegram skips warnings that clear in under 10 minutes/)).toBeVisible();
-  for (const [name, owner, link, href] of [
-    ["Evidence", "Monitor", "Inspect incidents", "/incidents"],
-    ["Hypothesis", "Investigator", "Open Agent Studio", "/studio"],
-    ["Plan", "Repair worker", "Review agent work", "/agents"],
-    ["Verify", "Project owner and monitor", "Check projects", "/projects"],
-    ["Report", "Report agent", "Open reports", "/reports"],
-    ["Learn", "Improvement agent", "Review proposals", "#problems"],
-  ]) {
-    await user.click(screen.getByRole("tab", { name }));
-    expect(screen.getByRole("heading", { name: owner })).toBeVisible();
-    expect(screen.getByRole("link", { name: link })).toHaveAttribute("href", href);
-  }
-  expect(api.action).not.toHaveBeenCalled();
+  afterEach(() => {
+    Object.assign(api.snapshot, {
+      automation: undefined, services: [], incidents: [], repairs: [], investigations: [],
+      monitor: { status: "running", last_cycle: 1 },
+    });
+  });
+
+  it("starts an investigation from the next task only when asked", async () => {
+    api.snapshot.incidents = [incident];
+    api.action.mockResolvedValue({
+      session: { id: sessionId }, job: { id: messageId, status: "queued", updated: 3 },
+    });
+    const user = userEvent.setup();
+    mount(<WorkflowPage />);
+    const start = await screen.findByRole("button", { name: "Investigate OW-0007" });
+    expect(screen.getByRole("link", { name: "Open incident: OW-0007" }))
+      .toHaveAttribute("href", "/incidents?ref=OW-0007");
+    expect(api.action).not.toHaveBeenCalled();
+    await user.click(start);
+    expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
+      action: "incident_investigate", payload: { incident_ref: "OW-0007" },
+    });
+  });
+
+  it("filters to a stage, explains it, and returns to the full list", async () => {
+    api.snapshot.automation = {
+      notifications: "important", telegram_enabled: true, warning_after_seconds: 600,
+    };
+    api.snapshot.incidents = [incident];
+    const user = userEvent.setup();
+    mount(<WorkflowPage />);
+    const detect = await screen.findByRole("button", { name: /Detect: 1 waiting. Needs you/ });
+    await user.click(detect);
+    expect(detect).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("heading", { name: "Detect" })).toBeVisible();
+    expect(screen.getByText(/Telegram skips warnings that clear in under 10 minutes/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Review: 0 waiting. Clear/ }));
+    expect(screen.getByText("Nothing waiting in Review")).toBeVisible();
+    expect(screen.queryByText("Checkout failed")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Review: 0 waiting. Clear/ }));
+    expect(screen.getByRole("heading", { name: "Next up" })).toBeVisible();
+    expect(screen.getByText("Checkout failed")).toBeVisible();
+  });
+
+  it("does not report a clear state or start agents while the monitor is stale", async () => {
+    api.snapshot.monitor = { status: "stale", last_cycle: 1 };
+    const view = mount(<WorkflowPage />);
+    expect(await screen.findByText(/The monitor is not confirmed online/)).toBeVisible();
+    expect(screen.getByRole("button", { name: /Detect: 0 waiting. Unverified/ })).toBeVisible();
+    view.unmount();
+    api.snapshot.incidents = [incident];
+    mount(<WorkflowPage />);
+    expect(await screen.findByText("Checkout failed")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Investigate OW-/ })).toBeNull();
+  });
 });
 
 it("loads saved history with a stale worker and retries only on request", async () => {

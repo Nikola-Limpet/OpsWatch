@@ -2,7 +2,7 @@
 
 Upstream: https://github.com/cursor/plugins/tree/main/pstack
 
-Revision: `9580c23696ac8d7abed0c166f2f9918800afb819`
+Revision and sync date: see `sources.json`.
 
 Author: Lauren Tan. License: MIT; see `LICENSE` in this directory.
 
@@ -10,6 +10,12 @@ These files are an unmodified subset of the upstream plugin at the pinned
 revision. `sources.json` records SHA-256 hashes and original paths. OpsWatch uses
 the selected playbook and seven principle documents as saved, versioned guidance
 for each agent job. The poteto-mode routing document is retained as reference.
+
+To compare with upstream, run `python3 scripts/update-pstack.py --check` from the
+repository root. Run it without `--check` to save the new text. Read the diff before
+committing it, because these documents become part of agent prompts. Then revise the
+step summaries in `src/opswatch/pstack.py` and set `summaries_reviewed` in
+`sources.json` to the new revision. The tests fail while the two revisions differ.
 
 OpsWatch's catalog summaries and UI steps are adaptations. This is not a Cursor
 plugin host: it does not execute upstream commands, load the entire skill tree,

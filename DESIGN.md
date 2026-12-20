@@ -81,6 +81,11 @@ pinned pstack source inspectable. Distinguish an empty source from a missing cou
 Show pending, failed, interrupted, and cancelled work explicitly. Reports are saved
 documents. Improvement runs produce proposals for the owner to review in Workflow.
 
+Workflow leads with recorded state. Its six stages count decisions waiting for the owner,
+and the list below offers one action per decision. Derive both from the shared work
+status helpers so they agree with the navigation counts. Keep preferences and playbooks
+collapsed below the work. Never describe a stage as clear while the monitor is stale.
+
 ## Interaction and verification
 
 At widths below 1080px show the incident queue or the detail with a clear return

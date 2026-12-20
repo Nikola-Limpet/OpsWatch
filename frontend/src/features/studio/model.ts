@@ -11,11 +11,13 @@ export interface PstackCatalog {
   name: string;
   repository: string;
   revision: string;
+  synced?: string;
   license: string;
   playbooks: {
     id: PlaybookId;
     title: string;
     description: string;
+    used_for?: string;
     url: string;
     steps: string[];
   }[];

@@ -8,11 +8,10 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { Disclosure } from "@/components/disclosure";
 import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useSnapshot } from "../../api";
 import { useEffect, useState, type FormEvent } from "react";
 import { useForm } from "@tanstack/react-form";
 import {
@@ -59,6 +58,7 @@ const stateOptions = problemStates.map((value) => ({
   label: value[0].toUpperCase() + humanize(value).slice(1),
 }));
 import { PstackGuide } from "./pstack";
+import { WorkflowBoard } from "./workflow-board";
 
 type PreferenceFields =
   "principles" | "stack" | "review_focus" | "verification" | "notes";
@@ -96,6 +96,12 @@ function preferenceValues(preferences: Preferences) {
     verification: preferences.verification.join("\n"),
     notes: preferences.notes,
   };
+}
+function preferenceSummary(preferences: Preferences) {
+  return listFields
+    .filter(({ name }) => preferences[name].length)
+    .map(({ name, label }) => `${label} ${preferences[name].length}`)
+    .join(" · ");
 }
 function PreferenceEditor({ preferences }: { preferences: Preferences }) {
   const [base, setBase] = useState(preferences);
@@ -140,18 +146,20 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
     }
   }
   return (
-    <section className="panel studio-preferences">
-      <div className="studio-section-heading">
-        <div className="studio-section-title">
-          <h2>Engineering preferences</h2>
+    <Disclosure
+      className="panel workflow-reference"
+      label={
+        <>
+          <strong>Engineering preferences</strong>
           <Badge variant="outline">Revision {base.revision}</Badge>
-        </div>
-        <p className="muted">
-          Saved preferences guide investigations, reports, and improvement
-          proposals. Local reviewers use your principles, review focus and
-          verification expectations.
-        </p>
-      </div>
+          <span className="muted">{preferenceSummary(base)}</span>
+        </>
+      }
+    >
+      <p className="muted workflow-reference-intro">
+        Investigations, reports and proposals include all of these. Code fixes
+        and reviews use your principles, review focus and verification.
+      </p>
       <form
         className="studio-form"
         onSubmit={(event) => {
@@ -288,7 +296,7 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
           </p>
         </FieldGroup>
       </form>
-    </section>
+    </Disclosure>
   );
 }
 function ImprovementComposer() {
@@ -301,8 +309,8 @@ function ImprovementComposer() {
       <div className="studio-section-heading">
         <h2>Look for recurring problems</h2>
         <p className="muted">
-          The improvement agent proposes work from recorded evidence and
-          feedback.
+          An agent reads recorded incidents and your feedback, then proposes
+          work that would stop them coming back.
         </p>
       </div>
       <form
@@ -366,8 +374,8 @@ function ImprovementComposer() {
           </div>
           {created ? (
             <p className="studio-small muted" role="status">
-              Improvement job saved. Proposals appear in the problem stack when
-              the local worker finishes.
+              Improvement job saved. Proposals appear on this page when the local
+              worker finishes.
             </p>
           ) : null}
         </FieldGroup>
@@ -567,10 +575,10 @@ function ProblemStack({
     visible.find((problem) => problem.id === selected) ??
     (missing ? undefined : visible[0]);
   return (
-    <section id="problems" className="panel studio-problem-stack">
+    <section className="panel studio-problem-stack">
       <div className="studio-section-heading">
         <div className="studio-section-title">
-          <h2>Problem stack</h2>
+          <h2>Proposals</h2>
           <Badge variant="outline">{savedProblems.items.length} recorded</Badge>
         </div>
         <p className="muted">
@@ -589,8 +597,8 @@ function ProblemStack({
             value={filter}
             onValueChange={setFilter}
             options={[
-              { value: "open", label: "Open problems" },
-              { value: "all", label: "All problems" },
+              { value: "open", label: "Open proposals" },
+              { value: "all", label: "All proposals" },
               ...stateOptions,
             ]}
           />
@@ -653,102 +661,21 @@ function ProblemStack({
     </section>
   );
 }
-const stages = {
-  evidence: {
-    owner: "Monitor",
-    result: "Check when the service last reported. Open the incident to see which checks failed and whether the collector could reach the service.",
-    action: "Inspect incidents",
-    href: "/incidents",
-  },
-  hypothesis: {
-    owner: "Investigator",
-    result: "Ask for a likely cause and the evidence behind it. The investigator saves its findings in the conversation and cannot change code.",
-    action: "Open Agent Studio",
-    href: "/studio",
-  },
-  plan: {
-    owner: "Repair worker",
-    result: "The local worker tests each fix in isolation. Two agents independently review bugs and code quality. If they request changes, the worker can correct the fix once and repeat the checks and reviews. Both reviews must pass before it opens a draft PR. From Agent work you can also review an existing PR without changing GitHub.",
-    action: "Review agent work",
-    href: "/agents",
-  },
-  verify: {
-    owner: "Project owner and monitor",
-    result: "After deployment, compare fresh checks with the original failure. A quiet interval alone cannot confirm recovery.",
-    action: "Check projects",
-    href: "/projects",
-  },
-  report: {
-    owner: "Report agent",
-    result: "Choose a project and time window. The agent saves a report with recorded incidents, actions and gaps in the evidence.",
-    action: "Open reports",
-    href: "/reports",
-  },
-  learn: {
-    owner: "Improvement agent",
-    result: "Review recurring problems and the evidence for each proposal. Accepting a proposal records your decision without starting a repair.",
-    action: "Review proposals",
-    href: "#problems",
-  },
-};
-
-function WorkflowGuide({ steps }: { steps: string[] }) {
-  const policy = useSnapshot().data?.automation;
-  const delay = policy?.warning_after_seconds;
-  const showDelay =
-    policy?.telegram_enabled && policy.notifications === "important" &&
-    delay !== undefined && delay > 0;
-  const known = steps.filter(
-    (step): step is keyof typeof stages => Object.hasOwn(stages, step),
-  );
-  if (!known.length) return null;
-  return (
-    <Tabs defaultValue={known[0]} className="panel studio-workflow-intro">
-      <TabsList aria-label="Engineering workflow">
-        {known.map((step) => (
-          <TabsTrigger key={step} value={step}>
-            {step[0].toUpperCase() + step.slice(1)}
-          </TabsTrigger>
-        ))}
-      </TabsList>
-      {known.map((step) => {
-        const stage = stages[step];
-        return (
-          <TabsContent key={step} value={step}>
-            <div className="studio-section-heading">
-              <h2>{stage.owner}</h2>
-              <p className="muted">{stage.result}</p>
-              {step === "evidence" && showDelay ? (
-                <p className="muted">
-                  Telegram skips warnings that clear in under{" "}
-                  {delay % 60 === 0
-                    ? `${delay / 60} minute${delay === 60 ? "" : "s"}`
-                    : `${delay} second${delay === 1 ? "" : "s"}`}.
-                </p>
-              ) : null}
-            </div>
-            <Button asChild variant="outline" size="sm">
-              <a href={stage.href}>
-                {stage.action}<ArrowUpRight data-icon="inline-end" />
-              </a>
-            </Button>
-          </TabsContent>
-        );
-      })}
-    </Tabs>
-  );
-}
-
 export function WorkflowPage() {
   const query = useStudio();
   const data = query.data;
+  const proposals =
+    data &&
+    (data.problems.length > 0 ||
+      data.has_more.problems ||
+      new URLSearchParams(window.location.search).has("problem"));
   return (
     <div className="studio-page">
       <PageHeading
         title="Workflow"
         action={data ? <WorkerState compact worker={data.worker} /> : null}
       >
-        Your engineering preferences and reviewable improvement work.
+        What needs you now, and how your agents work.
       </PageHeading>
       {query.isPending ? (
         <Loading />
@@ -762,18 +689,22 @@ export function WorkflowPage() {
               retry={() => void query.refetch()}
             />
           ) : null}
-          <WorkflowGuide steps={data.preferences.workflow} />
-          {data.pstack ? <PstackGuide catalog={data.pstack} /> : null}
-          <div className="studio-workflow-grid">
-            <PreferenceEditor preferences={data.preferences} />
-            <div className="studio-workflow-work">
-              <ImprovementComposer />
+          <WorkflowBoard problems={data.problems} />
+          <div
+            id="problems"
+            className="workflow-improvements"
+            data-proposals={proposals || undefined}
+          >
+            {proposals ? (
               <ProblemStack
                 problems={data.problems}
                 hasMore={data.has_more.problems ?? false}
               />
-            </div>
+            ) : null}
+            <ImprovementComposer />
           </div>
+          <PreferenceEditor preferences={data.preferences} />
+          {data.pstack ? <PstackGuide catalog={data.pstack} /> : null}
         </>
       ) : null}
     </div>

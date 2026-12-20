@@ -25,10 +25,8 @@ _SCALAR = re.compile(r"""(?:(?:bearer|basic|token|api[_-]?key)[ \t]+)?[^\s,;"'\[
 _QUOTED_VALUE = re.compile(r"""(?:"(?:\\.|[^"\\])*+"?|'(?:\\.|[^'\\])*+'?)""")
 _VALUE = re.compile(r"""(?:(?:bearer|basic)[ \t]+)?(?:[^\s,;"'&]|&(?![\w.-]+=))++""", re.I)
 # Keep surrounding log fields for simple schemes. Multi-part schemes can use the entire line.
-_AUTHORIZATION = re.compile(
-    r"""\[redacted\]|(?:bearer|basic|token|api[_-]?key)[ \t]+(?![\w.-]+=[^=\s])[^\s,;"'<>]+|[^\r\n]+""",
-    re.I,
-)
+_SIMPLE_AUTH = re.compile(r"""(?:bearer|basic|token|api[_-]?key)[ \t]+(?![\w.-]+=[^=\s])[^\s,;"'<>]+""", re.I)
+_MASKED = re.compile(r"\[redacted\]")
 _HEADER = re.compile(r"[^\r\n]+")
 PATTERNS = [
     (re.compile(r"""(?i)(?:postgres(?:ql)?|mysql|rediss?)://[^\s"'<>]+"""), "[database URL redacted]"),
@@ -36,6 +34,21 @@ PATTERNS = [
     (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"), "[email redacted]"),
     (re.compile(r"(?<![\w-])eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "[JWT redacted]"),
 ]
+
+
+def _field_value(text: str, field: re.Match, name: str) -> tuple[re.Match | None, str]:
+    start = field.end()
+    quote = field["quote"] or ""
+    if field["param"]:
+        return _QUERY_VALUE.match(text, start), ""
+    if text.startswith(("'", '"'), start):
+        return _QUOTED_VALUE.match(text, start), text[start]
+    if name.endswith(("authorization", "auth")):
+        value = _MASKED.match(text, start) or _SIMPLE_AUTH.match(text, start) or _HEADER.match(text, start)
+        return value, quote
+    if name.endswith("cookie") and field[0].rstrip().endswith(":"):
+        return _HEADER.match(text, start), quote
+    return (_SCALAR if quote else _VALUE).match(text, start), quote
 
 
 def _redact_fields(text: str) -> str:
@@ -51,22 +64,9 @@ def _redact_fields(text: str) -> str:
         name = (unquote_plus(param) if param else field["quoted"] or field["bare"]).casefold()
         if not SECRET_KEY.search(name) and not (param and _QUERY_KEY.fullmatch(name)):
             continue
-        start = field.end()
-        quote = field["quote"] or ""
-        if param:
-            pattern = _QUERY_VALUE
-        elif text.startswith(("'", '"'), start):
-            pattern, quote = _QUOTED_VALUE, text[start]
-        elif quote:
-            pattern = _SCALAR
-        elif name.endswith(("authorization", "auth")):
-            pattern = _AUTHORIZATION
-        elif name.endswith("cookie") and field[0].rstrip().endswith(":"):
-            pattern = _HEADER
-        else:
-            pattern = _VALUE
-        if value := pattern.match(text, start):
-            parts.extend((text[end:start], f"{quote}[redacted]{quote}"))
+        value, quote = _field_value(text, field, name)
+        if value:
+            parts.extend((text[end : field.end()], f"{quote}[redacted]{quote}"))
             end = value.end()
     parts.append(text[end:])
     return "".join(parts)

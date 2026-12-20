@@ -58,6 +58,10 @@ def test_inline_authorization_and_standalone_schemes():
     assert redact_text('"Authorization": Bearer sample') == '"Authorization": "[redacted]"'
     assert redact_text("denied Bearer demo~value, retry") == "denied [authorization redacted], retry"
     assert redact_text("Cookie: id=demo; other=sample\nTrace: 1") == "Cookie: [redacted]\nTrace: 1"
+    assert redact_text("authorization=[redacted] status=401") == "authorization=[redacted] status=401"
+    assert redact_text('"Authorization": Digest realm="example", response="demo"') == (
+        '"Authorization": "[redacted]"'
+    )
 
 
 def test_environment_and_free_text_redactions_keep_normal_paths(monkeypatch):

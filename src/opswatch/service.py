@@ -88,6 +88,13 @@ class Service:
             refresh_selection(self.config)
             if not target.enabled:
                 return
+            for alert in self.security.pending_alerts(target):
+                refresh_selection(self.config)
+                if not target.enabled:
+                    return
+                # The original detector may have performed an external action.
+                # Recover local evidence and its notification only.
+                self.store.observe(alert, self.config)
             poll_started = time.time()
             items, events = await self.collector.collect(target)
             refresh_selection(self.config)

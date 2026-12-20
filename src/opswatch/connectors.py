@@ -182,6 +182,7 @@ def parse_logs(
                     str(path),
                     status,
                     bool(ip) and (platform_http or target.trusted_access_log),
+                    pushed=pushed,
                 )
             )
         level = str(nested.get("level", record.get("level", ""))).lower()

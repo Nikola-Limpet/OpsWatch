@@ -16,6 +16,7 @@ class Observation:
     next_step: str = "Inspect the evidence with /diagnose"
     dedup_key: str | None = None
     checkpoint: dict[str, Any] = field(default_factory=dict)
+    security_event_id: str | None = None
 
 
 @dataclass
@@ -27,3 +28,4 @@ class AccessEvent:
     path: str
     status: int
     trusted: bool = False
+    pushed: bool = False

@@ -49,6 +49,10 @@ class Store:
                 status INTEGER, trusted INTEGER
             );
             CREATE INDEX IF NOT EXISTS events_window ON events(target, ip, seen);
+            CREATE TABLE IF NOT EXISTS pending_security_alerts (
+                event_id TEXT PRIMARY KEY, target TEXT NOT NULL, created REAL NOT NULL,
+                ip TEXT NOT NULL, evidence TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS blocks (
                 target TEXT, ip TEXT, expires REAL, state TEXT, detail TEXT,
                 PRIMARY KEY(target, ip)
@@ -178,6 +182,15 @@ class Store:
             # Lock before reading the dedup marker, incident and success streak.
             if not self.db.in_transaction:
                 self.db.execute("BEGIN IMMEDIATE")
+            if item.security_event_id:
+                # Consume the detection and save the incident and notification
+                # atomically. A rollback leaves the detection ready for recovery.
+                claimed = self.db.execute(
+                    "DELETE FROM pending_security_alerts WHERE event_id=? AND target=?",
+                    (item.security_event_id, item.target),
+                )
+                if not claimed.rowcount:
+                    return None
             if item.dedup_key and self.get(item.dedup_key):
                 return None
             row = self.db.execute(
@@ -384,6 +397,7 @@ class Store:
         cutoff = time.time() - retention_days * 86400
         with self.db:
             self.db.execute("DELETE FROM events WHERE seen<?", (cutoff,))
+            self.db.execute("DELETE FROM pending_security_alerts WHERE created<?", (cutoff,))
             self.db.execute(
                 """DELETE FROM checks WHERE checked<? AND healthy=1
                 AND kind IN ('application error','security')

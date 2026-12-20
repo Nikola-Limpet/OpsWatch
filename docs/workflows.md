@@ -43,6 +43,7 @@ Keep diagnostic output private.
 | Invalid settings or a restart warning | Correct the saved file. Studio rechecks settings before each claim. The monitor reloads enable flags and project grouping. Restart it after changing destinations, adding targets or changing other startup settings. |
 | History or evidence missing | Inspect the local record. Damaged jobs are isolated and marked failed. Unreadable history stays on disk. Large cloud snapshots may omit older observations. |
 | Telegram unavailable | Check the configured bot connection and delivery state. Standalone Telegram setup and delivery are retried independently of the monitoring loop. |
+| Recovered security detection | OpsWatch kept the detection when the incident could not be saved. Check the local audit log for any firewall action. Recovering an alert never runs a firewall command. |
 
 Check for running repairs and agent calls before restarting a service. Shutting down
 a worker during a call can interrupt that job. The cloud dashboard cannot restart a
@@ -81,6 +82,7 @@ uv run opswatch retry-repair RF-0001 --reviewed
 Replace the example ID with the inspected job. A new attempt uses a new branch and counts
 against the repair limit. The old record and worktree stay available. OpsWatch refuses
 ambiguous publication, open or merged PRs, unverifiable destinations and ineligible
-incidents. A closed PR is checked again before push and PR creation. If a push may already
+incidents. Each earlier PR in the retry chain must still be closed and unmerged when
+you request a retry, before push and before PR creation. If a push may already
 have taken place, inspect the remote branch directly. The worker never merges or deploys
 the repair.

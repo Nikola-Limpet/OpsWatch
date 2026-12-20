@@ -217,25 +217,48 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
     assert "private-value" not in str(result)
 
 
-@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
-async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
-    workspace, commands, verdict
-):
+async def run_automatic_review(workspace, commands):
     config, store, jobs = workspace
     commands.metadata["isDraft"] = False
-    commands.diff = DIFF + '+token = "sensitive-input"\n'
-    commands.results[1] = {
-        "verdict": verdict,
-        "summary": "cart.py:1 ghp_sensitiveoutput",
-        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
-    }
     since = jobs.configure_automatic("on")["enabled_since"]
     scope = {"account": "owner", "post_comments": True, "repositories": ["owner/web"]}
     store.set("review_account", scope)
     repo = review_snapshot(config, store.db)["review_repositories"][0]["id"]
     jobs.enqueue(repo, 17, auto_since=since, expected_head=HEAD, base="main", approval=scope)
     await jobs.execute(jobs.claim())
-    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    return review_snapshot(config, store.db)["pr_reviews"][0]
+
+
+async def test_automatic_review_sends_decorator_only_changes_to_both_reviewers(workspace, commands):
+    commands.diff = """diff --git a/test_cart.py b/test_cart.py
+--- a/test_cart.py
++++ b/test_cart.py
+@@ -1,2 +1,2 @@
+-@pytest.mark.skip
++@pytest.mark.parametrize("count", [0, 1])
+ def test_cart(count):
+"""
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert not result["coverage_limited"]
+    assert result["comment_status"] == "pending"
+    assert {review["role"] for review in result["reviews"]} == {"bugs", "quality"}
+    assert len(commands.prompts) == 2
+    assert all(commands.diff in prompt for prompt in commands.prompts)
+
+
+@pytest.mark.parametrize("verdict", ["pass", "changes_requested", "blocked"])
+async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_pass(
+    workspace, commands, verdict
+):
+    _, store, _ = workspace
+    commands.diff = DIFF + '+token = "sensitive-input"\n'
+    commands.results[1] = {
+        "verdict": verdict,
+        "summary": "cart.py:1 ghp_sensitiveoutput",
+        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
+    }
+    result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
     for prompt in commands.prompts:
         assert "sensitive-input" not in prompt

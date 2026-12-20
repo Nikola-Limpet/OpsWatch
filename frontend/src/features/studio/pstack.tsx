@@ -1,10 +1,11 @@
+import { Disclosure } from "@/components/disclosure";
 import { Badge } from "@/components/ui/badge";
-import { SelectMenu } from "@/components/select-menu";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { useState } from "react";
-import { ArrowUpRight, BookOpen } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { Markdown } from "./components";
 import type { PstackCatalog } from "./model";
+
+// Upstream is compared monthly. Guidance older than this has missed a check.
+const REVIEW_AFTER_DAYS = 45;
 
 function commitUrl(catalog: PstackCatalog) {
   try {
@@ -19,62 +20,64 @@ function commitUrl(catalog: PstackCatalog) {
   }
 }
 
+function syncedDaysAgo(catalog: PstackCatalog) {
+  const synced = Date.parse(catalog.synced ?? "");
+  return Number.isNaN(synced)
+    ? null
+    : Math.max(0, Math.floor((Date.now() - synced) / 86_400_000));
+}
+
+function syncLabel(days: number | null) {
+  if (days === null) return "Sync date not recorded";
+  if (days === 0) return "Synced today";
+  return `Synced ${days} day${days === 1 ? "" : "s"} ago`;
+}
+
 export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
-  const [selected, setSelected] = useState("investigation");
-  const playbook =
-    catalog.playbooks.find((item) => item.id === selected) ??
-    catalog.playbooks[0];
   const adaptation = Array.isArray(catalog.adaptation)
     ? catalog.adaptation
     : [catalog.adaptation];
+  const days = syncedDaysAgo(catalog);
+  const outdated = days !== null && days > REVIEW_AFTER_DAYS;
   return (
-    <section
-      className="panel studio-pstack"
-      aria-label="Pstack workflow guidance"
+    <Disclosure
+      className="panel workflow-reference"
+      label={
+        <>
+          <strong>Agent playbooks</strong>
+          <Badge variant="outline">{catalog.playbooks.length} playbooks</Badge>
+          <span className={outdated ? "warning" : "muted"}>
+            {syncLabel(days)}
+            {outdated ? ". Check for updates" : ""}
+          </span>
+        </>
+      }
     >
-      <div className="studio-section-heading">
-        <div className="studio-section-title">
-          <h2>
-            <BookOpen size={17} />
-            Pstack workflow
-          </h2>
-          <Badge variant="outline">{catalog.license} licensed source</Badge>
-        </div>
-        <p className="muted">
-          Read-only playbooks and principles from the upstream plugin.
+      <p className="muted workflow-reference-intro">
+        The method an agent follows for each kind of question. Code fixes and
+        pull request reviews use OpsWatch’s own instructions with your
+        preferences instead.
+      </p>
+      {outdated ? (
+        <p className="workflow-reference-intro">
+          In the OpsWatch repository, run{" "}
+          <code>python3 scripts/update-pstack.py --check</code> to compare this
+          text with upstream.
         </p>
-        <a
-          className="studio-inline-link"
-          href={commitUrl(catalog)}
-          target="_blank"
-          rel="noreferrer noopener"
-        >
-          Source revision <code>{catalog.revision.slice(0, 10)}</code>
-          <ArrowUpRight size={13} />
-        </a>
-      </div>
-      <div className="studio-pstack-grid">
-        <section className="studio-pstack-playbook">
-          <Field className="studio-field">
-            <FieldLabel htmlFor="workflow-playbook">
-              Inspect a playbook
-            </FieldLabel>
-            <SelectMenu
-              id="workflow-playbook"
-              value={playbook?.id ?? ""}
-              onValueChange={setSelected}
-              options={catalog.playbooks.map((item) => ({
-                value: item.id,
-                label: item.title,
-              }))}
-            />
-          </Field>
-          {playbook ? (
-            <>
-              <p className="studio-pstack-description">
-                {playbook.description}
-              </p>
-              <ol className="studio-pstack-steps">
+      ) : null}
+      <ul className="workflow-playbooks">
+        {catalog.playbooks.map((playbook) => (
+          <li key={playbook.id}>
+            <Disclosure
+              label={
+                <>
+                  <strong>{playbook.title}</strong>
+                  <span className="muted">{playbook.used_for}</span>
+                </>
+              }
+            >
+              <p>{playbook.description}</p>
+              <ol>
                 {playbook.steps.map((step, index) => (
                   <li key={index}>
                     <Markdown>{step}</Markdown>
@@ -87,39 +90,47 @@ export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
                 target="_blank"
                 rel="noreferrer noopener"
               >
-                Read upstream playbook
-                <ArrowUpRight size={13} />
+                Read the full {playbook.title.toLowerCase()} playbook
+                <ArrowUpRight size={13} aria-hidden="true" />
               </a>
-            </>
-          ) : null}
-        </section>
-        <section className="studio-pstack-principles">
-          <h3>Guiding principles</h3>
-          <dl>
-            {catalog.principles.map((principle) => (
-              <div key={principle.id}>
-                <dt>
-                  <a
-                    href={principle.url}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                  >
-                    {principle.title}
-                    <ArrowUpRight size={12} />
-                  </a>
-                </dt>
-                <dd>{principle.summary}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-      </div>
-      <div className="studio-pstack-adaptation">
-        <h3>How OpsWatch uses this guidance</h3>
+            </Disclosure>
+          </li>
+        ))}
+      </ul>
+      <section className="workflow-principles">
+        <h3>Principles every playbook includes</h3>
+        <dl>
+          {catalog.principles.map((principle) => (
+            <div key={principle.id}>
+              <dt>
+                <a
+                  href={principle.url}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >
+                  {principle.title}
+                </a>
+              </dt>
+              <dd>{principle.summary}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+      <footer className="workflow-provenance muted">
         {adaptation.map((text, index) => (
           <p key={index}>{text}</p>
         ))}
-      </div>
-    </section>
+        <a
+          className="studio-inline-link"
+          href={commitUrl(catalog)}
+          target="_blank"
+          rel="noreferrer noopener"
+        >
+          Source revision <code>{catalog.revision.slice(0, 10)}</code>,{" "}
+          {catalog.license} license
+          <ArrowUpRight size={13} aria-hidden="true" />
+        </a>
+      </footer>
+    </Disclosure>
   );
 }

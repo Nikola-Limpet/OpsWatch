@@ -13,6 +13,7 @@ import pytest
 
 from opswatch.agent import Agent
 from opswatch.config import Config, Repair, RepairRepository, Target
+from opswatch.pstack import REVISION
 from opswatch.storage import Store
 from opswatch.types import Observation
 
@@ -674,7 +675,7 @@ async def test_selected_pstack_playbook_is_pinned_and_used_as_read_only_guidance
     pinned = json.loads(
         store.db.execute("SELECT private FROM studio_jobs WHERE id=?", (queued["job"]["id"],)).fetchone()[0]
     )
-    assert "9580c23696ac8d7abed0c166f2f9918800afb819" in json.dumps(pinned["pstack"])
+    assert pinned["pstack"]["revision"] == REVISION
     assert "Binary-search the cause" in json.dumps(pinned["pstack"])
     prompts = []
 
@@ -1178,7 +1179,7 @@ async def test_whole_prompt_budget_handles_large_publicly_valid_workspace_histor
     assert coverage["bytes"] == len(prompts[-1].encode("utf-8"))
     assert coverage["truncated"] is True
     assert coverage["included"]["existing_problems"] < coverage["available"]["existing_problems"] == 20
-    assert "9580c23696ac8d7abed0c166f2f9918800afb819" in prompts[-1]
+    assert REVISION in prompts[-1]
 
 
 async def test_unicode_preferences_and_source_report_do_not_crowd_out_core_scoped_evidence(

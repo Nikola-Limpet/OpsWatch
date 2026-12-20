@@ -259,7 +259,8 @@ React runtime and primitives. OpsWatch owns its session history and message stor
 account is required. [TanStack Router](https://tanstack.com/router) handles navigation, Query manages
 server data, Table supports service tables, and Form supports preference editing.
 
-The suggested engineering flow is:
+**Workflow** shows where every open incident stands and the next decision for each one. See the
+[workflow guide](docs/workflows.md) for its stages. Within a session, agents reason in this order:
 
 1. **Evidence:** identify affected services, timestamps, recorded failures, and missing observations.
 2. **Hypothesis:** state a possible cause separately from confirmed facts and identify what could disprove it.
@@ -275,12 +276,14 @@ Helpful/unhelpful feedback is retained for later runs. It does not silently rewr
 **Reports** generate saved, scoped day/week/custom-window reports from retained evidence. Latest
 check samples cannot establish historical uptime or latency trends; the report context says so.
 **Improvement agent** runs propose problems with priority, evidence, and validation criteria. Review
-proposals in the problem stack, then accept, dismiss, start, or finish them explicitly.
+proposals in **Workflow**, then accept, dismiss, start, or finish them explicitly.
 
 The engineering guidance comes from the MIT-licensed [pstack plugin](https://github.com/cursor/plugins/tree/main/pstack)
 by Lauren Tan. OpsWatch vendors a pinned revision of its investigation, bug-fix, feature,
 refactoring, performance, and reflection playbooks plus seven engineering principles. Choose a
-playbook when creating a session; Workflow shows the source revision, links, and adapted steps.
+playbook when creating a session. Incident investigations select one by incident type. Workflow
+shows when each playbook applies, its adapted steps, source revision and sync date.
+See [how to update the playbooks](docs/workflows.md#keep-the-agent-playbooks-current).
 Each job pins the complete selected source with its context. Cursor-specific orchestration and
 model defaults are reference material; the local engine reports only work it actually performed.
 Reflection produces proposals for review and does not edit global skills automatically. The

@@ -1,18 +1,40 @@
 # OpsWatch workflow and recovery
 
-Start in **Workflow**. Selecting a stage shows who acts, what they produce and where to
-inspect the result. The guide has no side effects. Saved preferences apply to future jobs.
+Start in **Workflow**. The top row counts the decisions waiting in each stage, and **Next up**
+lists them with one action each. Select a stage to filter the list and see who acts there.
+In that list, only **Investigate** starts work. It uses one request from the hourly agent budget.
 
 ## From a signal to a verified result
 
-| Stage | Who acts | Evidence to look for | Next decision |
+An open incident appears in one stage, the one its latest recorded work reached.
+
+| Stage | Who acts | An incident waits here when | Next decision |
 | --- | --- | --- | --- |
-| Evidence | Monitor | Latest check time, original failure and any missing sources in **Incidents** | Restore access first if collection failed. A working health URL can coexist with missing logs. |
-| Hypothesis | Investigator | A saved conversation with sources, likely cause, uncertainty and a verification step | Check the evidence. A Studio conversation cannot edit or deploy code. |
-| Plan | Repair worker | For a mapped code incident, an isolated branch with checks and a draft PR, or a reason work stopped | Inspect the diff and failing check. Security and coverage incidents require operational review. |
-| Verify | Owner and monitor | Passing checks, the deployed revision, a repeat of the affected operation and fresh observations in **Projects** | Confirm recovery with the relevant source. A quiet log interval alone is insufficient. |
-| Report | Report agent | A saved **Reports** entry for the selected scope and time window, with sources and coverage limits | Check dates and missing sources. The latest check cannot establish past uptime. |
-| Learn | Improvement agent | Evidence-backed proposals and validation criteria in the **Workflow** problem stack | Review each proposal. A status change records a decision without creating a repair. |
+| Detect | Monitor | No agent has worked on it, or the monitor cannot collect its data | Investigate it. Restore access first if collection failed, because a working health URL can coexist with missing logs. |
+| Investigate | Investigator | Findings are ready, or the investigation stopped | Check the evidence, then start a fix. A Studio conversation cannot edit or deploy code. |
+| Fix | Repair worker | The worker stopped before opening a draft PR | Read the reason and supply the missing evidence. Security and coverage incidents require operational review. |
+| Review | You | A draft PR is open, or a local review asked for changes | Inspect the diff, checks and findings. Merge it yourself. |
+| Confirm | Monitor and you | The fix merged but the incident is still open | Check the deployed revision, then compare fresh checks with the original failure. A quiet log interval alone is insufficient. |
+| Learn | Improvement agent | A proposal has no decision yet | Accept or dismiss it. A status change records a decision without creating a repair. |
+
+Critical incidents come first, then the work closest to done. The order lives in `byUrgency` in
+[`pipeline.ts`](../frontend/src/features/studio/pipeline.ts). The same file derives every count
+from recorded jobs, so a new job needs no change to the page.
+
+## Keep the agent playbooks current
+
+Agents follow a playbook chosen by the kind of work. Application errors start with the bug fix
+playbook, performance incidents with the performance playbook, and other incidents with the
+investigation playbook. `INCIDENT_PLAYBOOKS` in
+[`pstack.py`](../src/opswatch/pstack.py) holds this mapping, and Workflow displays it.
+
+The playbook text comes from upstream and becomes part of agent prompts. A monthly GitHub
+Actions job fails when the saved text differs from upstream. Workflow also asks for a check
+once the text is more than 45 days old. To update it:
+
+1. Run `python3 scripts/update-pstack.py` and read the Git diff.
+2. Revise the step summaries in `src/opswatch/pstack.py` where the method changed.
+3. Set `summaries_reviewed` in `sources.json` to the new revision, then run the tests.
 
 The default configuration leaves automatic repair and diagnosis off. When enabled, they
 have separate eligibility rules. A warning's first escalation to critical can trigger a

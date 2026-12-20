@@ -4,16 +4,23 @@ The upstream documents are application data. They do not grant tools or change
 OpsWatch's execution policy. No source is downloaded during an agent job.
 """
 
+import json
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
-REVISION = "9580c23696ac8d7abed0c166f2f9918800afb819"
 REPOSITORY = "https://github.com/cursor/plugins/tree/main/pstack"
 SOURCE_ROOT = Path(__file__).parent / "workflow_sources" / "pstack"
+# scripts/update-pstack.py maintains this manifest. Do not repeat the pin elsewhere.
+SOURCES = json.loads((SOURCE_ROOT / "sources.json").read_text(encoding="utf-8"))
+REVISION = SOURCES["revision"]
+DEFAULT_PLAYBOOK = "investigation"
+IMPROVEMENT_PLAYBOOK = "reflection"
+# The playbook an incident investigation starts with. Workflow displays this same table.
+INCIDENT_PLAYBOOKS = {"application error": "bug-fix", "performance": "perf-issue"}
 ADAPTATION = [
     "OpsWatch applies these planning, investigation, review, and verification methods to recorded "
-    "application evidence. The steps below summarize the upstream playbooks for this read-only runtime.",
+    "application evidence. Its playbook steps summarize the upstream text for this read-only runtime.",
     "Cursor-specific commands, subagent orchestration, tools, and model defaults are reference material. "
     "OpsWatch uses its configured local Hermes or Codex engine and reports only work it actually performed.",
     "Change proposals, preference edits, and recurring problems stay reviewable. Reflection does not "
@@ -86,10 +93,10 @@ _PLAYBOOKS = (
         "Turn repeated lessons into reviewable structural improvements.",
         [
             "Use the current session and relevant recorded evidence; avoid unrelated private transcripts.",
-            "Examine judgment, tooling, and divergent perspectives, stating which reviews actually ran.",
-            "Separate accepted ideas, rejected ideas, and backlog candidates with reasons.",
-            "Prefer a structural check or runtime constraint when it enforces a lesson more reliably.",
-            "Present concrete proposals for owner review and summarize the applied outcomes.",
+            "Look for owner corrections, facts agents had to rediscover, and checks that were skipped.",
+            "Keep a lesson only if it should still hold in six months and would change future work.",
+            "Prefer a script, type or check when it can enforce the lesson more reliably than a reminder.",
+            "Present accepted, rejected and backlog items with reasons, then wait for owner approval.",
         ],
     ),
 )
@@ -132,6 +139,21 @@ _PRINCIPLES = (
 )
 
 
+def incident_playbook(kind: str) -> str:
+    return INCIDENT_PLAYBOOKS.get(kind, DEFAULT_PLAYBOOK)
+
+
+def _used_for(playbook: str) -> str:
+    if playbook == DEFAULT_PLAYBOOK:
+        return "Chats, reports and all other incidents"
+    if playbook == IMPROVEMENT_PLAYBOOK:
+        return "Improvement proposals"
+    kinds = [kind for kind, selected in INCIDENT_PLAYBOOKS.items() if selected == playbook]
+    if kinds:
+        return f"{' and '.join(kinds).capitalize()} incidents"
+    return "Only when you choose it in Agent Studio"
+
+
 def _url(path: str) -> str:
     return f"https://github.com/cursor/plugins/blob/{REVISION}/pstack/{path}"
 
@@ -150,12 +172,14 @@ def _catalog() -> dict:
         "name": "pstack",
         "repository": REPOSITORY,
         "revision": REVISION,
+        "synced": SOURCES["synced"],
         "license": "MIT",
         "playbooks": [
             {
                 "id": key,
                 "title": title,
                 "description": description,
+                "used_for": _used_for(key),
                 "url": _url(_playbook_path(key)),
                 "steps": steps,
             }

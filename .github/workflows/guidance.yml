@@ -1,0 +1,17 @@
+name: Agent guidance
+
+# Fails when the vendored pstack text differs from upstream. It never changes the repository.
+on:
+  schedule:
+    - cron: '17 3 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 scripts/update-pstack.py --check

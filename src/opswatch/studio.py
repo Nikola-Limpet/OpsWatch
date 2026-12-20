@@ -25,7 +25,7 @@ import yaml
 from .agent import Agent
 from .config import Config, load_config
 from .health import monitor_status, recent_sample
-from .pstack import catalog, workflow_document
+from .pstack import catalog, incident_playbook, workflow_document
 from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
 from .storage import Store
@@ -854,7 +854,7 @@ class Studio:
             {
                 "title": (ref + " · " + item["title"])[:120],
                 "role": "chat",
-                "playbook": "investigation",
+                "playbook": incident_playbook(item["kind"]),
                 "scope": {"kind": "service", "id": target.id},
             }
         )

@@ -57,6 +57,24 @@ def test_incident_investigation_is_atomic_durable_and_deduplicated(workspace):
     assert "evidence" not in saved[0]
 
 
+@pytest.mark.parametrize(
+    "kind,playbook",
+    [("application error", "bug-fix"), ("performance", "perf-issue"), ("availability", "investigation")],
+)
+def test_investigation_starts_with_the_playbook_for_its_incident(workspace, kind, playbook):
+    config, store, _, studio = workspace
+    item = store.observe(
+        Observation("web", kind, kind, False, "Recorded failure", {"message": "evidence"}, immediate=True),
+        config,
+    )
+    result = investigate(studio, item["ref"])
+    assert result["session"]["playbook"] == playbook
+    private = json.loads(
+        store.db.execute("SELECT private FROM studio_jobs WHERE id=?", (result["job"]["id"],)).fetchone()[0]
+    )
+    assert private["pstack"]["playbook"]["id"] == playbook
+
+
 async def test_selected_older_incident_is_pinned_and_result_stays_in_dashboard(workspace, monkeypatch):
     config, store, item, studio = workspace
     with store.db:

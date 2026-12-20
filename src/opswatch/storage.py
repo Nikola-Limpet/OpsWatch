@@ -58,6 +58,40 @@ class Store:
             );
         """)
         os.chmod(directory / "opswatch.sqlite3", 0o600)
+        self._initialize_incident_sequence()
+
+    def _initialize_incident_sequence(self):
+        # Older databases used bare SQLite rowids. References can outlive the
+        # incident itself in the outbox, delivery state, repairs and Studio.
+        if self.get("last_incident_id") is not None:
+            return
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            queries = [
+                "SELECT max(id) FROM incidents",
+                "SELECT max(CAST(json_extract(payload,'$.id') AS INTEGER)) FROM outbox "
+                "WHERE json_valid(payload)",
+                "SELECT max(CAST(substr(name,17) AS INTEGER)) FROM state WHERE name LIKE 'notification:OW-%'",
+            ]
+            if "repair_jobs" in tables:
+                queries.append("SELECT max(CAST(substr(incident,4) AS INTEGER)) FROM repair_jobs")
+            for table in ("studio_jobs", "studio_sessions"):
+                if table in tables:
+                    queries.append(
+                        "SELECT max(CAST(substr(json_extract(document,'$.incident_ref'),4) AS INTEGER)) "
+                        f"FROM {table} WHERE json_valid(document)"
+                    )
+            highest = max(db.execute(query).fetchone()[0] or 0 for query in queries)
+            db.execute("INSERT OR IGNORE INTO state VALUES ('last_incident_id', ?)", (str(highest),))
+
+    def _next_incident_id(self) -> int:
+        # observe() already holds the write lock for this check. Keep both
+        # writes in its transaction, including on upgrades with older writers.
+        highest = self.db.execute("SELECT max(id) FROM incidents").fetchone()[0] or 0
+        number = max(self.get("last_incident_id", 0), highest) + 1
+        self.db.execute("INSERT OR REPLACE INTO state VALUES ('last_incident_id', ?)", (str(number),))
+        return number
 
     def close(self):
         self.db.close()
@@ -158,11 +192,14 @@ class Store:
                     )
                     number = row["id"]
                 else:
-                    cursor = self.db.execute(
+                    number, due = self._next_incident_id(), True
+                    self.db.execute(
                         """INSERT INTO incidents
-                        (target,key,kind,severity,title,evidence,action,next_step,status,opened,updated,notified)
-                        VALUES (?,?,?,?,?,?,?,?,'open',?,?,?)""",
+                        (id,target,key,kind,severity,title,evidence,action,next_step,status,
+                         opened,updated,notified)
+                        VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?)""",
                         (
+                            number,
                             item.target,
                             item.key,
                             item.kind,
@@ -176,7 +213,6 @@ class Store:
                             now,
                         ),
                     )
-                    number, due = cursor.lastrowid, True
                 if due or config.telegram.notifications == "important":
                     notification = self.incident(str(number))
                     notification["event"] = "opened" if not row else "reminder"

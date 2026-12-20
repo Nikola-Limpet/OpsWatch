@@ -75,6 +75,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "doctor", help="Check local tools and required secret presence without showing values"
     )
+    safety = commands.add_parser("safety", help="Review local permissions and unattended controls")
+    safety.add_argument("--json", action="store_true", help="Print a machine-readable safety report")
     commands.add_parser("demo", help="Print sample alerts without contacting services or Telegram")
     commands.add_parser("mcp", help="Expose redacted monitor state over read-only stdio MCP")
     commands.add_parser("install-service", help="Install a Linux systemd user service without starting it")
@@ -405,6 +407,10 @@ def main():
         write_private(path, yaml.safe_dump(Config().model_dump(), sort_keys=False))
         print(f"Created {path}. Run opswatch --config {path} discover.")
         return
+    if args.command == "safety":
+        from .safety import safety_command
+
+        raise SystemExit(safety_command(args.config, args.json))
     store = None
     try:
         config = load_config(args.config)

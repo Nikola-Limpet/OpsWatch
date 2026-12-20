@@ -1,0 +1,182 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from opswatch.config import Config, Target
+from opswatch.safety import safety_report
+
+
+def check_settings(path, *, as_json=True):
+    result = subprocess.run(
+        [sys.executable, "-m", "opswatch", "--config", str(path), "safety", *(["--json"] if as_json else [])],
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    for private in ("private-marker", "TEST_SIGNING_SOURCE", "private.example.invalid", str(path.parent)):
+        assert private not in result.stdout + result.stderr
+    return result.returncode, json.loads(result.stdout) if as_json else result.stdout
+
+
+def findings(config):
+    return [item["check"] for item in safety_report(config)["findings"]]
+
+
+def test_cli_does_not_create_data_or_contact_providers(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("targets: []\ndata_dir: missing-directory\n")
+    path.chmod(0o600)
+    code, report = check_settings(path)
+    assert code == 0
+    assert report == {
+        "status": "ok",
+        "controls": {"blocking_policy": "off", "repairs": "off", "ingest": "off"},
+        "findings": [],
+    }
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_invalid_configuration_stays_private(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("unknown: private-marker")
+    code, report = check_settings(path)
+    assert code == 2
+    assert report["status"] == "unavailable"
+    code, text = check_settings(tmp_path / "missing", as_json=False)
+    assert code == 2
+    assert "Could not inspect" in text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix file permissions")
+def test_permissions_are_reported_without_opening_or_repairing_storage(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("data_dir: state\n")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("TEST_SIGNING_SOURCE=private-marker")
+    directory = tmp_path / "state"
+    directory.mkdir()
+    directory.chmod(0o750)
+    files = [path, dotenv]
+    for suffix in ("", "-wal", "-shm"):
+        database = directory / f"opswatch.sqlite3{suffix}"
+        database.write_text("private-marker")
+        files.append(database)
+    for file in files:
+        file.chmod(0o640)
+    before = [(f.stat().st_mode, f.read_bytes()) for f in files]
+    code, report = check_settings(path)
+    assert code == 1
+    assert {item["check"] for item in report["findings"]} == {
+        "configuration",
+        "environment",
+        "database",
+        "database_wal",
+        "database_shm",
+        "data_directory",
+    }
+    assert before == [(f.stat().st_mode, f.read_bytes()) for f in files]
+    assert directory.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1"])
+def test_ingest_secrets_are_scoped_to_enabled_targets_and_remain_private(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("SOURCE_ONE", "private-marker")
+    monkeypatch.setenv("SOURCE_TWO", "private-marker")
+    monkeypatch.delenv("SOURCE_THREE", raising=False)
+    config = Config(
+        data_dir=str(tmp_path),
+        ingest={"enabled": True, "host": host},
+        targets=[
+            Target(
+                id=f"site-{i}",
+                name="Private",
+                kind="http",
+                url="https://example.invalid",
+                ingest_secret_env=env,
+                enabled=i < 3,
+            )
+            for i, env in enumerate(["SOURCE_ONE", "SOURCE_TWO", "SOURCE_THREE", "SOURCE_FOUR"])
+        ],
+    )
+    report = safety_report(config)
+    assert report["controls"]["ingest"] == "loopback"
+    assert findings(config) == ["ingest_secret_shared", "ingest_secret_shared", "ingest_secret_missing"]
+    assert "private-marker" not in json.dumps(report)
+    assert "SOURCE_ONE" not in json.dumps(report)
+    config.ingest.enabled = False
+    assert findings(config) == []
+
+
+def test_network_listener_and_remote_private_headers_are_reviewed(tmp_path):
+    path = tmp_path / "config.yaml"
+    payload = {
+        "ingest": {"enabled": True, "host": "0.0.0.0"},
+        "targets": [
+            {
+                "id": "site",
+                "name": "Private",
+                "kind": "http",
+                "url": "http://user:private-marker@private.example.invalid",
+                "headers_env": "TEST_SIGNING_SOURCE",
+            }
+        ],
+    }
+    path.write_text(yaml.safe_dump(payload))
+    path.chmod(0o600)
+    code, report = check_settings(path)
+    assert code == 1
+    assert [f["check"] for f in report["findings"]] == [
+        "ingest_listener",
+        "ingest_sources",
+        "url_credentials",
+        "probe_transport",
+    ]
+    code, text = check_settings(path, as_json=False)
+    assert code == 1
+    assert "site / probe_transport" in text
+
+
+def test_dry_run_and_live_firewall_controls_have_distinct_review_steps(tmp_path, monkeypatch):
+    monkeypatch.delenv("TEST_FIREWALL_TOKEN", raising=False)
+    config = Config(
+        data_dir=str(tmp_path),
+        policy={"auto_block": True},
+        repair={"enabled": True, "auto_fix": True},
+        targets=[
+            Target(
+                id="loopback",
+                name="Test",
+                kind="http",
+                url="http://127.0.0.1",
+                headers_env="LOCAL_HEADERS",
+                blocker={
+                    "kind": "webhook",
+                    "url": "https://example.invalid",
+                    "token_env": "TEST_FIREWALL_TOKEN",
+                },
+            ),
+            Target(
+                id="app",
+                name="Demo",
+                kind="railway",
+                project="p",
+                service="s",
+                blocker={"kind": "railway-edge", "permanent": True},
+            ),
+        ],
+    )
+    report = safety_report(config)
+    assert report["controls"]["repairs"] == "automatic"
+    assert report["controls"]["blocking_policy"] == "dry_run"
+    assert report["findings"] == []
+    config.policy.dry_run = False
+    assert findings(config) == ["block_allowlist", "block_token_missing", "permanent_block"]
+    config.policy.allow_cidrs = ["192.0.2.0/24"]
+    monkeypatch.setenv("TEST_FIREWALL_TOKEN", "private-marker")
+    config.targets[1].enabled = False
+    assert findings(config) == []

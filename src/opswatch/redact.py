@@ -3,36 +3,81 @@ from __future__ import annotations
 import os
 import re
 from typing import Any
+from urllib.parse import unquote_plus
 
 SECRET_KEY = re.compile(
-    r"password|passwd|secret|api[_-]?key|token|authorization|cookie|dsn|connection.?string", re.I
+    r"password|passwd|passphrase|secret|(?:api|access|private|signing|session|auth)[_-]?key|"
+    r"token|authorization|cookie|dsn|connection.?string|credentials?|signature|"
+    r"database[_-]?url|(?:^|[._-])(?:auth|pwd|jwt|csrf|xsrf)$",
+    re.I,
 )
+# Short query names such as "key" and "session" also identify ordinary OpsWatch records.
+_QUERY_KEY = re.compile(r"key|code|sig|session(?:[_-]?id)?|auth[_-]?code|code[_-]?verifier")
+_USERINFO = re.compile(r"""(://)[^/?#\s"'<>]+@""")
+_FIELD = re.compile(
+    r"""[?&#](?P<param>[^?&#=\s"'<>]+)=|"""
+    r"""(?P<quote>["'])(?P<quoted>[^"'\\\r\n]+)(?P=quote)\s*[:=]\s*|"""
+    r"(?<![\w.-])(?P<bare>[\w.-]+)[ \t]*[:=][ \t]*"
+)
+_QUERY_VALUE = re.compile(r"""(["'])[^&#"'\r\n]*\1(?=[&#\s]|$)|[^&#\s"'<>]+""")
+_SCALAR = re.compile(r"""(?:(?:bearer|basic|token|api[_-]?key)[ \t]+)?[^\s,;"'\[\]{}]+""", re.I)
+# Possessive repetitions avoid retaining a backtracking point for every character of a long value.
+_QUOTED_VALUE = re.compile(r"""(?:"(?:\\.|[^"\\])*+"?|'(?:\\.|[^'\\])*+'?)""")
+_VALUE = re.compile(r"""(?:(?:bearer|basic)[ \t]+)?(?:[^\s,;"'&]|&(?![\w.-]+=))++""", re.I)
+# Keep surrounding log fields for simple schemes. Multi-part schemes can use the entire line.
+_AUTHORIZATION = re.compile(
+    r"""\[redacted\]|(?:bearer|basic|token|api[_-]?key)[ \t]+(?![\w.-]+=[^=\s])[^\s,;"'<>]+|[^\r\n]+""",
+    re.I,
+)
+_HEADER = re.compile(r"[^\r\n]+")
 PATTERNS = [
-    (re.compile(r"(?i)(?:postgres(?:ql)?|mysql|redis)://[^\s\"<>]+"), "[database URL redacted]"),
-    (re.compile(r"(?i)\b(?:bearer|basic)\s+[a-z0-9+/_.=:\-]+"), "[authorization redacted]"),
-    (re.compile(r"(?i)([?&](?:token|key|password|secret|code|auth)[^=\s]*=)[^&\s]+"), r"\1[redacted]"),
-    (
-        re.compile(
-            r"""(?i)(["'][^"'\\\r\n]*(?:password|passwd|secret|api[_-]?key|token|authorization|cookie|dsn|"""
-            r"""connection.?string)[^"'\\\r\n]*["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
-        ),
-        r'\1"[redacted]"',
-    ),
-    (
-        re.compile(
-            r"(?i)((?:password|passwd|secret|api[_-]?key|token|authorization|cookie)\s*[=:]\s*)[^\s,;]+"
-        ),
-        r"\1[redacted]",
-    ),
-    (re.compile(r"\b[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"), "[email redacted]"),
-    (re.compile(r"\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "[JWT redacted]"),
+    (re.compile(r"""(?i)(?:postgres(?:ql)?|mysql|rediss?)://[^\s"'<>]+"""), "[database URL redacted]"),
+    (re.compile(r"(?i)\b(?:bearer|basic)[ \t]+[a-z0-9+/_.=~:\-]+"), "[authorization redacted]"),
+    (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"), "[email redacted]"),
+    (re.compile(r"(?<![\w-])eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "[JWT redacted]"),
 ]
+
+
+def _redact_fields(text: str) -> str:
+    # Scan names once. Only consume sensitive values, since a message can itself contain fields.
+    if "=" not in text and ":" not in text:
+        return text
+    parts = []
+    end = 0
+    for field in _FIELD.finditer(text):
+        if field.start() < end:
+            continue
+        param = field["param"]
+        name = (unquote_plus(param) if param else field["quoted"] or field["bare"]).casefold()
+        if not SECRET_KEY.search(name) and not (param and _QUERY_KEY.fullmatch(name)):
+            continue
+        start = field.end()
+        quote = field["quote"] or ""
+        if param:
+            pattern = _QUERY_VALUE
+        elif text.startswith(("'", '"'), start):
+            pattern, quote = _QUOTED_VALUE, text[start]
+        elif quote:
+            pattern = _SCALAR
+        elif name.endswith(("authorization", "auth")):
+            pattern = _AUTHORIZATION
+        elif name.endswith("cookie") and field[0].rstrip().endswith(":"):
+            pattern = _HEADER
+        else:
+            pattern = _VALUE
+        if value := pattern.match(text, start):
+            parts.extend((text[end:start], f"{quote}[redacted]{quote}"))
+            end = value.end()
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 def redact_text(text: str, limit: int = 2000) -> str:
     for key, value in os.environ.items():
-        if len(value) >= 8 and SECRET_KEY.search(key):
+        if key != "PWD" and len(value) >= 8 and SECRET_KEY.search(key):
             text = text.replace(value, "[redacted]")
+    text = _USERINFO.sub(r"\1[redacted]@", text)
+    text = _redact_fields(text)
     for pattern, replacement in PATTERNS:
         text = pattern.sub(replacement, text)
     return text[:limit]

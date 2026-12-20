@@ -602,8 +602,10 @@ async def test_worker_propagates_non_lock_database_failures(workspace, monkeypat
         store.db.execute("SELECT * FROM missing_studio_table")
 
     monkeypatch.setattr(worker, "run_once", missing_table)
-    with pytest.raises(sqlite3.OperationalError, match="no such table"):
-        await asyncio.wait_for(worker.serve(asyncio.Event()), 2)
+    stop = asyncio.Event()
+    async with asyncio.timeout(2):
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            await worker.serve(stop)
 
 
 async def test_normal_worker_stop_interrupts_work_without_raising(workspace, monkeypatch):

@@ -25,6 +25,7 @@ from .redact import redact_text, sanitize
 from .selection import refresh_selection
 from .storage import Store
 
+LOCK_FOR_UPDATE = "BEGIN IMMEDIATE"
 RUNNING = {"preparing", "coding", "validating", "publishing", "cancel_requested"}
 DEDUP = RUNNING | {"queued", "pr_open", "interrupted"}
 
@@ -45,6 +46,20 @@ def code_error_evidence(message: str) -> bool:
         r"\bat\s+[^\n]+:[0-9]+(?::[0-9]+)?|File \"[^\"]+\", line [0-9]+"
     )
     return len(message) >= 24 and not infrastructure.search(message) and bool(concrete.search(message))
+
+
+def _repeated_code_error(item: dict) -> bool:
+    evidence = item["evidence"]
+    message = next(
+        (str(evidence[k]).strip() for k in ("message", "error", "stacktrace") if evidence.get(k)), ""
+    )
+    if not message and item["key"].startswith("sentry:") and evidence.get("culprit"):
+        message = item["title"]
+    try:
+        repeats = max(item["occurrences"], int(evidence.get("count") or 0))
+    except (ValueError, TypeError):
+        repeats = item["occurrences"]
+    return item["kind"] == "application error" and repeats >= 2 and code_error_evidence(message)
 
 
 def repair_environment() -> dict[str, str]:
@@ -229,17 +244,7 @@ class Repairs:
         target = next((t for t in config.targets if t.id == item["target"] and t.enabled), None)
         if not target or not target.repair_repo or (repository and target.repair_repo != repository):
             return "Service is disabled or its repair repository mapping changed"
-        evidence = item["evidence"]
-        message = next(
-            (str(evidence[k]).strip() for k in ("message", "error", "stacktrace") if evidence.get(k)), ""
-        )
-        if not message and item["key"].startswith("sentry:") and evidence.get("culprit"):
-            message = item["title"]
-        try:
-            repeats = max(item["occurrences"], int(evidence.get("count") or 0))
-        except (ValueError, TypeError):
-            repeats = item["occurrences"]
-        if item["kind"] != "application error" or not code_error_evidence(message) or repeats < 2:
+        if not _repeated_code_error(item):
             return "Current evidence does not justify an automatic code repair"
         if now - item["opened"] < max(
             settings.auto_fix_delay_seconds, self.config.repair.auto_fix_delay_seconds
@@ -285,7 +290,7 @@ class Repairs:
 
     def _queue_automatic(self, original, repo, now):
         with self.store.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute(LOCK_FOR_UPDATE)
             config = self._execution_config()
             if config is None or repo not in config.repair.repositories:
                 return None
@@ -349,7 +354,7 @@ class Repairs:
     def _locked_job(self, ref):
         # Serialize cancellation and phase changes across worker and operator connections.
         with self.store.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute(LOCK_FOR_UPDATE)
             job = self.get(ref)
             if not job:
                 raise ValueError("Repair job not found")
@@ -397,7 +402,7 @@ class Repairs:
         if item["kind"] in {"monitoring", "security"}:
             raise ValueError("This monitoring/security incident needs configuration review; use /diagnose")
         with self.store.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute(LOCK_FOR_UPDATE)
             config = self._execution_config()
             if config is None or not config.repair.enabled:
                 raise ValueError("Cannot verify saved repair settings or repairs are disabled")
@@ -410,7 +415,7 @@ class Repairs:
 
     def claim(self):
         db = self.store.db
-        db.execute("BEGIN IMMEDIATE")
+        db.execute(LOCK_FOR_UPDATE)
         try:
             while row := db.execute(
                 "SELECT * FROM repair_jobs WHERE status='queued' ORDER BY id LIMIT 1"
@@ -572,13 +577,13 @@ class RepairWorker:
         repo = next(r for r in self.config.repair.repositories if r.id == job["repository"])
         root = Path(self.config.data_dir) / "repairs" / job["id"]
         root.mkdir(parents=True, mode=0o700)
-        gitdir, tree = root / "repository.git", root / "worktree"
+        tree = root / "worktree"
         env = repair_environment()
         github_env = _github_environment(env)
         task_env = _task_environment(root, env)
 
-        async def command(argv, timeout=120, cwd=None, *, environment=env):
-            return await run(argv, env=environment, timeout=timeout, cwd=str(cwd or root))
+        async def command(argv, seconds=120, cwd=None, *, environment=env):
+            return await run(argv, env=environment, timeout=seconds, cwd=str(cwd or root))
 
         async def run_steps(commands):
             for argv in commands:
@@ -587,6 +592,72 @@ class RepairWorker:
                 await command(argv, self.config.repair.check_timeout_seconds, tree, environment=task_env)
             return self.jobs.checkpoint(job)
 
+        remote = f"https://github.com/{repo.github}.git"
+        base = await self._checkout(job, repo, command, tree, github_env, remote)
+        if not base or not await run_steps(repo.setup):
+            return
+        if not await self._generate_patch(job, repo, tree, task_env):
+            return
+        paths, staged = await _stage_patch(command, tree, base, job["branch"])
+        if not paths:
+            self.jobs.update(job["id"], "blocked", summary="Agent produced no code change; no PR created")
+            return
+        if not await run_steps(repo.checks):
+            return
+        title = f"fix: address OpsWatch incident {job['incident']}"
+        commit = await _commit_patch(command, tree, base, job["branch"], staged, title)
+        publication = {
+            "changed_files": paths,
+            "checks": [shlex.join(argv) for argv in repo.checks],
+            "commit_sha": commit,
+        }
+        if not self.jobs.checkpoint(job, publish=publication):
+            return
+        await command(
+            [*GITHUB_GIT, "push", "--no-follow-tags", remote, f"{commit}:refs/heads/{job['branch']}"],
+            180,
+            tree,
+            environment=github_env,
+        )
+        body = root / "pr-body.md"
+        body.write_text(
+            f"Prepared by OpsWatch for {job['incident']} (repair {job['id']}).\n\n"
+            f"Validation completed. All {len(repo.checks)} configured checks passed.\n\n"
+            "Review the diff and the local repair record before merging. "
+            "Confirm recovery separately after deployment.\n"
+        )
+        if not self.jobs.checkpoint(job, pushed=True):
+            return
+        url = (
+            await command(
+                [
+                    "gh",
+                    "pr",
+                    "create",
+                    "--repo",
+                    repo.github,
+                    "--base",
+                    repo.base,
+                    "--head",
+                    job["branch"],
+                    "--draft",
+                    "--title",
+                    title,
+                    "--body-file",
+                    str(body),
+                ],
+                120,
+                environment=github_env,
+            )
+        ).strip()
+        if not re.fullmatch(r"https://github\.com/" + re.escape(repo.github) + r"/pull/\d+", url, re.I):
+            raise ValueError(
+                "PR publication returned an unexpected response; inspect the branch before retrying"
+            )
+        self.jobs.update(job["id"], "pr_open", pr_url=url)
+
+    async def _checkout(self, job, repo, command, tree, github_env, remote) -> str | None:
+        gitdir = tree.parent / "repository.git"
         info = json.loads(
             await command(
                 ["gh", "repo", "view", repo.github, "--json", "nameWithOwner,viewerPermission"],
@@ -601,7 +672,6 @@ class RepairWorker:
             raise ValueError("GitHub repository identity or write access could not be verified")
         if not self.jobs.checkpoint(job):
             return
-        remote = f"https://github.com/{repo.github}.git"
         await command(
             [
                 *GITHUB_GIT,
@@ -623,8 +693,10 @@ class RepairWorker:
         )
         base = (await command(["git", "rev-parse", "HEAD"], cwd=tree)).strip()
         self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=base)
-        if not await run_steps(repo.setup):
-            return
+        return base
+
+    async def _generate_patch(self, job, repo, tree, task_env) -> bool:
+        root = tree.parent
         report, schema = root / "report.json", root / "schema.json"
         schema.write_text(
             json.dumps(
@@ -695,71 +767,15 @@ class RepairWorker:
             stdin=prompt,
         )
         if not self.jobs.checkpoint(job):
-            return
+            return False
         result = json.loads(report.read_text())
         if result.get("outcome") != "fixed":
             self.jobs.update(
                 job["id"], "blocked", summary=redact_text(result.get("summary", "No justified fix"), 2000)
             )
-            return
+            return False
         self.jobs.update(job["id"], "validating", summary=redact_text(result["summary"], 2000), model=model)
-        paths, staged = await _stage_patch(command, tree, base, job["branch"])
-        if not paths:
-            self.jobs.update(job["id"], "blocked", summary="Agent produced no code change; no PR created")
-            return
-        if not await run_steps(repo.checks):
-            return
-        title = f"fix: address OpsWatch incident {job['incident']}"
-        commit = await _commit_patch(command, tree, base, job["branch"], staged, title)
-        publication = {
-            "changed_files": paths,
-            "checks": [shlex.join(argv) for argv in repo.checks],
-            "commit_sha": commit,
-        }
-        if not self.jobs.checkpoint(job, publish=publication):
-            return
-        await command(
-            [*GITHUB_GIT, "push", "--no-follow-tags", remote, f"{commit}:refs/heads/{job['branch']}"],
-            180,
-            tree,
-            environment=github_env,
-        )
-        body = root / "pr-body.md"
-        body.write_text(
-            f"Prepared by OpsWatch for {job['incident']} (repair {job['id']}).\n\n"
-            f"Validation completed. All {len(repo.checks)} configured checks passed.\n\n"
-            "Review the diff and the local repair record before merging. "
-            "Confirm recovery separately after deployment.\n"
-        )
-        if not self.jobs.checkpoint(job, pushed=True):
-            return
-        url = (
-            await command(
-                [
-                    "gh",
-                    "pr",
-                    "create",
-                    "--repo",
-                    repo.github,
-                    "--base",
-                    repo.base,
-                    "--head",
-                    job["branch"],
-                    "--draft",
-                    "--title",
-                    title,
-                    "--body-file",
-                    str(body),
-                ],
-                120,
-                environment=github_env,
-            )
-        ).strip()
-        if not re.fullmatch(r"https://github\.com/" + re.escape(repo.github) + r"/pull/\d+", url, re.I):
-            raise ValueError(
-                "PR publication returned an unexpected response; inspect the branch before retrying"
-            )
-        self.jobs.update(job["id"], "pr_open", pr_url=url)
+        return True
 
     async def serve(self):
         from .telegram import Telegram

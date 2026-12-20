@@ -182,8 +182,9 @@ def test_secret_files_cannot_be_published(path):
 
 @pytest.mark.parametrize("path", [".github/workflows/checks.yml", ".github/actions/build/action.yaml"])
 def test_actions_changes_stop_before_branch_publication(path):
+    repairs = module()
     with pytest.raises(ValueError, match="local review"):
-        module().validate_paths(["src/app.py", path])
+        repairs.validate_paths(["src/app.py", path])
 
 
 async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):

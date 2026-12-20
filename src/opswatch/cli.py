@@ -46,7 +46,7 @@ def parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("check", help="Collect once without sending messages or changing firewalls")
     commands.add_parser("run", help="Run continuous monitoring and the configured Telegram mode")
-    commands.add_parser("repair-worker", help="Process manually queued repair jobs")
+    commands.add_parser("repair-worker", help="Process queued repairs under the configured policy")
     commands.add_parser("studio-worker", help="Process persistent agent chats, reports, and improvement jobs")
     commands.add_parser("cloud-bridge", help="Synchronize the private cloud dashboard from this computer")
     commands.add_parser(
@@ -56,6 +56,8 @@ def parser() -> argparse.ArgumentParser:
     repair.add_argument("id")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
+    cancel_repair = commands.add_parser("cancel-repair", help="Request cancellation before publication")
+    cancel_repair.add_argument("id", metavar="RF-0001", help="Repair reference from opswatch repairs")
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
     commands.add_parser("status", help="Show the most recent recorded status")
     dashboard = commands.add_parser("dashboard", help="Open the local monitoring and repair dashboard")
@@ -140,13 +142,15 @@ WantedBy=default.target
         print(f"Installed {unit}")
         return
     agent = Agent(config, store)
-    if args.command in {"repair-worker", "fix", "repairs"}:
+    if args.command in {"repair-worker", "fix", "repairs", "cancel-repair"}:
         from .repairs import Repairs, RepairWorker, repair_message
 
         if args.command == "repair-worker":
             await RepairWorker(config, store).serve()
         elif args.command == "fix":
             print(repair_message(Repairs(config, store).enqueue(args.id, "local-cli", args.repo)))
+        elif args.command == "cancel-repair":
+            print(repair_message(Repairs(config, store).cancel(args.id.upper())))
         else:
             jobs = Repairs(config, store).list()
             print("\n\n".join(repair_message(j) for j in jobs) or "No repair jobs.")

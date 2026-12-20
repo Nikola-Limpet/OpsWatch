@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs, RepairWorker
 from opswatch.selection import set_selection
@@ -115,7 +116,8 @@ async def test_automatic_evidence_can_age_out_during_coding(worker, monkeypatch)
             worker.store.db.execute("UPDATE incidents SET updated=updated-1000")
 
     result, calls = await run_job(worker, monkeypatch, job, "codex", age_evidence)
-    assert result["status"] == "cancelled" and "stale" in result["summary"]
+    assert result["status"] == "cancelled"
+    assert "stale" in result["summary"]
     assert "codex" in calls[-1]
 
 
@@ -127,7 +129,8 @@ def test_restart_cannot_redirect_a_queued_repair_to_a_new_destination(worker, fi
     restarted = RepairWorker(changed, worker.store)
     assert restarted.jobs.claim() is None
     result = worker.jobs.get(job["id"])
-    assert result["status"] == "cancelled" and "repository" in result["summary"]
+    assert result["status"] == "cancelled"
+    assert "repository" in result["summary"]
 
 
 @pytest.mark.parametrize("change", ["mapping", "destination", "missing"])
@@ -172,7 +175,8 @@ async def test_saved_changes_during_validation_prevent_publication(worker, monke
 
     result, calls = await run_job(worker, monkeypatch, job, "test", edit)
     assert result["status"] == "cancelled"
-    assert result["summary"] and result["worktree"]
+    assert result["summary"]
+    assert result["worktree"]
     assert not any("push" in args or "create" in args for args in calls)
 
 
@@ -209,7 +213,8 @@ async def test_cancellation_wins_over_a_simultaneous_check_failure(worker, monke
 
     result, calls = await run_job(worker, monkeypatch, job, "lint", fail_after_cancel)
     assert result["status"] == "cancelled"
-    assert "lint" in calls[-1] and "error" not in result
+    assert "lint" in calls[-1]
+    assert "error" not in result
 
 
 async def test_publication_refuses_late_cancellation_and_records_the_draft(worker, monkeypatch):
@@ -259,8 +264,10 @@ async def test_recovery_during_push_records_pushed_branch_without_opening_pr(wor
     job = worker.jobs.claim()
     result, calls = await run_job(worker, monkeypatch, job, "push", lambda: resolve(worker))
     assert result["status"] == "interrupted"
-    assert "push" in result["summary"] and job["branch"] in result["summary"]
-    assert "push" in calls[-1] and "pr_url" not in result
+    assert "push" in result["summary"]
+    assert job["branch"] in result["summary"]
+    assert "push" in calls[-1]
+    assert "pr_url" not in result
 
 
 def test_legacy_queue_entries_with_no_verified_destination_stop_for_review(worker):
@@ -269,7 +276,8 @@ def test_legacy_queue_entries_with_no_verified_destination_stop_for_review(worke
         worker.store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload,'$.destination')")
     assert worker.jobs.claim() is None
     job = worker.jobs.get(queued["id"])
-    assert job["status"] == "cancelled" and "destination" in job["summary"]
+    assert job["status"] == "cancelled"
+    assert "destination" in job["summary"]
 
 
 def test_future_incident_timestamp_cannot_start_automatic_work(worker):
@@ -304,10 +312,12 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
         if "push" in argv:
             assert argv[-1] == "c" * 40 + ":refs/heads/" + job["branch"]
         if argv[:3] == ["gh", "pr", "create"]:
-            assert "--draft" in argv and "Unhandled exception" not in " ".join(argv)
+            assert "--draft" in argv
+            assert "Unhandled exception" not in " ".join(argv)
             body = (root / "pr-body.md").read_text()
             assert "Check missing customer" not in body
-            assert "Unhandled exception" not in body and "lint" not in body
+            assert "Unhandled exception" not in body
+            assert "lint" not in body
 
     result, _ = await run_job(worker, monkeypatch, job, observe=observe)
     assert result["status"] == "pr_open"
@@ -389,8 +399,9 @@ def test_worker_honors_stricter_saved_limits_without_restart(worker, tmp_path, s
     path.write_text(saved.model_dump_json())
     assert worker.jobs.enqueue_automatic() == []
     if setting == "max_per_day":
+        incident_ref = worker.store.incidents()[0]["ref"]
         with pytest.raises(ValueError, match="Daily repair-job limit"):
-            worker.jobs.enqueue(worker.store.incidents()[0]["ref"], "owner")
+            worker.jobs.enqueue(incident_ref, "owner")
     assert len(worker.jobs.list()) == 1
 
 
@@ -413,3 +424,26 @@ def test_unrelated_incidents_cannot_hide_eligible_work_beyond_dashboard_limit(wo
             [(f"scan:{n}", time.time()) for n in range(201)],
         )
     assert worker.jobs.enqueue_automatic()[0]["incident"] == "OW-0001"
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_local_cancel_command_works_without_telegram(worker, running, capsys):
+    job = worker.jobs.enqueue_automatic()[0]
+    if running:
+        worker.jobs.claim()
+    args = parser().parse_args(["cancel-repair", job["id"].lower()])
+    await execute(args, worker.config, worker.store)
+    expected = "cancel_requested" if running else "cancelled"
+    assert worker.jobs.get(job["id"])["status"] == expected
+    assert expected.replace("_", " ").upper() in capsys.readouterr().out
+    assert worker.jobs.claim() is None
+
+
+async def test_local_cancel_cannot_undo_publication_or_target_an_incident(worker):
+    job = worker.jobs.enqueue_automatic()[0]
+    worker.jobs.update(job["id"], "publishing")
+    for ref, message in ((job["id"], "Publishing has started"), (job["incident"], "not found")):
+        args = parser().parse_args(["cancel-repair", ref])
+        with pytest.raises(ValueError, match=message):
+            await execute(args, worker.config, worker.store)
+    assert worker.jobs.get(job["id"])["status"] == "publishing"

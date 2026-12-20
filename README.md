@@ -135,6 +135,11 @@ uv run opswatch repairs
 
 The worker creates an isolated worktree, asks the coding agent to investigate, independently runs the configured checks, and opens a draft PR when validation succeeds. Blocked attempts keep their evidence and worktree for inspection. Repair limits, cooldowns, and timeouts are configurable.
 
+To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
+with the reference from `opswatch repairs`. A queued job stops immediately. For an active
+job, wait for `cancelled` before retrying. Once publication starts, inspect the branch
+and draft PR directly. Cancellation cannot undo a push.
+
 The worker checks the saved target selection, repository destination and cancellation state between
 phases. Automatic work also requires current, repeated error evidence. A queued job created before
 destination tracking is cancelled on upgrade. Confirm the mapping and queue it again if needed.

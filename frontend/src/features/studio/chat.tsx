@@ -287,23 +287,21 @@ export function Conversation({
     hasEarlier: query.hasNextPage,
     onLoadEarlier: loadEarlier,
   });
-  if (query.isPending)
-    return (
-      <div className="panel studio-conversation">
-        <Loading>Loading conversation…</Loading>
-      </div>
-    );
   if (!latest)
     return (
       <div className="panel studio-conversation">
-        <button className="studio-back button" onClick={onBack}>
+        <button type="button" className="studio-back button" onClick={onBack}>
           <ArrowLeft size={15} />
-          Sessions
+          Back to sessions
         </button>
-        <ErrorNotice
-          error={query.error ?? new Error("Conversation unavailable.")}
-          retry={() => void query.refetch()}
-        />
+        {query.isPending ? (
+          <Loading>Loading conversation…</Loading>
+        ) : (
+          <ErrorNotice
+            error={query.error ?? new Error("Conversation unavailable.")}
+            retry={() => void query.refetch()}
+          />
+        )}
       </div>
     );
   const failedJobs = latest.jobs.filter(

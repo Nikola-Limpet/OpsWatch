@@ -170,6 +170,58 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 describe("persistent Studio interfaces", () => {
+  it("returns to the selected session without discarding the composer or unrelated URL state", async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.matchMedia).mockReturnValue({
+      ...window.matchMedia(""),
+      matches: true,
+    });
+    window.history.replaceState({ route: 42 }, "", "/studio?view=saved#history");
+    mount(<StudioPage />);
+    const row = await screen.findByRole("button", { name: /Recorded investigation/ });
+    await user.click(row);
+    expect(window.location.search).toBe(`?view=saved&session=${sessionId}`);
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    await user.type(input, "Keep this draft");
+    await user.click(screen.getByRole("button", { name: "Back to sessions" }));
+    expect(window.location.search).toBe("?view=saved");
+    expect(window.location.hash).toBe("#history");
+    expect(window.history.state).toEqual({ route: 42 });
+    expect(row).toHaveFocus();
+    await user.click(row);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("Keep this draft");
+  });
+  it.each([
+    ["session", "pending"],
+    ["session", "failed"],
+    ["report", "pending"],
+    ["report", "failed"],
+  ])(
+    "lets a phone user leave a %s deep link when the read is %s",
+    async (kind, state) => {
+      const user = userEvent.setup();
+      vi.mocked(window.matchMedia).mockReturnValue({
+        ...window.matchMedia(""),
+        matches: true,
+      });
+      const path = kind === "session" ? "/studio" : "/reports";
+      window.history.replaceState({}, "", `${path}?${kind}=${messageId}&view=saved`);
+      if (state === "failed") {
+        api.action.mockRejectedValue(new Error("Record unavailable"));
+      } else {
+        api.action.mockImplementation(() => new Promise(() => {}));
+      }
+      mount(kind === "session" ? <StudioPage /> : <ReportsPage />);
+      if (state === "failed") await screen.findByText(/Record unavailable/);
+      const back = await screen.findByRole("button", { name: `Back to ${kind}s` });
+      await user.click(back);
+      expect(window.location.search).toBe("?view=saved");
+      const heading = screen.getByRole("heading", {
+        name: kind === "session" ? "Sessions" : /Saved reports/,
+      });
+      expect(heading.closest('[tabindex="-1"]')).toHaveFocus();
+    },
+  );
   it("keeps the recorded feedback selected when a saved conversation is reopened", async () => {
     const user = userEvent.setup();
     let rating: "helpful" | "unhelpful" | null = null;

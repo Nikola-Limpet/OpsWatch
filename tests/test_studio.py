@@ -636,6 +636,51 @@ async def test_sustained_write_lock_still_warns_and_leaves_queued_work_intact(wo
         assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("durable", [False, True])
+async def test_retries_can_use_a_short_gap_between_writers(monkeypatch, durable):
+    module = studio_module()
+    elapsed = 0.0
+
+    async def advance(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def write():
+        if elapsed >= 0.2:
+            # A second writer takes the lock again after a 115 ms gap.
+            return elapsed < 0.315
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    monkeypatch.setattr(module.asyncio, "sleep", advance)
+    assert await module._retry_busy("write", write, keep_retrying=durable)
+
+
+async def test_durable_write_warns_only_once_across_repeated_lock_conflicts(workspace, monkeypatch, caplog):
+    module, config, store, _ = workspace
+    monkeypatch.setattr(module, "_BUSY_GRACE", 0)
+    writer = Store(config.data_dir, timeout=0)
+    attempts = 0
+
+    def save():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 4:
+            store.db.rollback()
+        writer.set("result", "saved")
+
+    try:
+        with store.db:
+            store.db.execute("BEGIN IMMEDIATE")
+            await asyncio.wait_for(module._retry_busy("job save", save, keep_retrying=True), 3)
+    finally:
+        writer.close()
+    assert attempts == 4
+    assert store.get("result") == "saved"
+    assert caplog.messages.count("Studio database busy. Retrying job save.") == 1
+
+
 async def test_stop_during_contention_releases_worker_lock_without_spending_budget(workspace, monkeypatch):
     module, config, store, studio = workspace
     queued = action(studio, "report_create")

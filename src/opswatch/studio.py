@@ -1415,7 +1415,7 @@ def _busy(error):
 # Both the dashboard and bridge poll the same database. Share a heartbeat well
 # inside the 30-second stale threshold, independently of cancellation polling.
 _HEARTBEAT_INTERVAL = 5
-_SQLITE_WAIT = 0.025
+_SQLITE_WAIT = 0.01
 _BUSY_GRACE = 3
 
 
@@ -1450,7 +1450,9 @@ def _poll_status(path: Path) -> tuple[bool, bool]:
 async def _retry_busy(phase, operation, *, keep_retrying=False):
     """Retry a single SQLite operation after rollback. Never replay an agent call."""
     deadline = time.monotonic() + _BUSY_GRACE
-    delay = 0.05
+    # Short gaps between monitor writes can disappear during a long backoff.
+    # Keep the event loop free while waiting, then back off on sustained locks.
+    delay = 0.075
     warned = False
     while True:
         try:
@@ -1458,16 +1460,16 @@ async def _retry_busy(phase, operation, *, keep_retrying=False):
         except sqlite3.OperationalError as error:
             if not _busy(error):
                 raise
-            if time.monotonic() >= deadline:
-                if not keep_retrying:
-                    raise  # The outer poll warns and defers this operation.
-                if not warned:
-                    log.warning("Studio database busy. Retrying %s.", phase)
-                    warned = True
-            else:
+            if time.monotonic() < deadline:
                 log.debug("Studio database busy. Retrying %s.", phase)
+            elif not keep_retrying:
+                raise  # The outer poll warns and defers this operation.
+            elif not warned:
+                log.warning("Studio database busy. Retrying %s.", phase)
+                warned = True
         await asyncio.sleep(delay)
-        delay = min(delay * 2, 1 if keep_retrying else 0.25)
+        if warned:
+            delay = min(delay * 2, 1)
 
 
 @contextmanager

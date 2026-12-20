@@ -56,11 +56,13 @@ def worker(tmp_path):
     store.close()
 
 
-async def run_job(worker, monkeypatch, job, during=None, change=None):
+async def run_job(worker, monkeypatch, job, during=None, change=None, observe=None):
     calls = []
 
     async def command(argv, **kwargs):
         calls.append(argv)
+        if observe:
+            observe(argv, kwargs)
         if during in argv:
             change()
         if argv[:3] == ["gh", "repo", "view"]:
@@ -68,6 +70,10 @@ async def run_job(worker, monkeypatch, job, during=None, change=None):
         if argv[0] == "codex":
             report = Path(argv[argv.index("--output-last-message") + 1])
             report.write_text(json.dumps({"outcome": "fixed", "summary": "Check missing customer"}))
+        if "write-tree" in argv:
+            return "b" * 40
+        if "commit-tree" in argv:
+            return "c" * 40
         if "rev-parse" in argv:
             return "a" * 40
         if "symbolic-ref" in argv:
@@ -79,7 +85,6 @@ async def run_job(worker, monkeypatch, job, during=None, change=None):
         return ""
 
     monkeypatch.setattr("opswatch.repairs.run", command)
-    monkeypatch.setattr("opswatch.repairs.repair_environment", lambda: {"CI": "true"})
     await worker.execute(job)
     return worker.jobs.get(job["id"]), calls
 
@@ -90,7 +95,7 @@ def resolve(worker):
         worker.store.observe(recovery, worker.config)
 
 
-@pytest.mark.parametrize("during", ["clone", "setup", "codex", "lint", "test", "commit"])
+@pytest.mark.parametrize("during", ["clone", "setup", "codex", "lint", "test", "update-ref"])
 async def test_recovery_stops_automatic_repair_at_phase_boundary(worker, monkeypatch, during):
     worker.jobs.enqueue_automatic()
     job = worker.jobs.claim()
@@ -171,7 +176,7 @@ async def test_saved_changes_during_validation_prevent_publication(worker, monke
     assert not any("push" in args or "create" in args for args in calls)
 
 
-@pytest.mark.parametrize("during", ["codex", "lint", "commit"])
+@pytest.mark.parametrize("during", ["codex", "lint", "update-ref"])
 async def test_operator_can_cancel_manual_repair_from_another_connection(worker, monkeypatch, during):
     worker.jobs.enqueue(worker.store.incidents()[0]["ref"], "owner")
     job = worker.jobs.claim()
@@ -234,9 +239,9 @@ async def test_mapped_manual_job_still_requires_enabled_service_and_repository(w
         else:
             worker.config.repair.enabled = False
 
-    result, calls = await run_job(worker, monkeypatch, job, "commit", edit)
+    result, calls = await run_job(worker, monkeypatch, job, "update-ref", edit)
     assert result["status"] == "cancelled"
-    assert "commit" in calls[-1]
+    assert "update-ref" in calls[-1]
 
 
 async def test_explicit_manual_repository_allows_recovered_incident_with_auto_fix_off(worker, monkeypatch):
@@ -256,3 +261,55 @@ async def test_recovery_during_push_records_pushed_branch_without_opening_pr(wor
     assert result["status"] == "interrupted"
     assert "push" in result["summary"] and job["branch"] in result["summary"]
     assert "push" in calls[-1] and "pr_url" not in result
+
+
+def test_legacy_queue_entries_with_no_verified_destination_stop_for_review(worker):
+    queued = worker.jobs.enqueue_automatic()[0]
+    with worker.store.db:
+        worker.store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload,'$.destination')")
+    assert worker.jobs.claim() is None
+    job = worker.jobs.get(queued["id"])
+    assert job["status"] == "cancelled" and "destination" in job["summary"]
+
+
+def test_future_incident_timestamp_cannot_start_automatic_work(worker):
+    with worker.store.db:
+        worker.store.db.execute("UPDATE incidents SET updated=updated+3600")
+    assert worker.jobs.enqueue_automatic() == []
+
+
+async def test_github_credentials_stay_with_controller_and_push_uses_verified_commit(worker, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "synthetic-github-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-github-token")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "synthetic-socket")
+    monkeypatch.setenv("CODEX_HOME", "/example/saved-codex-login")
+    worker.jobs.enqueue_automatic()
+    job = worker.jobs.claim()
+    credentials = {"GH_TOKEN", "GITHUB_TOKEN"}
+    root = Path(worker.config.data_dir) / "repairs" / job["id"]
+
+    def observe(argv, kwargs):
+        env = kwargs["env"]
+        assert "SSH_AUTH_SOCK" not in env
+        if argv[0] == "gh" or "clone" in argv or "push" in argv:
+            assert credentials <= env.keys()
+        else:
+            assert credentials.isdisjoint(env)
+        if argv[0] in {"setup", "lint", "test", "codex"}:
+            assert env["HOME"] == str(root / "task-home")
+            assert ("CODEX_HOME" in env) == (argv[0] == "codex")
+        if argv[0] == "codex":
+            assert "sandbox_workspace_write.network_access=false" in argv
+            assert "--add-dir" not in argv
+        if "push" in argv:
+            assert argv[-1] == "c" * 40 + ":refs/heads/" + job["branch"]
+        if argv[:3] == ["gh", "pr", "create"]:
+            assert "--draft" in argv and "Unhandled exception" not in " ".join(argv)
+            body = (root / "pr-body.md").read_text()
+            assert "Check missing customer" not in body
+            assert "Unhandled exception" not in body and "lint" not in body
+
+    result, _ = await run_job(worker, monkeypatch, job, observe=observe)
+    assert result["status"] == "pr_open"
+    assert result["commit_sha"] == "c" * 40
+    assert result["summary"] == "Check missing customer"

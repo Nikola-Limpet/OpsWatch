@@ -97,7 +97,7 @@ def validate_snapshot(snapshot):
         items = snapshot.get(key, [])
         if not isinstance(items, list) or len(items) > 5000 or any(not isinstance(i, dict) for i in items):
             raise ValueError("Invalid snapshot collection")
-    for key in ("monitor", "summary", "automation", "auto_reviews"):
+    for key in ("monitor", "summary", "automation", "auto_reviews", "review_worker"):
         if key in snapshot and not isinstance(snapshot[key], dict):
             raise ValueError("Invalid snapshot details")
     for service in snapshot.get("services", []):
@@ -244,6 +244,8 @@ def public_snapshot(snapshot, freshness, now):
         data.setdefault("monitor", {})["status"] = "stale"
         if isinstance(data.get("repair_worker"), dict):
             data["repair_worker"]["status"] = "stale"
+        if isinstance(data.get("review_worker"), dict):
+            data["review_worker"]["status"] = "stale"
         if isinstance(data.get("studio"), dict):
             _mark_studio_stale(data["studio"])
         summary = data.setdefault("summary", {})

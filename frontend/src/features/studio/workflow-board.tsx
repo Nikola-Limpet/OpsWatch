@@ -6,6 +6,7 @@ import { useSnapshot } from "../../api";
 import { age, Empty, safeURL } from "../../components";
 import type { Incident, Snapshot } from "../../types";
 import { useIncidentInvestigation } from "../monitoring/incident-agent";
+import { automaticReviewWarnings, reviewWorkerOnline } from "../monitoring/work-status";
 import { ErrorNotice, Loading } from "./components";
 import type { Problem } from "./model";
 import {
@@ -18,7 +19,13 @@ import {
 
 const PAGE = 6;
 
-function stageNote(id: StageId, waiting: number, work: Pipeline, fresh: boolean) {
+function stageNote(
+  id: StageId,
+  waiting: number,
+  work: Pipeline,
+  fresh: boolean,
+  reviewStatus: string,
+) {
   const progress = work.running[id]
     ? `${work.running[id]} ${id === "learn" ? "accepted" : "running"}`
     : "";
@@ -26,6 +33,7 @@ function stageNote(id: StageId, waiting: number, work: Pipeline, fresh: boolean)
   if (progress) return progress;
   if (id === "confirm" && work.settled) return `${work.settled} merged`;
   if (id === "detect" && !fresh) return "Unverified";
+  if (id === "review" && reviewStatus) return reviewStatus;
   return "Clear";
 }
 
@@ -127,6 +135,11 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
   if (!data) return isError ? null : <Loading />;
   const fresh = !isError && data.monitor.status === "running";
   const work = pipeline(data, problems);
+  const reviewsOnline = !isError && reviewWorkerOnline(data);
+  const warnings = automaticReviewWarnings(data.auto_reviews, reviewsOnline);
+  const scan = data.auto_reviews?.last_scan;
+  const reviewStatus = reviewsOnline && !scan?.failed ? "At limit" : "Unverified";
+  const showWarnings = warnings.length > 0 && (!selected || selected === "review");
   const stage = stages.find((item) => item.id === selected);
   const tasks = stage
     ? work.tasks.filter((task) => task.stage === stage.id)
@@ -139,7 +152,9 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
           const waiting = work.tasks.filter(
             (task) => task.stage === item.id,
           ).length;
-          const note = stageNote(item.id, waiting, work, fresh);
+          const note = stageNote(
+            item.id, waiting, work, fresh, warnings.length ? reviewStatus : "",
+          );
           return (
             <li key={item.id}>
               <Button
@@ -185,6 +200,12 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
             so newer failures may be missing.
           </p>
         ) : null}
+        {showWarnings ? (
+          <p className="warning workflow-notice" role="status">
+            {warnings.join(" ")}{" "}
+            {!stage ? <a href="/reviews">Check Agent reviews</a> : null}
+          </p>
+        ) : null}
         {tasks.length ? (
           <ul className="workflow-tasks" data-stage={stage?.id}>
             {tasks.slice(0, limit).map((task) => (
@@ -197,7 +218,8 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
               />
             ))}
           </ul>
-        ) : (
+        ) : null}
+        {!tasks.length && !showWarnings ? (
           <Empty
             title={stage ? `Nothing waiting in ${stage.label}` : "Nothing needs you"}
             mascot="waiting"
@@ -206,7 +228,7 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
               ? `${data.summary.total} services monitored${data.summary.unknown ? `, ${data.summary.unknown} unverified` : ""}. Last cycle ${age(data.monitor.last_cycle)}.`
               : "No decisions were waiting in the last recorded state."}
           </Empty>
-        )}
+        ) : null}
         {tasks.length > limit ? (
           <Button variant="ghost" onClick={() => setLimit(tasks.length)}>
             Show {tasks.length - limit} more

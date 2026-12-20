@@ -8,7 +8,17 @@ from pathlib import Path
 
 from starlette.responses import FileResponse, HTMLResponse, Response
 
-SPA_PATHS = ("/", "/projects", "/incidents", "/agents", "/queries", "/studio", "/reports", "/workflow")
+SPA_PATHS = (
+    "/",
+    "/projects",
+    "/incidents",
+    "/agents",
+    "/reviews",
+    "/queries",
+    "/studio",
+    "/reports",
+    "/workflow",
+)
 FONT_NAMES = {"geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
 WEB_NOTICES = "THIRD-PARTY-LICENSES.txt"
 # Minimal serverless images may have no system MIME database.

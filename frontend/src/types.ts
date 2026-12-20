@@ -77,6 +77,8 @@ export interface CodeReview {
 export interface PullRequestReview {
   id: string;
   automatic?: boolean;
+  comment_status?: 'pending' | 'posted' | 'failed' | 'skipped' | null;
+  comment_url?: string | null;
   repository: string;
   number: number;
   pr_url: string;
@@ -125,6 +127,7 @@ export interface Snapshot {
   generated_at: number;
   timezone: string;
   monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
+  review_worker?: { status: string; last_cycle?: number | null };
   repair_worker?: { status: string; last_cycle?: number | null };
   summary: {
     total: number;
@@ -144,11 +147,14 @@ export interface Snapshot {
   review_repositories?: { id: string; github: string }[];
   pr_reviews?: PullRequestReview[];
   auto_reviews?: {
+    account?: string | null;
+    post_comments?: boolean;
     enabled: boolean;
     interval_seconds: number;
     max_per_day: number;
     last_scan?: {
       checked: number;
+      waiting?: number;
       failed: number;
       queued: number;
       finished_at: number;

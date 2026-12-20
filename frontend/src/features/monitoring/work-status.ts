@@ -50,11 +50,7 @@ function prKey(url?: string | null) {
   return url?.trim().replace(/\/$/, '').toLowerCase();
 }
 
-// A review records a verdict for one commit. Only the repair worker reconciles
-// GitHub's open, merged or closed state. Keep historical reviews out of counts.
-export function agentWork(data: Snapshot) {
-  const latest = latestRepairs(data.repairs);
-  const reviews = data.pr_reviews ?? [];
+function linkedPullRequests(data: Snapshot) {
   const linkedRepairs = new Map<string, Repair>();
   for (const repair of data.repairs) {
     const key = prKey(repair.pr_url);
@@ -64,35 +60,17 @@ export function agentWork(data: Snapshot) {
     if (!previous || repair.updated > previous.updated)
       linkedRepairs.set(key, repair);
   }
-  const latestReviews = new Map<string, PullRequestReview>();
-  for (const review of reviews) {
-    const key = prKey(review.pr_url);
-    if (!key) continue;
-    const previous = latestReviews.get(key);
-    if (!previous || review.updated > previous.updated)
-      latestReviews.set(key, review);
-  }
-  const jobs: AgentJob[] = [
-    ...data.repairs,
-    ...(data.investigations ?? []),
-    ...reviews,
-  ];
+  return linkedRepairs;
+}
+
+// Agent work tracks investigations and repairs, even when a separate review
+// has been requested for the PR that a repair produced.
+export function agentWork(data: Snapshot) {
+  const latest = latestRepairs(data.repairs);
+  const linked = linkedPullRequests(data);
+  const jobs = [...data.repairs, ...(data.investigations ?? [])];
   return jobs.map((job) => {
     const active = workActive(job);
-    if ('number' in job) {
-      const key = prKey(job.pr_url);
-      const linked = key ? linkedRepairs.get(key) : undefined;
-      const current = !!key && latestReviews.get(key) === job;
-      const actionable = current && (!linked || linked.status === 'pr_open');
-      return {
-        job,
-        active,
-        current,
-        linked,
-        review: actionable && job.status === 'changes_requested',
-        blocked: actionable && ['blocked', 'interrupted'].includes(job.status),
-      };
-    }
     if ('session_id' in job)
       return {
         job,
@@ -103,19 +81,87 @@ export function agentWork(data: Snapshot) {
       };
     const current = latest.get(job.incident) === job;
     const key = prKey(job.pr_url);
-    // If the PR needs changes, surface the actual findings and a link back
-    // to the incident in the review queue instead of a second PR-ready row.
-    const review =
-      job.status === 'pr_open' &&
-      (!key ||
-        (linkedRepairs.get(key) === job &&
-          latestReviews.get(key)?.status !== 'changes_requested'));
     return {
       job,
       active,
       current,
-      review,
+      review: job.status === 'pr_open' && (!key || linked.get(key) === job),
       blocked: current && repairBlocked(job),
+    };
+  });
+}
+
+export function reviewWorkerOnline(data: Snapshot) {
+  return (data.review_worker ?? data.repair_worker)?.status === 'running';
+}
+
+export function automaticReviewWarnings(
+  settings: Snapshot['auto_reviews'],
+  online: boolean,
+) {
+  if (!settings?.enabled) return [];
+  const scan = settings.last_scan;
+  const warnings: string[] = [];
+  if (!online)
+    warnings.push(
+      'Automatic reviews will resume when the review worker reconnects.',
+    );
+  if (scan?.failed) {
+    // Account discovery is atomic. Its failure count is based on the last
+    // known inventory and does not identify individual failed repositories.
+    const noun = scan.failed === 1 ? 'repository' : 'repositories';
+    warnings.push(
+      settings.account
+        ? `The GitHub account scan failed for @${settings.account}. New and updated PRs may be missing.`
+        : `The automatic PR scan failed for ${scan.failed} ${noun}.`,
+      'Check GitHub access. The worker will retry.',
+    );
+  }
+  if (scan?.limit_reached)
+    warnings.push(
+      `Automatic reviews paused at the shared limit of ${settings.max_per_day} per 24 hours. Eligible PRs will be checked again when a slot opens.`,
+    );
+  return warnings;
+}
+
+export function reviewInProgress(job: PullRequestReview) {
+  return workActive(job) || job.comment_status === 'pending';
+}
+
+// A late comment receipt can update an older review after a new push.
+// Compare durable request IDs to avoid reviving superseded findings.
+function laterReview(job: PullRequestReview, previous: PullRequestReview) {
+  const rank = (id: string) => Number(/^PR-(\d+)$/.exec(id)?.[1]);
+  return (
+    (rank(job.id) - rank(previous.id) || job.updated - previous.updated) > 0
+  );
+}
+
+export function reviewWork(data: Snapshot) {
+  const reviews = data.pr_reviews ?? [];
+  const linkedRepairs = linkedPullRequests(data);
+  const latest = new Map<string, PullRequestReview>();
+  for (const job of reviews) {
+    const key = prKey(job.pr_url);
+    if (!key) continue;
+    const previous = latest.get(key);
+    if (!previous || laterReview(job, previous)) latest.set(key, job);
+  }
+  return reviews.map((job) => {
+    const key = prKey(job.pr_url);
+    const linked = key ? linkedRepairs.get(key) : undefined;
+    const current = !!key && latest.get(key) === job;
+    const open = current && (!linked || linked.status === 'pr_open');
+    const attention =
+      open &&
+      (job.comment_status === 'failed' ||
+        ['changes_requested', 'blocked', 'interrupted'].includes(job.status));
+    return {
+      job,
+      current,
+      linked,
+      active: open && reviewInProgress(job),
+      attention,
     };
   });
 }

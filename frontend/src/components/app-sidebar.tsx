@@ -6,6 +6,7 @@ import {
   ChartNoAxesColumn,
   Database,
   Folder,
+  GitPullRequest,
   House,
   Menu,
   MessageSquare,
@@ -34,6 +35,7 @@ const monitoring = [
   { to: '/projects', label: 'Projects', icon: Folder },
   { to: '/incidents', label: 'Incidents', icon: AlertTriangle },
   { to: '/agents', label: 'Agent work', icon: Bot },
+  { to: '/reviews', label: 'Agent reviews', icon: GitPullRequest },
   { to: '/queries', label: 'Database queries', icon: Database },
 ] as const;
 const studio = [

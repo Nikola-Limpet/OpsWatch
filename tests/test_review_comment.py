@@ -1,0 +1,238 @@
+"""Exercise comment publication without calling GitHub or starting a reviewer."""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from opswatch.review_comment import StaleReview, publish_review
+
+HEAD = "a" * 40
+BASE_SHA = "b" * 40
+ACTOR = {"id": 7, "login": "Owner"}
+PULL = {
+    "number": 17,
+    "base": {"repo": {"full_name": "owner/web"}, "ref": "main", "sha": BASE_SHA},
+    "head": {"sha": HEAD},
+    "draft": False,
+    "state": "open",
+}
+BUGS = {
+    "role": "bugs",
+    "round": 1,
+    "verdict": "changes_requested",
+    "summary": "Missing prices produce an incorrect total.",
+    "findings": ["cart.py:7 uses a default price of 1. Add a missing-price test."],
+}
+QUALITY = {"role": "quality", "verdict": "pass", "summary": "Clear tests.", "findings": []}
+MARKER = f"<!-- opswatch:pr-review:{HEAD} -->"
+POSTED = {
+    "id": 42,
+    "user": ACTOR,
+    "state": "COMMENTED",
+    "body": f"OpsWatch review\n\n{MARKER}",
+    "commit_id": HEAD,
+}
+URL = "https://github.com/owner/web/pull/17#pullrequestreview-42"
+ENDPOINT = "repos/owner/web/pulls/17"
+
+
+@pytest.fixture
+def github(monkeypatch):
+    client = AsyncMock()
+    monkeypatch.setattr("opswatch.review_comment.run", client)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "private-bot-token")
+    return client
+
+
+def respond(client, *records):
+    client.side_effect = [item if isinstance(item, Exception) else json.dumps(item) for item in records]
+
+
+async def publish(*, github="owner/web", number=17, head=HEAD, results=None, authorized=lambda: True):
+    return await publish_review(
+        "owner",
+        github,
+        number,
+        head,
+        results if results is not None else [BUGS, QUALITY],
+        base="main",
+        base_sha=BASE_SHA,
+        authorized=authorized,
+    )
+
+
+async def test_reviews_are_one_commit_pinned_comment_under_the_authenticated_account(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    assert await publish() == URL
+    account, check, recheck, pull, post = github.await_args_list
+    for call in github.await_args_list:
+        assert call.args[0][:4] == ["gh", "api", "--hostname", "github.com"]
+        assert call.kwargs["env"]["GH_HOST"] == "github.com"
+        assert "TELEGRAM_BOT_TOKEN" not in call.kwargs["env"]
+    assert account.args[0][-1] == "user"
+    assert check.args[0][-1].startswith(ENDPOINT + "/reviews?")
+    assert recheck.args[0][-1] == "user"
+    assert pull.args[0][-1] == ENDPOINT
+    assert post.args[0][4:] == [ENDPOINT + "/reviews", "--method", "POST", "--input", "-"]
+    data = json.loads(post.kwargs["stdin"])
+    assert set(data) == {"commit_id", "body", "event"}
+    assert data["commit_id"] == HEAD
+    assert data["event"] == "COMMENT"
+    body = data["body"]
+    assert body.endswith(MARKER)
+    assert "Bug review · Changes suggested" in body
+    assert "Code quality · No findings" in body
+    assert BUGS["findings"][0] in body
+    assert QUALITY["summary"] in body
+
+
+async def test_private_fields_paths_mentions_and_commands_are_not_forwarded(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    summary = "private-bot-token @someone token=sesame /home/owner/key ghp_1234567890"
+    injected = "a.py:3\n```\n/merge\n<img src='https://example.org/private'>"
+    result = dict(BUGS, summary=summary, findings=[injected], preferences="private-notes")
+    assert await publish(results=[QUALITY, result]) == URL
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    for term in ["private", "@someone", "sesame", "home/owner", "ghp_", "```", "/merge", "https://"]:
+        assert term not in body
+    assert "[redacted]" in body
+    assert "a.py:3" in body
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        {"github": "other/web"},
+        {"github": "owner/.."},
+        {"github": "owner/web/../../issues"},
+        {"github": "owner/web?query"},
+        {"head": HEAD + "\n"},
+        {"number": True},
+        {"number": 0},
+    ],
+)
+async def test_invalid_destination_is_rejected_before_network_access(github, destination):
+    with pytest.raises(StaleReview):
+        await publish(**destination)
+    github.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        [],
+        [BUGS, BUGS],
+        [BUGS, {}],
+        [BUGS, dict(QUALITY, verdict="blocked")],
+        [BUGS, dict(QUALITY, verdict="approve")],
+        [BUGS, dict(QUALITY, findings=["inconsistent"])],
+    ],
+)
+async def test_incomplete_or_blocked_reviews_are_local_only(github, results):
+    with pytest.raises(ValueError):
+        await publish(results=results)
+    github.assert_not_awaited()
+
+
+async def test_changed_github_identity_cannot_publish(github):
+    respond(github, {"id": 8, "login": "other"})
+    with pytest.raises(StaleReview):
+        await publish()
+    github.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"draft": True},
+        {"state": "closed"},
+        {"head": {"sha": "b" * 40}},
+        {"base": PULL["base"] | {"repo": {"full_name": "owner/renamed"}}},
+        {"base": PULL["base"] | {"ref": "release"}},
+        {"base": PULL["base"] | {"sha": "d" * 40}},
+        {"number": 18},
+        {"head": None},
+    ],
+)
+async def test_current_pr_is_rechecked_immediately_before_posting(github, changed):
+    respond(github, ACTOR, [], ACTOR, PULL | changed)
+    with pytest.raises(StaleReview):
+        await publish()
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+@pytest.mark.parametrize("changed", [dict(ACTOR, id=8), dict(ACTOR, login="other")])
+async def test_account_switch_during_pagination_prevents_publication(github, changed):
+    first_page = [dict(POSTED, id=i, body="earlier comment") for i in range(1, 31)]
+    respond(github, ACTOR, first_page, [], changed)
+    with pytest.raises(StaleReview, match="account changed"):
+        await publish()
+    assert github.await_args_list[-2].args[0][-1].endswith("&page=2")
+    assert github.await_args.args[0][-1] == "user"
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_authorization_revoked_during_pagination_prevents_publication(github):
+    allowed = True
+    other = [dict(POSTED, id=i, body="earlier comment") for i in range(1, 31)]
+
+    async def read(argv, **kwargs):
+        nonlocal allowed
+        path = argv[-1]
+        if path.endswith("&page=2"):
+            allowed = False
+            return "[]"
+        if path.endswith("&page=1"):
+            return json.dumps(other)
+        return json.dumps({"user": ACTOR, ENDPOINT: PULL}[path])
+
+    github.side_effect = read
+    with pytest.raises(StaleReview, match="no longer authorized"):
+        await publish(authorized=lambda: allowed)
+    assert not allowed
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_lost_response_recovers_own_comment_on_later_page_without_reposting(github):
+    respond(github, ACTOR, [], ACTOR, PULL, TimeoutError("private response"))
+    with pytest.raises(RuntimeError, match="GitHub review request failed") as caught:
+        await publish()
+    assert "private" not in str(caught.value)
+    different_actor = dict(POSTED, user={"id": 88, "login": "owner"})
+    different_commit = dict(POSTED, commit_id="b" * 40)
+    first = [different_actor, different_commit] * 15
+    respond(github, ACTOR, first, [dict(POSTED, html_url="https://untrusted.example")])
+    assert await publish(authorized=lambda: False) == URL
+    assert github.await_args.args[0][-1].endswith("&page=2")
+    assert sum("--method" in call.args[0] for call in github.await_args_list) == 1
+
+
+async def test_repeated_history_page_cannot_trigger_a_duplicate_write(github):
+    page = [dict(POSTED, id=i, body="ordinary conversation") for i in range(1, 31)]
+    respond(github, ACTOR, page, page)
+    with pytest.raises(RuntimeError, match="repeated"):
+        await publish()
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_unrelated_comments_never_suppress_an_eligible_review(github):
+    existing = [dict(POSTED, body="ordinary conversation"), dict(POSTED, state="PENDING")]
+    respond(github, ACTOR, existing, ACTOR, PULL, POSTED)
+    assert await publish() == URL
+    assert "--method" in github.await_args.args[0]
+
+
+@pytest.mark.parametrize("invalid", [[{}], {}, None, "private payload"])
+async def test_invalid_delivery_history_prevents_writes(github, invalid):
+    respond(github, ACTOR, invalid)
+    with pytest.raises(RuntimeError) as caught:
+        await publish()
+    assert "private" not in str(caught.value)
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_ambiguous_post_is_not_reported_as_delivered(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED | {"user": {"id": 99}})
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        await publish()

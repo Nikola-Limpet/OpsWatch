@@ -211,7 +211,11 @@ describe('Monitoring workspace', () => {
     await user.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     const nav = screen.getByRole('navigation', { name: 'Main navigation' });
-    expect(within(nav).getAllByRole('link')).toHaveLength(8);
+    expect(within(nav).getAllByRole('link')).toHaveLength(9);
+    expect(within(nav).getByRole('link', { name: 'Agent reviews' })).toHaveAttribute(
+      'href',
+      '/reviews',
+    );
     expect(nav).toContainElement(document.activeElement as HTMLElement);
     expect(within(nav).getByRole('link', { name: 'Projects' })).toHaveFocus();
     await user.keyboard('{Escape}');

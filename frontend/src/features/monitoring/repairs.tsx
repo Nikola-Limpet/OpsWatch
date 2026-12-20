@@ -1,16 +1,11 @@
 import { Button } from '@/components/ui/button';
 import { SelectMenu } from '@/components/select-menu';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { PullRequestLink, RepairOutcome } from './repair-outcome';
 import { useSnapshot } from '../../api';
 import { agentWork } from './work-status';
-import {
-  ReviewForm,
-  type ReviewFormHandle,
-  reviewTarget,
-  PullRequestReviewRow,
-} from './pull-request-review';
+import { reviewTarget } from './pull-request-review';
 import { Mascot, workPose } from '../../brand';
 import {
   InvestigationLink,
@@ -29,7 +24,6 @@ const workFilters = [
   { value: 'all', label: 'All work' },
   { value: 'active', label: 'Active' },
   { value: 'review', label: 'Pull requests to review' },
-  { value: 'pr_reviews', label: 'Local PR reviews' },
   { value: 'blocked', label: 'Blocked or interrupted' },
   { value: 'completed', label: 'Finished attempts' },
 ];
@@ -38,7 +32,6 @@ export function RepairsPage() {
   const query = useSnapshot();
   const data = query.data;
   const [filter, setFilter] = useState('all');
-  const form = useRef<ReviewFormHandle>(null);
   if (!data) return null;
   const jobs = agentWork(data)
     .filter(({ job, active, review, blocked }) => {
@@ -47,8 +40,6 @@ export function RepairsPage() {
           return active;
         case 'review':
           return review;
-        case 'pr_reviews':
-          return 'number' in job;
         case 'blocked':
           return blocked;
         case 'completed':
@@ -69,7 +60,7 @@ export function RepairsPage() {
     <section className="panel agent-workspace">
       <div className="panel-header">
         <div>
-          <h2>Investigations, repairs &amp; reviews</h2>
+          <h2>Investigations &amp; repairs</h2>
           <p>
             {jobs.length} matching attempts ·{' '}
             {workerOnline
@@ -85,24 +76,7 @@ export function RepairsPage() {
           options={workFilters}
         />
       </div>
-      <ReviewForm
-        ref={form}
-        data={data}
-        fresh={fresh || workerOnline}
-        onQueued={() => setFilter('pr_reviews')}
-      />
-      {jobs.map(({ job, current, linked }) => {
-        if ('number' in job)
-          return (
-            <PullRequestReviewRow
-              key={job.id}
-              job={job}
-              current={current}
-              data={data}
-              linked={linked}
-              showRepairActions={filter === 'review'}
-            />
-          );
+      {jobs.map(({ job, current }) => {
         if ('session_id' in job)
           return (
             <article className="agent-row" key={job.id}>
@@ -187,11 +161,8 @@ export function RepairsPage() {
                 </a>
               </Button>
               {target ? (
-                <Button
-                  variant="outline"
-                  onClick={() => form.current?.prefill(target)}
-                >
-                  Use in local review
+                <Button asChild variant="outline">
+                  <a href={target}>Open in Agent reviews</a>
                 </Button>
               ) : null}
               <PullRequestLink job={job} />

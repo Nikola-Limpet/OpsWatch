@@ -1,0 +1,364 @@
+"""Account-wide discovery is independent of the repair allowlist and of GitHub writes."""
+
+import asyncio
+import json
+import time
+from contextlib import closing
+from unittest.mock import AsyncMock
+
+import pytest
+
+from opswatch.account_reviews import enable_account
+from opswatch.auto_reviews import scan
+from opswatch.cli import execute, parser
+from opswatch.config import Config
+from opswatch.dashboard import snapshot
+from opswatch.owned_pulls import Pull
+from opswatch.review_worker import deliver_one, serve
+from opswatch.reviews import PullRequests, review_snapshot
+from opswatch.storage import Store
+
+FIRST = "owner/first"
+OTHER = "owner/another"
+PR = "https://github.com/owner/first/pull/10"
+LINK = PR + "#pullrequestreview-123"
+OLD = "a" * 40
+NEW = "b" * 40
+BASE = "c" * 40
+
+
+def head(number=10, sha=NEW, *, draft=False, old=False):
+    created = time.time() - 600 if old else time.time() + 5
+    return Pull(number, created, draft, sha, "release/next")
+
+
+@pytest.fixture
+async def account(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path))
+    repos = {FIRST: [head(sha=OLD, old=True)], OTHER: []}
+    query = AsyncMock(return_value=("owner", repos))
+    monkeypatch.setattr("opswatch.account_reviews.inventory", query)
+    with closing(Store(config.data_dir)) as store:
+        jobs = PullRequests(config, store)
+        await enable_account(jobs, "owner", True)
+        yield jobs, repos, query
+
+
+def public(jobs):
+    return review_snapshot(jobs.config, jobs.db)
+
+
+def set_head(repos, sha=NEW, draft=False):
+    repos[FIRST] = [head(sha=sha, old=True, draft=draft)]
+
+
+@pytest.fixture
+def publisher(monkeypatch):
+    send = AsyncMock(return_value=LINK)
+    monkeypatch.setattr("opswatch.review_worker.publish_review", send)
+    return send
+
+
+@pytest.fixture
+def reviewer(monkeypatch):
+    async def read(argv, **kwargs):
+        assert argv[0] == "gh"
+        if argv[2] == "diff":
+            return "diff --git a/cart.py b/cart.py\n-a\n+b"
+        return json.dumps(
+            dict(
+                url=PR,
+                state="OPEN",
+                isDraft=False,
+                baseRefName="release/next",
+                baseRefOid=BASE,
+                headRefOid=NEW,
+                changedFiles=1,
+            )
+        )
+
+    monkeypatch.setattr("opswatch.reviews.run", read)
+    review = AsyncMock(
+        return_value=[
+            dict(role=role, round=1, verdict="pass", summary="Reviewed", findings=[])
+            for role in ("bugs", "quality")
+        ]
+    )
+    monkeypatch.setattr("opswatch.reviews.review_patch", review)
+    return review
+
+
+async def test_account_scan_ignores_initial_heads_and_does_not_authorize_repairs(account):
+    jobs, repos, _ = account
+    await scan(jobs)
+    assert jobs.claim() is None
+    data = snapshot(jobs.config)
+    assert data["auto_reviews"]["account"] == "owner"
+    assert data["auto_reviews"]["post_comments"] is True
+    assert len(data["review_repositories"]) == 2
+    assert jobs.destinations() == []
+    assert jobs.config.repair.enabled is False
+    set_head(repos, draft=True)
+    await scan(jobs)
+    assert jobs.claim() is None
+    set_head(repos)
+    await scan(jobs)
+    assert jobs.claim()["expected_head"] == NEW
+    assert jobs.claim() is None
+
+
+async def test_new_repo_and_new_pr_caught_after_offline_scan(account):
+    jobs, repos, query = account
+    repos["owner/recent"] = [head(42)]
+    query.side_effect = ValueError("private response")
+    await scan(jobs)
+    assert jobs.claim() is None
+    assert public(jobs)["auto_reviews"]["last_scan"]["failed"] == 2
+    query.side_effect = None
+    restarted = PullRequests(jobs.config, jobs.store)
+    await scan(restarted)
+    job = restarted.claim()
+    assert job["github"] == "owner/recent"
+    assert job["number"] == 42
+    assert job["base"] == "release/next"
+    assert job["publish"] == 1
+    assert len(public(jobs)["review_repositories"]) == 3
+
+
+async def test_automatic_review_commits_result_before_one_pinned_delivery(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    assert reviewer.await_args.args[3] == {}
+    row = public(jobs)["pr_reviews"][0]
+    assert row["comment_status"] == "pending"
+    assert row["head_sha"] == NEW
+    restarted = PullRequests(jobs.config, jobs.store)
+    await deliver_one(restarted)
+    await scan(restarted)
+    await deliver_one(restarted)
+    assert restarted.claim() is None
+    publisher.assert_awaited_once()
+    assert publisher.await_args.args[:4] == ("owner", FIRST, 10, NEW)
+    result = public(jobs)["pr_reviews"][0]
+    assert result["comment_url"] == LINK
+    assert result["comment_status"] == "posted"
+    assert result["status"] == "passed"
+    set_head(repos, "f" * 40)
+    await scan(jobs)
+    assert jobs.claim()["expected_head"] == "f" * 40
+
+
+async def test_quota_keeps_newest_revision_and_preserves_backlog_across_scans(account):
+    jobs, repos, _ = account
+    jobs.config.repair.max_reviews_per_day = 1
+    now = time.time()
+    first = Pull(11, now, False, OLD, "main")
+    second = Pull(12, now, False, OLD, "main")
+    repos[FIRST] = [first, second]
+    await scan(jobs)
+    assert public(jobs)["auto_reviews"]["last_scan"]["waiting"] == 1
+    repos[FIRST] = [head(11, "d" * 40), second]
+    await scan(jobs)
+    assert jobs.claim()["expected_head"] == "d" * 40
+    assert jobs.claim() is None
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET status='passed',created=created-86401")
+    await scan(jobs)
+    assert jobs.claim()["number"] == 12
+
+
+async def test_old_reservations_and_delayed_starts_do_not_bypass_the_rolling_limit(account, reviewer):
+    jobs, repos, _ = account
+    jobs.config.repair.max_reviews_per_day = 1
+    set_head(repos)
+    await scan(jobs)
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET created=created-90000")
+    repos[OTHER] = [head(42)]
+    await scan(jobs)
+    assert jobs.db.execute("SELECT COUNT(*) FROM pr_reviews").fetchone()[0] == 1
+    await jobs.execute(jobs.claim())
+    await scan(jobs)
+    assert jobs.claim() is None
+    reviewer.assert_awaited_once()
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET started=started-86401")
+    await scan(jobs)
+    assert jobs.claim()["number"] == 42
+
+
+async def test_superseded_before_inference_releases_slot(account, reviewer):
+    jobs, repos, _ = account
+    jobs.config.repair.max_reviews_per_day = 1
+    set_head(repos, "e" * 40)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    reviewer.assert_not_awaited()
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    reviewer.assert_awaited_once()
+
+
+async def test_draft_releases_reservation_and_can_be_queued_when_ready(account):
+    jobs, repos, _ = account
+    jobs.config.repair.max_reviews_per_day = 1
+    set_head(repos)
+    await scan(jobs)
+    set_head(repos, draft=True)
+    repos[OTHER] = [head(42)]
+    await scan(jobs)
+    assert jobs.claim()["number"] == 42
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET status='blocked' WHERE number=42")
+    set_head(repos)
+    await scan(jobs)
+    assert jobs.claim()["number"] == 10
+
+
+async def test_existing_repository_history_links_to_account_target(account):
+    jobs, _, _ = account
+    with jobs.db:
+        jobs.db.execute(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated) "
+            "VALUES('web',?,'main',3,'passed',1,2)",
+            (FIRST,),
+        )
+    result = public(jobs)
+    mapped = next(row["id"] for row in result["review_repositories"] if row["github"] == FIRST)
+    assert result["pr_reviews"][0]["repository"] == mapped
+
+
+async def test_limit_rechecked_on_start_after_configuration_change(account, reviewer):
+    jobs, repos, _ = account
+    set_head(repos)
+    repos[OTHER] = [head(42)]
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    other = jobs.claim()
+    jobs.config.repair.max_reviews_per_day = 1
+    with pytest.raises(ValueError, match="Waiting for a review slot"):
+        jobs._start(other, int(other["id"][3:]), (BASE, NEW))
+    reviewer.assert_awaited_once()
+
+
+@pytest.mark.parametrize("disable", [False, True])
+async def test_worker_through_to_github_delivery(account, reviewer, monkeypatch, disable):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    actor = {"id": 7, "login": "owner"}
+    posts = []
+
+    async def github(env, path, payload=None):
+        if path == "user":
+            return actor
+        if "/reviews?" in path:
+            if disable:
+                await enable_account(jobs, "owner", False)
+                await enable_account(jobs, "owner", True)
+            return []
+        if path.endswith("/reviews"):
+            posts.append(payload)
+            return {"id": 123, "user": actor, "state": "COMMENTED", **payload}
+        return {
+            "number": 10,
+            "state": "open",
+            "draft": False,
+            "head": {"sha": NEW},
+            "base": {"ref": "release/next", "sha": BASE, "repo": {"full_name": FIRST}},
+        }
+
+    monkeypatch.setattr("opswatch.review_comment._api", github)
+    await deliver_one(jobs)
+    row = public(jobs)["pr_reviews"][0]
+    if disable:
+        assert not posts
+        assert row["comment_status"] == "skipped"
+    else:
+        assert len(posts) == 1
+        assert posts[0]["commit_id"] == NEW and posts[0]["event"] == "COMMENT"
+        assert "Bug review" in posts[0]["body"] and "Code quality" in posts[0]["body"]
+        assert row["comment_url"] == LINK
+
+
+async def test_automatic_revision_is_pinned_before_review(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos, "e" * 40)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    await deliver_one(jobs)
+    reviewer.assert_not_awaited()
+    publisher.assert_not_awaited()
+    assert public(jobs)["pr_reviews"][0]["comment_status"] == "skipped"
+
+
+async def test_manual_review_stays_local_with_publishing_enabled(account, reviewer, publisher):
+    jobs, _, _ = account
+    repo = next(r for r in public(jobs)["review_repositories"] if r["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+    await jobs.execute(jobs.claim())
+    await deliver_one(jobs)
+    assert public(jobs)["pr_reviews"][0]["status"] == "passed"
+    publisher.assert_not_awaited()
+    with pytest.raises(ValueError):
+        jobs.enqueue("other-owner/repo", 1)
+
+
+async def test_transient_delivery_failure_does_not_trigger_another_review(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    publisher.side_effect = [RuntimeError("sensitive message"), LINK]
+    await deliver_one(jobs)
+    await deliver_one(jobs)
+    assert publisher.await_count == 1
+    assert "sensitive" not in str(public(jobs))
+    with jobs.db:
+        jobs.db.execute("UPDATE pr_reviews SET comment_retry_at=0")
+    await deliver_one(jobs)
+    assert publisher.await_count == 2
+    reviewer.assert_awaited_once()
+    assert public(jobs)["pr_reviews"][0]["comment_status"] == "posted"
+
+
+async def test_disable_while_comment_pending_withdraws_delivery(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    jobs.configure_automatic("off")
+    await deliver_one(jobs)
+    publisher.assert_not_awaited()
+    assert jobs.db.execute("SELECT comment_status FROM pr_reviews").fetchone()[0] == "skipped"
+
+
+async def test_enable_requires_explicit_owner_for_public_comments(account):
+    jobs, _, _ = account
+    args = parser().parse_args(["auto-reviews", "on", "--post-comments"])
+    with pytest.raises(ValueError, match="account"):
+        await execute(args, jobs.config, jobs.store)
+
+
+async def test_review_service_has_its_own_heartbeat_lock_and_shutdown(account, monkeypatch):
+    jobs, _, _ = account
+    stopped = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback: stopped.set())
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as group:
+            worker = group.create_task(serve(jobs.config, jobs.store))
+            ready = group.create_task(stopped.wait())
+            await ready
+            await asyncio.sleep(0)
+            assert snapshot(jobs.config)["review_worker"]["status"] == "running"
+            assert jobs.store.get("repair_heartbeat") is None
+            with pytest.raises(BlockingIOError):
+                await serve(jobs.config, jobs.store)
+            worker.cancel()
+    assert snapshot(jobs.config)["review_worker"]["status"] == "not_started"

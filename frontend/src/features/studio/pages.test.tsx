@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReportsPage, StudioPage, WorkflowPage } from "./pages";
 import { studioKeys } from "./queries";
+import type { Snapshot } from "../../types";
 import { choose } from "../../test/select";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -19,6 +20,10 @@ const api = vi.hoisted(() => ({
     incidents: [] as object[],
     repairs: [] as object[],
     investigations: [] as object[],
+    pr_reviews: [] as Snapshot["pr_reviews"],
+    review_repositories: [] as Snapshot["review_repositories"],
+    auto_reviews: undefined as Snapshot["auto_reviews"],
+    review_worker: undefined as Snapshot["review_worker"],
     monitor: { status: "running", last_cycle: 1 },
     summary: { total: 0, unknown: 0 },
   },
@@ -1226,6 +1231,7 @@ describe("workflow board", () => {
   afterEach(() => {
     Object.assign(api.snapshot, {
       automation: undefined, services: [], incidents: [], repairs: [], investigations: [],
+      auto_reviews: undefined, review_worker: undefined, review_repositories: [], pr_reviews: [],
       monitor: { status: "running", last_cycle: 1 },
     });
   });
@@ -1265,6 +1271,46 @@ describe("workflow board", () => {
     await user.click(screen.getByRole("button", { name: /Review: 0 waiting. Clear/ }));
     expect(screen.getByRole("heading", { name: "Next up" })).toBeVisible();
     expect(screen.getByText("Checkout failed")).toBeVisible();
+  });
+
+  it("links PR decisions to Agent reviews and keeps the repair stage independent", async () => {
+    api.snapshot.review_repositories = [{ id: "gh-123", github: "example/other" }];
+    api.snapshot.pr_reviews = [{
+      id: "PR-1234",
+      number: 4,
+      repository: "gh-123",
+      pr_url: "https://github.com/example/other/pull/4",
+      status: "changes_requested",
+      updated: 4,
+    }];
+    const user = userEvent.setup();
+    mount(<WorkflowPage />);
+    await user.click(await screen.findByRole("button", { name: /Review: 1 waiting. Needs you/ }));
+    const board = within(screen.getByRole("region", { name: "Your work" }));
+    expect(board.getByRole("link", { name: "Agent reviews" })).toHaveAttribute("href", "/reviews");
+    expect(board.getByRole("link", { name: "Read findings: example/other #4" }))
+      .toHaveAttribute("href", "/reviews");
+    await user.click(board.getByRole("button", { name: /Fix: 0 waiting. Clear/ }));
+    expect(board.getByRole("link", { name: "Agent work" })).toHaveAttribute("href", "/agents");
+    expect(board.queryByText("example/other #4")).toBeNull();
+  });
+
+  it("never reports a clear Review stage after a failed account scan", async () => {
+    api.snapshot.review_worker = { status: "running" };
+    api.snapshot.auto_reviews = {
+      enabled: true,
+      account: "example",
+      interval_seconds: 120,
+      max_per_day: 4,
+      last_scan: { checked: 0, failed: 7, queued: 0, limit_reached: false, finished_at: 3 },
+    };
+    const user = userEvent.setup();
+    mount(<WorkflowPage />);
+    const reviews = await screen.findByRole("button", { name: /Review: 0 waiting. Unverified/ });
+    expect(screen.getByRole("link", { name: "Check Agent reviews" })).toHaveAttribute("href", "/reviews");
+    await user.click(reviews);
+    expect(screen.getByText(/account scan failed for @example/)).toBeVisible();
+    expect(screen.queryByText("Nothing waiting in Review")).toBeNull();
   });
 
   it("does not report a clear state or start agents while the monitor is stale", async () => {

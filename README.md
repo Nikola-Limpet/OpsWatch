@@ -19,8 +19,8 @@ This is my personal side project. The source is public so others can explore and
 - Uses Hermes or Codex to help investigate incidents. Deterministic monitoring keeps working without an LLM.
 - Runs code repair attempts in isolated Git worktrees, validates changes, and prepares draft pull requests for review.
 - Runs independent bug and code quality reviews before opening a draft PR.
-- Can automatically review new GitHub PRs while the local repair worker is online.
-- Reviews open GitHub PRs on request and keeps the findings in Agent work.
+- Reviews open PRs on request in **Agent reviews**, separately from incident work.
+- Can review new PRs and pushes across your GitHub repositories and post both reviewers' findings in one comment.
 - Keeps persistent application-aware agent conversations, saved engineering reports, and a reviewable problem stack.
 - Saves explicit engineering preferences and feedback for later investigator, report, and improvement runs.
 - Provides a local dashboard and an optional private Vercel dashboard through an outbound bridge.
@@ -48,6 +48,7 @@ show the same workflow at different screen sizes. All screenshots use fictional 
 | SQLite store | Keep recorded checks, redacted evidence, delivery state, and repair jobs |
 | Hermes / Codex | Diagnose evidence and investigate code in a bounded workflow |
 | Repair worker | Run repository checks and publish validated changes as draft PRs |
+| Review worker | Check open PRs for bugs and code quality and optionally post automatic results to GitHub |
 | Agent Studio worker | Process durable chat, reporting, and improvement jobs with pinned evidence and preferences |
 | React / TanStack | Route the workspace, manage server state, and render monitoring and agent interfaces |
 | FastAPI dashboard | Serve the compiled frontend and protected monitoring, repair, and Studio APIs |
@@ -128,8 +129,8 @@ The monitor needs a completed loop within three minutes. A one-time `opswatch ch
 not refresh this heartbeat. Collection and processing results expire after three target
 intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
 coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
-Vercel health URLs, unavailable query statistics, the repair worker when enabled
-(60 seconds), and the Studio heartbeat when work is queued or running (60 seconds).
+Vercel health URLs and unavailable query statistics. It expects a heartbeat in the last
+60 seconds for enabled repairs, automatic PR reviews and queued or running Studio work.
 It flags saved monitor settings that need a restart, unavailable standalone Telegram
 commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
@@ -175,8 +176,6 @@ The CLI is also available:
 ```sh
 uv run opswatch fix OW-0001 --repo your-repository-id
 uv run opswatch repairs
-uv run opswatch review-pr 42 --repo your-repository-id
-uv run opswatch reviews
 ```
 
 The local worker fixes an incident in an isolated worktree, runs the configured checks and asks
@@ -184,17 +183,6 @@ two independent Codex processes to review the validated diff. One looks for bugs
 checks code quality and test coverage. Both must pass before the worker opens a draft PR.
 A change request allows one correction followed by fresh checks and reviews. A blocked
 attempt retains its worktree and findings.
-
-Use **Agent work → Review a pull request** to review an existing open PR. Choose a repository
-mapped to an enabled service and enter the PR number. This action reads the diff and saves
-findings without checking out the PR, running its code or posting to GitHub. See the
-[review workflow](docs/workflows.md#review-code-on-this-machine) for limits and revision checks.
-
-To review new PRs automatically, run `uv run opswatch auto-reviews on` on the worker machine.
-Every two minutes, the worker checks enabled repository mappings for open PRs created
-since activation. Drafts wait until ready. Results appear in **Agent work**. Use
-`uv run opswatch auto-reviews status` to check the latest scan or
-`uv run opswatch auto-reviews off` to stop discovery. This setting persists in local SQLite.
 
 To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
 with the reference from `opswatch repairs`. A queued job stops immediately. For an active
@@ -223,6 +211,37 @@ trigger CI before draft review. Keep [workflow permissions](https://docs.github.
 narrow even for ordinary application patches. The controller pushes one commit containing
 the validated tree on the original base. The draft describes the incident
 reference and check count. Review the detailed summary and command list locally before merging.
+
+## Pull request reviews
+
+Open **Agent reviews** at `/reviews` to request a review, inspect findings or check GitHub
+delivery. The dedicated worker needs signed-in GitHub and Codex CLIs on this machine. Run
+`uv run opswatch review-worker` in a terminal or install the Linux user service below.
+If upgrading from a combined worker, [restart the updated repair service first](docs/deployment.md#upgrade-the-local-workers).
+
+```sh
+uv run opswatch install-review-service
+systemctl --user daemon-reload
+systemctl --user enable --now opswatch-reviews
+```
+
+Manual requests never post to GitHub. To review new PRs and new pushes to open PRs across
+your own repositories, replace `YOUR_LOGIN` with the signed-in GitHub username. Include
+`--post-comments` only if you want one GitHub comment with both reviewers' findings.
+Account mode includes accessible private repositories and sends eligible diffs to Codex.
+
+```sh
+uv run opswatch auto-reviews on --account YOUR_LOGIN --post-comments
+uv run opswatch auto-reviews status
+uv run opswatch reviews
+```
+
+Activation records existing PRs without reviewing them. The worker checks every two
+minutes while online. By default, manual and automatic requests share four review pairs
+per rolling 24 hours. Excess automatic requests wait for capacity. Run
+`uv run opswatch auto-reviews off` to stop discovery and pending comments. See the
+[review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
+drafts, revision checks and delivery retries.
 
 ## Agent Studio and engineering workflow
 

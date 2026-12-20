@@ -1259,26 +1259,22 @@ class RepairWorker:
         return True
 
     async def serve(self):
-        from .auto_reviews import discovery
-        from .reviews import PullRequests
         from .telegram import Telegram
 
         if not self.config.repair.enabled:
             raise ValueError("Repairs are disabled")
         lock = (Path(self.config.data_dir) / "repair.lock").open("w")
-        requests = PullRequests(self.config, self.store)
-        task = pr_task = review_task = None
+        task = pr_task = None
         active = None
         stopped = asyncio.Event()
         next_automatic = next_pr_check = 0
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.jobs.recover_interrupted()
-            requests.recover_interrupted()
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(sig, stopped.set)
-            async with httpx.AsyncClient() as client, discovery(requests):
+            async with httpx.AsyncClient() as client:
                 bot = (
                     Telegram(self.config, self.store, client, Agent(self.config, self.store))
                     if self.config.telegram.enabled
@@ -1296,15 +1292,8 @@ class RepairWorker:
                             task = None
                         if task and self.jobs.get(active["id"])["status"] == "cancel_requested":
                             task.cancel()
-                        if review_task and review_task.done():
-                            await asyncio.gather(review_task, return_exceptions=True)
-                            requests.recover_interrupted()
-                            review_task = None
-                        if not task and not review_task:
-                            if active := self.jobs.claim():
-                                task = asyncio.create_task(self.execute(active))
-                            elif request := requests.claim():
-                                review_task = asyncio.create_task(requests.execute(request))
+                        if not task and (active := self.jobs.claim()):
+                            task = asyncio.create_task(self.execute(active))
                         if pr_task and pr_task.done():
                             completed, pr_task = pr_task, None
                             try:
@@ -1324,10 +1313,6 @@ class RepairWorker:
                         pass
         finally:
             try:
-                if review_task:
-                    review_task.cancel()
-                    await asyncio.gather(review_task, return_exceptions=True)
-                    requests.recover_interrupted()
                 if pr_task:
                     pr_task.cancel()
                     await asyncio.gather(pr_task, return_exceptions=True)

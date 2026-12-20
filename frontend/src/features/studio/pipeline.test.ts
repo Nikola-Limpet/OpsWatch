@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Incident, Investigation, Repair, Snapshot } from "../../types";
+import type { Incident, Investigation, PullRequestReview, Repair, Snapshot } from "../../types";
 import type { Problem } from "./model";
 import { pipeline } from "./pipeline";
 
@@ -29,6 +29,15 @@ const investigation = (id: number, status: string, updated = 20): Investigation 
   status,
   summary: "Likely cause",
   updated,
+});
+const review = (number: number, values: Partial<PullRequestReview> = {}): PullRequestReview => ({
+  id: `PR-000${number}`,
+  repository: "gh-42",
+  number,
+  pr_url: `https://github.com/example/site/pull/${number}`,
+  status: "changes_requested",
+  updated: 30,
+  ...values,
 });
 const run = (values: Partial<Snapshot>, problems: Problem[] = []) =>
   pipeline(
@@ -99,6 +108,57 @@ describe("workflow pipeline", () => {
         repairs: [repair(1, "pr_open", { pr_url: "https://github.com/a/b/pull/1" })],
       }),
     ).toEqual([["OW-1", "review", "Pull request ready"]]);
+  });
+
+  it("routes standalone PR decisions and comment failures to Agent reviews", () => {
+    const result = run({
+      review_repositories: [{ id: "gh-42", github: "example/site" }],
+      pr_reviews: [
+        review(1),
+        review(2, { status: "blocked", error: "Could not load diff." }),
+        review(3, { status: "passed", comment_status: "failed" }),
+        review(4, { status: "reviewing" }),
+        review(5, { status: "passed", comment_status: "pending" }),
+        review(6, { status: "passed", comment_status: "posted" }),
+      ],
+    });
+    expect(result.running).toMatchObject({ fix: 0, review: 2 });
+    expect(result.tasks.map(({ title, state, href }) => [title, state, href])).toEqual([
+      ["example/site #1", "Agents suggest changes", "/reviews"],
+      ["example/site #2", "Review did not finish", "/reviews"],
+      ["example/site #3", "GitHub comment failed", "/reviews"],
+    ]);
+    expect(result.tasks[1].detail).toBe("Could not load diff.");
+  });
+
+  it("shows one decision for a repair PR with active or superseded findings", () => {
+    const pr = "https://github.com/Example/Site/pull/1/";
+    const linked = {
+      incidents: [incident(1, { severity: "critical" })],
+      repairs: [repair(1, "pr_open", { pr_url: pr })],
+    };
+    const result = run({ ...linked, pr_reviews: [review(1)] });
+    expect(result.tasks).toHaveLength(1);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "review", ref: "OW-1", critical: true, href: "/reviews",
+    });
+    const active = run({
+      ...linked,
+      pr_reviews: [review(1, { status: "reviewing" })],
+    });
+    expect(active.running.review).toBe(1);
+    expect(active.tasks).toHaveLength(0);
+    const completed = run({
+      ...linked,
+      pr_reviews: [review(1, { updated: 99 }), review(1, { id: "PR-0002", status: "passed" })],
+    });
+    expect(completed.tasks).toHaveLength(1);
+    expect(completed.tasks[0]).toMatchObject({ state: "Pull request ready", href: pr });
+    const settled = run({
+      repairs: [repair(1, "merged", { pr_url: pr })],
+      pr_reviews: [review(1)],
+    });
+    expect(settled).toMatchObject({ tasks: [], settled: 1 });
   });
 
   it("groups one provider outage into a single task and never offers an agent for it", () => {

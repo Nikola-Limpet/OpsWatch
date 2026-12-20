@@ -217,6 +217,11 @@ async def test_snapshot_reports_worker_freshness_without_starting_it(recorded):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=application(config)), base_url="http://localhost"
     ) as client:
+        assert (await client.get("/reviews")).status_code == 200
+        assert (await client.get("/api/snapshot")).json()["repair_worker"]["status"] == "not_started"
+        assert (await client.get("/api/snapshot")).json()["review_worker"]["status"] == "not_started"
+        store.set("review_heartbeat", time.time())
+        assert (await client.get("/api/snapshot")).json()["review_worker"]["status"] == "running"
         assert (await client.get("/api/snapshot")).json()["repair_worker"]["status"] == "not_started"
         store.set("repair_heartbeat", time.time())
         assert (await client.get("/api/snapshot")).json()["repair_worker"]["status"] == "running"

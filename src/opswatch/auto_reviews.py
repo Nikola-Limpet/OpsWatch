@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 
+from .account_reviews import ACCOUNT, scan_account
 from .github_pulls import open_pulls
 from .repairs import DailyLimitReached
 from .reviews import AUTO_SINCE, SCAN_INTERVAL, PullRequests
@@ -18,6 +19,9 @@ log = logging.getLogger(__name__)
 async def scan(requests: PullRequests):
     since = requests.store.get(AUTO_SINCE)
     if since is None:
+        return
+    if scope := requests.store.get(ACCOUNT):
+        await scan_account(requests, scope, since)
         return
     checked = failed = 0
     candidates = []

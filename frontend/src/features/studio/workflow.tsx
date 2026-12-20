@@ -158,7 +158,8 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
     >
       <p className="muted workflow-reference-intro">
         Investigations, reports and proposals include all of these. Code fixes
-        and reviews use your principles, review focus and verification.
+        and reviews use your principles, review focus and verification. See PR
+        findings in <a className="text-link" href="/reviews">Agent reviews</a>.
       </p>
       <form
         className="studio-form"

@@ -19,6 +19,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useSnapshot } from './api';
+import { reviewWork } from './features/monitoring/work-status';
 import { age, number, timestamp } from './components';
 import { BrandSymbol, Mascot } from './brand';
 import {
@@ -54,6 +55,7 @@ import {
   ProjectsPage,
   QueriesPage,
   RepairsPage,
+  ReviewsPage,
 } from './features/monitoring/pages';
 
 function ThemeToggle() {
@@ -139,6 +141,9 @@ function Shell() {
   const counts: NavigationCounts = {
     '/projects': data?.projects.length,
     '/incidents': data?.summary.open_incidents,
+    '/reviews': data
+      ? reviewWork(data).filter((item) => item.active || item.attention).length
+      : undefined,
     '/agents': health
       ? health.active + health.review + health.blocked
       : undefined,
@@ -259,12 +264,16 @@ function Shell() {
           ) : null}
           {!studio && data && health ? (
             <>
-              <HealthStrip
-                data={data}
-                health={health}
-                showServices={path === '/incidents'}
-              />
-              <HealthNotice data={data} failed={query.isError} />
+              {path !== '/reviews' ? (
+                <HealthStrip
+                  data={data}
+                  health={health}
+                  showServices={path === '/incidents'}
+                />
+              ) : null}
+              {path !== '/reviews' || query.isError ? (
+                <HealthNotice data={data} failed={query.isError} />
+              ) : null}
             </>
           ) : null}
           {data || studio ? (
@@ -376,6 +385,32 @@ const agentsRoute = createRoute({
   path: '/agents',
   component: RepairsPage,
 });
+const reviewsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/reviews',
+  validateSearch: (search: Record<string, unknown>): {
+    repository?: string;
+    number?: number;
+  } => {
+    const { repository, number } = search;
+    if (
+      typeof repository !== 'string' ||
+      !repository ||
+      !/^[1-9]\d{0,8}$/.test(String(number))
+    ) return {};
+    return { repository, number: Number(number) };
+  },
+  component: function ReviewsRoute() {
+    const { repository, number } = reviewsRoute.useSearch();
+    return (
+      <ReviewsPage
+        key={JSON.stringify([repository, number])}
+        initialRepository={repository}
+        initialNumber={number}
+      />
+    );
+  },
+});
 const queriesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/queries',
@@ -410,6 +445,7 @@ const routeTree = rootRoute.addChildren([
   projectsRoute,
   incidentsRoute,
   agentsRoute,
+  reviewsRoute,
   queriesRoute,
   studioRoute,
   reportsRoute,
@@ -447,6 +483,7 @@ export function redirectLegacyHash() {
     projects: '/projects',
     incidents: '/incidents',
     agents: '/agents',
+    reviews: '/reviews',
     queries: '/queries',
     studio: '/studio',
     reports: '/reports',

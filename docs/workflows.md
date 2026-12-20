@@ -43,11 +43,18 @@ that clear before the configured delay remain available in the dashboard.
 
 ## Review code on this machine
 
-The local repair worker processes one job at a time and gives queued fixes priority.
-When the machine sleeps or the worker stops, queued work waits. The two review processes
-run concurrently in separate temporary directories. They use the configured repair model,
-or the selected agent model when no repair model is set. Inference sends the diff and
-relevant context to the Codex provider. Only enable repositories you can share with it.
+The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
+handles open PRs independently. Each review runs two Codex processes concurrently in separate
+temporary directories. One looks for bugs and the other checks code quality and test coverage.
+They use the configured repair model, or the selected agent model when no repair model is set.
+Inference sends the diff and relevant context to the Codex provider. Only enable repositories
+you can share with it.
+
+Both workers require a readable text diff no larger than 128 KiB. Binary changes or content
+that would be masked by the secret filter require manual inspection. Reviewers only see
+the supplied changes and context. Verify behavior outside that scope separately.
+OpsWatch loads its [bundled skills](../src/opswatch/skills/) directly. For interactive
+Codex use, copy each skill folder into `$CODEX_HOME/skills` or `~/.codex/skills`.
 
 **Incident repairs.** From **Database queries**, follow a matching incident link to inspect
 its recorded evidence. Viewing a sample never executes SQL. From **Incidents**, request a
@@ -63,38 +70,62 @@ finding stops publication. An attempt uses at most two coding calls and four rev
 under the existing repair job limit. Each call uses `repair.timeout_seconds`.
 Review the draft and CI results yourself before merging. Confirm recovery after rollout.
 
-**Existing pull requests.** In **Agent work**, choose a mapped repository and enter an open
-PR number, or start from a repair's PR link and confirm the prefilled form. The CLI equivalent
-is `opswatch review-pr 42 --repo your-repository-id`. Read the result with `opswatch reviews`.
-The configured base branch must match. The worker checks the PR identity, open state and
-both commit IDs around the diff fetch and after the reviews. If they change, request a fresh
-review. The recorded verdict applies only to the displayed revision.
+### Review an open PR
 
-**Automatic PR reviews.** Discovery starts disabled. Run `opswatch auto-reviews on`
-on the machine running the repair worker. The worker saves the activation time locally
-and checks GitHub every two minutes. Repeating the command preserves the original time.
-It checks open PRs created since activation in repositories mapped to enabled services,
-on their configured base branches. A new draft becomes eligible when marked ready.
-When the machine reconnects, the worker catches up on eligible PRs that are still open.
+In **Agent reviews**, choose a repository and enter the PR number. In mapped mode
+you can also use `opswatch review-pr 42 --repo your-repository-id`. Manual reviews never
+post to GitHub. Read the findings in **Agent reviews** or run `opswatch reviews`.
 
-The worker queues the oldest eligible PRs first. Each repository and PR number gets one
-automatic review. A prior manual request counts, and later pushes need a manual re-review.
-Automatic and manual requests share `repair.max_reviews_per_day`, which defaults to four
-per rolling 24 hours including failed attempts. New PRs beyond the limit remain eligible
-on later scans. These reviews never post to GitHub, execute PR code or start a fix.
+The worker reads the diff without checking out or running PR code. It checks the PR identity,
+open state, base branch and both commit IDs around the diff fetch and after review.
+The verdict applies only to the displayed revision. A review cannot start a repair.
 
-Check **Agent work** for results and scan warnings, or use `opswatch auto-reviews status`.
-If a GitHub read fails before review, the worker retries the same automatic request for
-up to 24 hours. A restart can resume an interrupted fetch. Once reviewers have started,
-an interrupted job needs a manual re-review. Run `opswatch auto-reviews off` to stop
-discovery and withdraw queued automatic requests. Manual reviews remain available.
-Turning discovery back on starts a new interval.
+### Choose automatic review coverage
 
-Both paths require a readable text diff no larger than 128 KiB. Binary changes or content
-that would be masked by the secret filter require manual inspection. Reviewers only see
-the supplied changes and context. Verify behavior outside that scope separately.
-The worker loads its [bundled skills](../src/opswatch/skills/) directly. For interactive
-Codex use, copy each skill folder into `$CODEX_HOME/skills` or `~/.codex/skills`.
+Discovery starts disabled. Run the command for the coverage you want on the worker machine.
+Replace `YOUR_LOGIN` with the username signed in to `gh`. The worker saves the setting in
+SQLite and scans GitHub every two minutes while online.
+
+| Command | Eligible PRs | GitHub delivery |
+| --- | --- | --- |
+| `opswatch auto-reviews on` | New PRs targeting configured base branches of repositories mapped to enabled services. Requires enabled repairs. | None |
+| `opswatch auto-reviews on --account YOUR_LOGIN` | New PRs and new pushes to open PRs on any base branch in repositories owned by the signed-in account. | None |
+| `opswatch auto-reviews on --account YOUR_LOGIN --post-comments` | Same account coverage. | One comment with both verdicts per reviewed commit |
+
+**Account coverage** includes accessible public and private repositories, even without
+OpsWatch mappings. It excludes archived or disabled repositories and repositories owned by
+organizations or other users. This setting grants no additional repair permissions.
+Activation records the current head of each open PR. Existing PRs need a new push to qualify.
+Drafts wait until ready. After downtime or several pushes before a review starts, the worker
+checks the latest eligible head of each still-open PR. Intermediate commits can be skipped.
+
+**Mapped coverage** reviews each new PR number once. A prior manual review counts, and later
+pushes require a manual request. Running `opswatch auto-reviews on` again preserves the
+current scope and activation time. Run `opswatch auto-reviews off` before switching back
+to mapped coverage or changing accounts. Turning discovery back on starts a new interval.
+
+**Limits and recovery.** Manual and automatic PR reviews share `repair.max_reviews_per_day`.
+The default is four review pairs per rolling 24 hours. Each pair can use two Codex calls.
+Failed reviewer calls count. Additional eligible PRs wait for a slot and are reconsidered
+on later scans. Check the worker, backlog and scan warnings in **Agent reviews** or run
+`opswatch auto-reviews status` for the latest scan. The worker retries temporary GitHub
+read failures before automatic reviews for up to 24 hours. A restart can resume an interrupted
+fetch. Once the reviewers have started, an interrupted job needs a manual re-review.
+
+### Check GitHub delivery
+
+With `--post-comments`, completed automatic account reviews appear under your signed-in
+GitHub account. One review uses GitHub's **Comment** action with **Bug review** and
+**Code quality** sections. It never approves, formally requests changes or merges.
+Everyone who can read the PR can see the posted findings. Published reviews omit saved
+Workflow preferences and incident context. Blocked or incomplete reviews stay in OpsWatch.
+
+Before posting, the worker checks the destination, account, open and ready state, base branch,
+both commit IDs and local authorization. If delivery is uncertain, it looks for the existing
+review before retrying. Check **Agent reviews** for the delivery status and the link to a
+posted review. Run `opswatch auto-reviews on --account YOUR_LOGIN` without `--post-comments`
+to keep scanning with comments disabled. Run `opswatch auto-reviews off` to stop discovery
+and withdraw queued automatic requests and pending comments. Posted comments remain on GitHub.
 
 ## When work stops moving
 
@@ -104,7 +135,9 @@ For a source installation with the standard local configuration, start with read
 uv run opswatch health --json
 uv run opswatch status
 uv run opswatch repairs
-systemctl --user is-active opswatch opswatch-repairs opswatch-cloud-bridge
+uv run opswatch auto-reviews status
+uv run opswatch reviews
+systemctl --user is-active opswatch opswatch-repairs opswatch-reviews opswatch-cloud-bridge
 ```
 
 Use your installed release's executable if it differs from the checkout. Supply

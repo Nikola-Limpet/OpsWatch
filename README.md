@@ -25,6 +25,8 @@ This is my personal side project. The source is public so others can explore and
 
 Repairs do **not** merge, deploy, or run production migrations. Automatic diagnosis, automatic repairs, and firewall blocking are separate settings and are disabled in the example configuration.
 
+Use the [incident response guide](docs/configuration.md) to check coverage, choose when to start a repair, and verify the result in production.
+
 ## How it fits together
 
 | Component | Responsibility |

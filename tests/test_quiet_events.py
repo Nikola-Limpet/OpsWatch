@@ -74,7 +74,8 @@ async def test_incomplete_poll_cannot_close_events(monitor, poll, checks):
     for item in (error, scan):
         assert monitor.store.incident(item["ref"])["status"] == "open"
         check = next(c for c in monitor.store.checks() if c["key"] == item["key"])
-        assert check["successes"] == 0 and check["evidence"] == item["evidence"]
+        assert check["successes"] == 0
+        assert check["evidence"] == item["evidence"]
 
 
 async def test_only_consecutive_complete_polls_confirm_quiet_and_preserve_diagnosis(monitor, poll):
@@ -87,20 +88,23 @@ async def test_only_consecutive_complete_polls_confirm_quiet_and_preserve_diagno
         assert store.incident(error["ref"])["status"] == "open"
         check = next(c for c in store.checks() if c["key"] == error["key"])
         assert check["successes"] == expected
-        assert check["healthy"] == 0 and check["evidence"] == error["evidence"]
+        assert check["healthy"] == 0
+        assert check["evidence"] == error["evidence"]
         assert not store.pending()
     await poll()
     resolved = store.incident(error["ref"])
     assert resolved["status"] == "resolved"
     assert resolved["evidence"] == {**error["evidence"], "recovery": {"quiet_seconds": 900}}
-    assert resolved["title"] == error["title"] and resolved["occurrences"] == 1
+    assert resolved["title"] == error["title"]
+    assert resolved["occurrences"] == 1
     check = next(c for c in store.checks() if c["key"] == error["key"])
     assert check["evidence"] == resolved["evidence"]
     (row,) = store.pending()
     alert = json.loads(row["payload"])
     assert alert["evidence"] == resolved["evidence"]
     message = incident_message(alert, monitor.config)
-    assert "QUIET" in message and "RECOVERED" not in message
+    assert "QUIET" in message
+    assert "RECOVERED" not in message
     store.delivered(row["id"], alert)
     assert store.get("notification:" + error["ref"])["recovered"] is False
     result = Studio(monitor.config, store).dispatch(
@@ -139,8 +143,10 @@ async def test_fresh_error_interrupts_a_quiet_streak(monitor, monkeypatch):
     for _ in range(3):
         await monitor.check_target(target)
     current = monitor.store.incident(error["ref"])
-    assert current["occurrences"] == 2 and current["status"] == "open"
-    assert current["evidence"]["status"] == 500 and current["evidence"]["path"] == "/orders"
+    assert current["occurrences"] == 2
+    assert current["status"] == "open"
+    assert current["evidence"]["status"] == 500
+    assert current["evidence"]["path"] == "/orders"
 
 
 async def test_quiet_scan_beyond_first_page_is_retained_and_scoped(monitor, poll):
@@ -383,7 +389,8 @@ async def test_identical_appends_are_distinct_but_retries_are_idempotent(monitor
         monitor.store.observe(batch[0], monitor.config)
         await monitor.check_target(target)
         (incident,) = monitor.store.incidents()
-        assert incident["occurrences"] == i + 1 and incident["status"] == "open"
+        assert incident["occurrences"] == i + 1
+        assert incident["status"] == "open"
 
 
 async def test_oversized_line_does_not_block_later_events_or_certify_quiet(monitor, tmp_path):
@@ -451,8 +458,10 @@ async def test_newer_failure_from_another_connection_invalidates_quiet_snapshot(
     monkeypatch.setattr(monitor.store, "quiet_candidates", interleaved_read)
     await poll()
     current = monitor.store.incident(item["ref"])
-    assert current["status"] == "open" and current["occurrences"] == 2
-    assert current["title"] == "New failure" and "recovery" not in current["evidence"]
+    assert current["status"] == "open"
+    assert current["occurrences"] == 2
+    assert current["title"] == "New failure"
+    assert "recovery" not in current["evidence"]
     assert next(c for c in monitor.store.checks() if c["key"] == item["key"])["successes"] == 0
 
 

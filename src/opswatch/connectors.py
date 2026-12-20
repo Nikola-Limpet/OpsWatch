@@ -585,10 +585,7 @@ class Collector:
                 timeout=target.timeout_seconds,
             )
         )
-        rows = result if isinstance(result, list) else result.get("data", result.get("issues"))
-        if not isinstance(rows, list):
-            raise ValueError("Sentry returned no issue list")
-        incomplete = len(rows) >= 1000 or (isinstance(result, dict) and has_more(result))
+        rows, incomplete = _issue_page(result)
         observations = []
         collected = time.time()
         previous = self.store.get(f"sentry-poll:{target.id}", collected - QUIET_SECONDS)
@@ -860,6 +857,23 @@ class Collector:
         return observations, events
 
 
+def _issue_page(result) -> tuple[list, bool]:
+    rows = result if isinstance(result, list) else result.get("data", result.get("issues"))
+    if not isinstance(rows, list):
+        raise ValueError("Sentry returned no issue list")
+    incomplete = len(rows) >= 1000 or (isinstance(result, dict) and has_more(result))
+    return rows, incomplete
+
+
+def _parse_file_lines(content: bytes) -> tuple[list[dict], bool]:
+    text = content.decode(errors="replace")
+    try:
+        records, incomplete = parse_log_page(text)
+        return records, incomplete or "\ufffd" in text
+    except ValueError:
+        return [], True
+
+
 def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool]:
     limit = 512 * 1024
     with path.open("rb") as stream:
@@ -880,10 +894,7 @@ def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool
     content = data[:end]
     if skipping:
         content = content.partition(b"\n")[2]
-    try:
-        records, incomplete = parse_log_page(content.decode())
-    except ValueError:
-        records, incomplete = [], True
+    records, incomplete = _parse_file_lines(content)
     now = time.time()
     gap = now if rotated or skipping or oversized or incomplete else saved.get("gap")
     cursor = {

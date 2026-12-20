@@ -151,47 +151,40 @@ class Store:
             if quiet_candidate is not None and not _unchanged(row, quiet_candidate):
                 return None
             evidence = _event_evidence(item, row)
-            previous = self.db.execute(
-                "SELECT * FROM checks WHERE target=? AND key=?", (item.target, item.key)
-            ).fetchone()
-            failures = ((previous["failures"] if previous else 0) + 1) if item.healthy is False else 0
-            successes = ((previous["successes"] if previous else 0) + 1) if item.healthy is True else 0
-            self.db.execute(
-                """INSERT OR REPLACE INTO checks
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    item.target,
-                    item.key,
-                    item.kind,
-                    item.healthy,
-                    failures,
-                    successes,
-                    item.title,
-                    evidence,
-                    now,
-                ),
-            )
+            notification = self._apply_sample(item, config, row, evidence, now)
+            return self._finish_sample(item, config, notification, now)
+
+    def _save_check(self, item: Observation, evidence: str, now: float) -> tuple[int, int]:
+        previous = self.db.execute(
+            "SELECT * FROM checks WHERE target=? AND key=?", (item.target, item.key)
+        ).fetchone()
+        failures = ((previous["failures"] if previous else 0) + 1) if item.healthy is False else 0
+        successes = ((previous["successes"] if previous else 0) + 1) if item.healthy is True else 0
+        self.db.execute(
+            """INSERT OR REPLACE INTO checks
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                item.target,
+                item.key,
+                item.kind,
+                item.healthy,
+                failures,
+                successes,
+                item.title,
+                evidence,
+                now,
+            ),
+        )
+        return failures, successes
+
+    def _apply_sample(self, item, config, row, evidence, now):
+        failures, successes = self._save_check(item, evidence, now)
+        if item.healthy is False:
             required = 1 if item.immediate else config.failures_before_alert
-            notification = None
-            if item.healthy is False and failures >= required:
+            if failures >= required:
                 if row:
-                    escalate = item.severity == "critical" and row["severity"] != "critical"
-                    due = escalate or now - row["notified"] >= config.reminder_seconds
-                    self.db.execute(
-                        """UPDATE incidents SET updated=?, occurrences=occurrences+1,
-                        title=?, severity=?, evidence=?, action=?, next_step=?, notified=? WHERE id=?""",
-                        (
-                            now,
-                            item.title,
-                            item.severity,
-                            evidence,
-                            item.action,
-                            item.next_step,
-                            now if due else row["notified"],
-                            row["id"],
-                        ),
-                    )
                     number = row["id"]
+                    due = self._repeat_failure(item, config, row, evidence, now)
                 else:
                     cursor = self.db.execute(
                         """INSERT INTO incidents
@@ -215,45 +208,74 @@ class Store:
                 if due or config.telegram.notifications == "important":
                     notification = self.incident(str(number))
                     notification["event"] = "opened" if not row else "reminder"
-            elif item.healthy is True and row and successes >= config.recoveries_before_alert:
-                # Preserve the sanitized failure and keep the new observation separate.
-                failure = json.loads(row["evidence"])
-                failure["recovery"] = json.loads(evidence)
-                resolution = json.dumps(failure)
-                self.db.execute(
-                    "UPDATE incidents SET status='resolved',updated=?,evidence=? WHERE id=?",
-                    (now, resolution, row["id"]),
-                )
-                if row["kind"] in QUIET_KINDS:
-                    # Quiet polls have no replacement health sample.
-                    self.db.execute(
-                        "UPDATE checks SET evidence=? WHERE target=? AND key=?",
-                        (resolution, item.target, item.key),
-                    )
-                notification = self.incident(str(row["id"]))
-                notification["event"] = "resolved"
-            elif item.healthy is True and row and row["kind"] in QUIET_KINDS:
+                    return notification
+        if item.healthy is True and row:
+            return self._record_recovery(
+                item, row, evidence, now, successes >= config.recoveries_before_alert
+            )
+        return None
+
+    def _repeat_failure(self, item, config, row, evidence, now) -> bool:
+        escalate = item.severity == "critical" and row["severity"] != "critical"
+        due = escalate or now - row["notified"] >= config.reminder_seconds
+        self.db.execute(
+            """UPDATE incidents SET updated=?, occurrences=occurrences+1,
+            title=?, severity=?, evidence=?, action=?, next_step=?, notified=? WHERE id=?""",
+            (
+                now,
+                item.title,
+                item.severity,
+                evidence,
+                item.action,
+                item.next_step,
+                now if due else row["notified"],
+                row["id"],
+            ),
+        )
+        return due
+
+    def _record_recovery(self, item, row, evidence, now, confirmed):
+        if not confirmed:
+            if row["kind"] in QUIET_KINDS:
                 # A partial quiet streak is still an open failure.
                 self.db.execute(
                     """UPDATE checks SET healthy=0,title=?,evidence=?,checked=? WHERE target=? AND key=?""",
                     (row["title"], row["evidence"], row["updated"], item.target, item.key),
                 )
-            if notification:
-                from .notifications import Notifications
+            return None
+        # Preserve the sanitized failure and keep the new observation separate.
+        failure = json.loads(row["evidence"])
+        failure["recovery"] = json.loads(evidence)
+        resolution = json.dumps(failure)
+        self.db.execute(
+            "UPDATE incidents SET status='resolved',updated=?,evidence=? WHERE id=?",
+            (now, resolution, row["id"]),
+        )
+        if row["kind"] in QUIET_KINDS:
+            # Quiet polls have no replacement health sample.
+            self.db.execute(
+                "UPDATE checks SET evidence=? WHERE target=? AND key=?",
+                (resolution, item.target, item.key),
+            )
+        notification = self.incident(str(row["id"]))
+        notification["event"] = "resolved"
+        return notification
 
-                if Notifications(config, self).eligible(notification, now, check_pending=True):
-                    self.db.execute(
-                        "INSERT INTO outbox(payload,created) VALUES (?,?)", (json.dumps(notification), now)
-                    )
-                else:
-                    notification = None
-            if item.dedup_key:
+    def _finish_sample(self, item, config, notification, now):
+        if notification:
+            from .notifications import Notifications
+
+            if Notifications(config, self).eligible(notification, now, check_pending=True):
                 self.db.execute(
-                    "INSERT OR REPLACE INTO state VALUES (?,?)", (item.dedup_key, json.dumps(now))
+                    "INSERT INTO outbox(payload,created) VALUES (?,?)", (json.dumps(notification), now)
                 )
-            for key, value in item.checkpoint.items():
-                self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, json.dumps(value)))
-            return notification
+            else:
+                notification = None
+        if item.dedup_key:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (item.dedup_key, json.dumps(now)))
+        for key, value in item.checkpoint.items():
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, json.dumps(value)))
+        return notification
 
     def pending(self) -> list[dict]:
         return [
@@ -323,17 +345,19 @@ class Store:
 
 
 def _unchanged(row: sqlite3.Row | None, candidate: sqlite3.Row) -> bool:
+    if row is None:
+        return False
+    current, original = dict(row), dict(candidate)
     return (
-        row is not None
-        and all(row[k] == candidate[k] for k in ("id", "kind", "updated", "occurrences"))
-        and json.loads(row["evidence"]).get("source") == candidate["source"]
+        all(current[k] == original[k] for k in ("id", "kind", "updated", "occurrences"))
+        and json.loads(current["evidence"]).get("source") == original["source"]
     )
 
 
 def _event_evidence(item: Observation, row: sqlite3.Row | None) -> str:
     evidence = sanitize(item.evidence)
     if row and item.healthy is False and item.kind in QUIET_KINDS:
-        source = json.loads(row["evidence"]).get("source")
+        source = json.loads(dict(row)["evidence"]).get("source")
         if source != evidence.get("source") and not item.key.startswith("sentry:"):
             # A new sample from one source cannot clear the other source's failure.
             evidence["source"] = "mixed"

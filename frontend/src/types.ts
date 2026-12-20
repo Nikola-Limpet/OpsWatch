@@ -79,6 +79,7 @@ export interface Repair {
   prior_pr?: string | null;
   failed_check?: string | null;
   legacy_destination?: boolean;
+  reviewable?: boolean;
   superseded_by?: string | null;
   pr_url?: string | null;
   updated: number;

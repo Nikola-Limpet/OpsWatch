@@ -71,6 +71,22 @@ def test_validation_error_survives_an_optimistic_agent_summary(repair_dashboard,
     assert "worktree" not in record and "checks" not in record
 
 
+@pytest.mark.parametrize("state", ["blocked", "cancelled", "interrupted"])
+def test_public_retry_hint_keeps_publication_data_private(repair_dashboard, state):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    job = Repairs(config, store).enqueue(item["ref"], "owner")
+    job.update(status=state, retry_of="RF-0001")
+    if state == "interrupted":
+        job["interrupted_phase"] = "preparing"
+    assert public_repair(job)["reviewable"]
+    for field in ("commit_sha", "retried_by"):
+        public = public_repair({**job, field: "uncertain"})
+        assert public["reviewable"] is False
+        assert "commit_sha" not in public and "destination" not in public
+
+
 def test_legacy_failure_diagnostics_stay_local(repair_dashboard):
     from opswatch.dashboard import public_repair
 

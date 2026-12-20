@@ -36,6 +36,9 @@ log = logging.getLogger(__name__)
 REQUEST_LIMIT = 4 * 1024 * 1024
 COMMAND_CLOCK_SKEW = 30
 REPAIR_ERRORS = {
+    "Review the latest repair locally before retrying.": (
+        "Review the latest repair in Agent work. A local review is required before retrying."
+    ),
     "Daily repair-job limit reached; monitoring continues": (
         "Daily repair limit reached. Monitoring continues. Check Agent work before trying again."
     ),

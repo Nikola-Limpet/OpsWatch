@@ -33,6 +33,34 @@ RUNNING = {"preparing", "coding", "validating", "publishing", "cancel_requested"
 DEDUP = RUNNING | {"queued", "pr_open", "merged", "closed", "interrupted"}
 
 
+def _unpublished_failure(job: dict) -> bool:
+    if job.get("pr_url") or job.get("commit_sha") or job.get("changed_files") or job.get("checks"):
+        return False
+    phases = {"preparing", "coding", "validating"}
+    if job["status"] == "interrupted":
+        return job.get("interrupted_phase") in phases
+    return (
+        job["status"] in {"blocked", "cancelled"}
+        and job.get("blocked_phase") in phases | {None, "queued"}
+        and not job.get("interrupted_phase")
+    )
+
+
+def reviewable_outcome(job: dict) -> bool:
+    """Local display hint only. The command also checks live policy, history and GitHub."""
+    return bool(
+        job.get("destination")
+        and job.get("requested_by")
+        and isinstance(job.get("uses_mapping"), bool)
+        and not job.get("retried_by")
+        and ((job["status"] == "closed" and job.get("pr_url")) or _unpublished_failure(job))
+    )
+
+
+def _review_link(job: dict) -> bool:
+    return any(job.get(field) for field in ("retry_of", "retried_by", "prior_pr", "reviewed_by"))
+
+
 def missing_failure_evidence(item: dict) -> str:
     evidence = item.get("evidence") or {}
     if (
@@ -335,6 +363,12 @@ class Repairs:
             existing = self.decode(row)
             if not _same_incident(existing.get("evidence", {}), item):
                 continue
+            if existing["status"] in {"blocked", "cancelled"} and (
+                _review_link(existing) or not _unpublished_failure(existing)
+            ):
+                if automatic:
+                    return existing
+                raise ValueError("Review the latest repair locally before retrying.")
             if existing["status"] in DEDUP or (automatic and existing.get("requested_by") == "automatic"):
                 return existing
         return None
@@ -524,9 +558,13 @@ class Repairs:
         """Validate one linear history in creation order. Never follow arbitrary links."""
         if reviewing and job["status"] in {"pr_open", "merged"}:
             raise ValueError("Review the existing PR on GitHub. Open or merged repairs cannot be retried.")
-        if reviewing and job["status"] not in {"closed", "interrupted"}:
-            raise ValueError("Select an interrupted or closed job from opswatch repairs")
-        if not job.get("destination"):
+        if reviewing and job["status"] not in {"closed", "interrupted", "blocked", "cancelled"}:
+            raise ValueError("Select an interrupted, closed, blocked or cancelled job from opswatch repairs")
+        if (
+            not job.get("destination")
+            or not job.get("requested_by")
+            or not isinstance(job.get("uses_mapping"), bool)
+        ):
             raise ValueError("Legacy job lacks a verified destination")
         previous = None
         closed = {}
@@ -541,12 +579,14 @@ class Repairs:
             ref = attempt["id"]
             if row["id"] > int(job["id"][3:]):
                 raise ValueError(f"Review {ref} before requesting another repair")
-            if not previous and ref != job["id"]:
-                if attempt["status"] in {"blocked", "cancelled"} and not attempt.get("pr_url"):
-                    continue
-                if attempt["status"] == "superseded":
-                    # record_pull_request copies the replacement URL onto older failures.
-                    aliases.append(attempt)
+            if attempt["status"] == "superseded":
+                # A linked failure remains part of the history after publication.
+                # Its URL is a copy of the later PR, validated below.
+                aliases.append(attempt)
+            if not previous and ref != job["id"] and not _review_link(attempt):
+                if attempt["status"] == "superseded" or (
+                    attempt["status"] in {"blocked", "cancelled"} and _unpublished_failure(attempt)
+                ):
                     continue
             if (
                 attempt["repository"] != job["repository"]
@@ -567,12 +607,7 @@ class Repairs:
                 # A delivery receipt may advance while GitHub is answering.
                 attempt.pop("notified", None)
                 closed[ref] = attempt
-            elif (
-                attempt["status"] != "interrupted"
-                or attempt.get("interrupted_phase") not in {"preparing", "coding", "validating"}
-                or attempt.get("commit_sha")
-                or attempt.get("pr_url")
-            ):
+            elif attempt["status"] != "superseded" and not _unpublished_failure(attempt):
                 raise ValueError(f"Publication cannot be ruled out for {ref}. Review the PRs on GitHub.")
         if not previous or previous["id"] != job["id"] or previous.get("retried_by"):
             raise ValueError("Cannot verify the latest repair attempt")
@@ -580,6 +615,7 @@ class Repairs:
             replacement = closed.get(str(alias.get("superseded_by")))
             if (
                 not replacement
+                or alias.get("commit_sha")
                 or alias.get("pr_url") != replacement["pr_url"]
                 or alias.get("destination") != job["destination"]
                 or alias["repository"] != job["repository"]
@@ -593,7 +629,7 @@ class Repairs:
         with self._locked_job(ref) as job:
             if self._retry_prs(job, reviewing=True) != verified_prs:
                 raise ValueError("Cannot verify the prior GitHub PRs are still closed and unmerged")
-            reason = self._execution_skip_reason(job)
+            reason = self._execution_skip_reason(job, reviewing=True)
             if reason:
                 raise ValueError(reason)
             item = self.store.incident(job["incident"])
@@ -664,7 +700,7 @@ class Repairs:
         except (OSError, ValueError, KeyError, yaml.YAMLError):
             return None
 
-    def _execution_skip_reason(self, job) -> str | None:
+    def _execution_skip_reason(self, job, *, reviewing=False) -> str | None:
         config = self._execution_config()
         if config is None:
             return "Cannot verify saved repair settings"
@@ -682,7 +718,7 @@ class Repairs:
             return "Original incident is missing or its reference was reused"
         if reason := missing_failure_evidence(current):
             return reason
-        if job.get("retry_of") or job.get("prior_pr"):
+        if not reviewing and (job.get("retry_of") or job.get("prior_pr")):
             try:
                 self._retry_prs(job)
             except ValueError as error:

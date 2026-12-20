@@ -39,12 +39,18 @@ function reviewedRetry(job: Repair, incident?: Incident) {
     !incident.repair?.available ||
     !originalEvidence(incident) ||
     job.legacy_destination ||
+    job.reviewable === false ||
     job.retried_by ||
     job.superseded_by ||
     !/^RF-\d{4,}$/.test(job.id)
   )
     return false;
   if (job.status === 'closed') return Boolean(trustedPullRequest(job));
+  if (job.status === 'blocked' || job.status === 'cancelled') {
+    // A failed reviewed retry needs fresh confirmation of every earlier PR.
+    // Only the worker can see the private publication records.
+    return job.reviewable === true && !!job.retry_of && !job.pr_url;
+  }
   return (
     job.status === 'interrupted' &&
     !job.pr_url &&
@@ -104,7 +110,7 @@ export function RepairOutcome({
           Inspect the branch and GitHub PRs first. To retry after review, run
           locally <code>opswatch retry-repair {job.id} --reviewed</code>
         </p>
-      ) : job.status === 'interrupted' &&
+      ) : (job.status === 'interrupted' || job.reviewable === false) &&
         !job.retried_by &&
         !job.superseded_by ? (
         <p className="agent-summary">

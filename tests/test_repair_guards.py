@@ -8,7 +8,7 @@ import pytest
 
 from opswatch.cli import execute, parser
 from opswatch.config import Config
-from opswatch.repairs import Repairs, RepairWorker
+from opswatch.repairs import Repairs, RepairWorker, reviewable_outcome
 from opswatch.selection import set_selection
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -976,3 +976,103 @@ async def test_interrupted_retry_retains_every_predecessor(worker, closed_chain)
     assert reviewed["retry_of"] == retry["id"]
     assert reviewed["prior_pr"] == second
     assert reads == [first, second]
+
+
+@pytest.mark.parametrize("start", ["closed", "interrupted"])
+@pytest.mark.parametrize("ending", ["blocked", "validation", "owner_cancelled", "disabled"])
+async def test_failed_reviewed_retries_allow_only_latest_owner_review(worker, monkeypatch, start, ending):
+    jobs = worker.jobs
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    reads = []
+
+    async def status(job):
+        reads.append(job["id"])
+        return "closed"
+
+    monkeypatch.setattr(worker, "_remote_pr_status", status)
+    if start == "closed":
+        jobs.update(first, "closed", pr_url="https://github.com/owner/web/pull/42")
+    else:
+        jobs.claim()
+        jobs.recover_interrupted()
+    previous = first
+    for _ in range(2):
+        retry = await worker.retry_reviewed(previous)
+        ref = retry["id"]
+        assert jobs.enqueue("OW-0001", "owner")["id"] == ref
+        assert retry["retry_of"] == previous
+        if ending == "owner_cancelled":
+            jobs.cancel(ref)
+        elif ending == "disabled":
+            worker.config.targets[0].enabled = False
+            assert jobs.claim() is None
+            worker.config.targets[0].enabled = True
+        else:
+            jobs.claim()
+            if ending == "validation":
+                jobs.update(ref, "validating")
+            jobs.update(ref, "blocked", error="Required checks failed")
+        assert jobs.get(ref)["status"] == ("blocked" if ending in {"blocked", "validation"} else "cancelled")
+        assert not reviewable_outcome(jobs.get(previous))
+        assert reviewable_outcome(jobs.get(ref))
+        with pytest.raises(ValueError, match=ref):
+            await worker.retry_reviewed(previous)
+        with pytest.raises(ValueError, match="Review the latest repair locally before retrying"):
+            jobs.enqueue("OW-0001", "owner")
+        assert jobs.enqueue_automatic() == []
+        previous = ref
+
+    latest = await worker.retry_reviewed(previous)
+    result, commands = await run_job(worker, monkeypatch, jobs.claim())
+    assert result["id"] == latest["id"] and result["status"] == "pr_open"
+    assert any("push" in command for command in commands)
+    assert reads == ([first] * 5 if start == "closed" else [])
+    assert jobs.enqueue("OW-0001", "owner")["id"] == latest["id"]
+    # Earlier blocked links can now be superseded aliases of the newly published PR.
+    jobs.update(latest["id"], "closed")
+    with pytest.raises(ValueError, match="Daily"):
+        await worker.retry_reviewed(latest["id"])
+    worker.config.repair.max_per_day = 5
+    assert (await worker.retry_reviewed(latest["id"]))["prior_pr"] == latest["id"]
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+async def test_failed_reviewed_retry_cannot_bypass_reopened_or_unverified_pr(worker, saved_pr, ending):
+    first, response, _ = saved_pr
+    await worker.reconcile_pr()
+    second = await worker.retry_reviewed(first)
+    worker.jobs.update(second["id"], ending)
+    for state in ("OPEN", "MERGED", "UNKNOWN"):
+        response["state"] = state
+        with pytest.raises(ValueError, match="closed and unmerged"):
+            await worker.retry_reviewed(second["id"])
+    assert len(worker.jobs.list()) == 2
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+@pytest.mark.parametrize("field", ["commit_sha", "pr_url", "changed_files"])
+async def test_uncertain_failure_never_permits_manual_or_automatic_queue(worker, ending, field):
+    worker.config.repair.auto_fix_cooldown_seconds = 0
+    jobs = worker.jobs
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    jobs.update(first, ending, **{field: ["file.py"] if field == "changed_files" else "uncertain"})
+    assert not reviewable_outcome(jobs.get(first))
+    with pytest.raises(ValueError, match="Publication"):
+        await worker.retry_reviewed(first)
+    with pytest.raises(ValueError, match="locally"):
+        jobs.enqueue("OW-0001", "owner")
+    assert jobs.enqueue_automatic() == []
+
+
+@pytest.mark.parametrize("ending", ["blocked", "cancelled"])
+async def test_standalone_failed_attempt_allows_manual_fix_or_reviewed_retry(worker, ending):
+    jobs = worker.jobs
+    first = jobs.enqueue("OW-0001", "owner")["id"]
+    jobs.update(first, ending)
+    second = jobs.enqueue("OW-0001", "owner")
+    assert second["id"] != first
+    jobs.update(second["id"], ending)
+    retry = await worker.retry_reviewed(second["id"])
+    assert retry["retry_of"] == second["id"]
+    assert jobs.claim()["id"] == retry["id"]

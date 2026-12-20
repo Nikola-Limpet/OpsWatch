@@ -57,7 +57,9 @@ def parser() -> argparse.ArgumentParser:
     repair.add_argument("id")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
-    retry = commands.add_parser("retry-repair", help="Retry a reviewed interruption or closed unmerged PR")
+    retry = commands.add_parser(
+        "retry-repair", help="Retry an eligible interrupted, blocked, cancelled or closed unmerged repair"
+    )
     retry.add_argument("id", metavar="RF-0001")
     retry.add_argument(
         "--reviewed",

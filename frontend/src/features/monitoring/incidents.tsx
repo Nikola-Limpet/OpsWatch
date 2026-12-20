@@ -874,6 +874,9 @@ function useRepair(
     attempts.every(
       (attempt) =>
         ['blocked', 'cancelled'].includes(attempt.status) &&
+        attempt.reviewable !== false &&
+        !attempt.legacy_destination &&
+        attempt.blocked_phase !== 'publishing' &&
         !attempt.pr_url &&
         !attempt.retried_by &&
         !attempt.superseded_by &&

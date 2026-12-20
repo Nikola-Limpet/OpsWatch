@@ -579,6 +579,31 @@ describe('repair lifecycle', () => {
     expect(screen.queryByRole('link', { name: /Review PR|View PR/ })).toBeNull();
   });
 
+  it.each(['blocked', 'cancelled'])('offers only local review after a %s reviewed retry', (status) => {
+    const data = snapshotFixture();
+    data.repairs = [
+      { ...job, retried_by: 'RF-0013', reviewable: false },
+      { id: 'RF-0013', incident: job.incident, retry_of: job.id, status, reviewable: true, updated: 21 },
+    ];
+    mount(<IncidentsPage />, data);
+    expect(screen.getByText('opswatch retry-repair RF-0013 --reviewed')).toBeVisible();
+    expect(screen.queryByText('opswatch retry-repair RF-0012 --reviewed')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+  });
+
+  it.each([
+    { ...job, status: 'cancelled', retry_of: 'RF-0003', reviewable: false },
+    { ...job, status: 'blocked', blocked_phase: 'publishing', reviewable: false },
+    { ...job, status: 'interrupted', reviewable: false },
+  ])('keeps unverified $status publication out of both retry paths', (attempt) => {
+    const data = snapshotFixture();
+    data.repairs = [attempt];
+    mount(<IncidentsPage />, data);
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start fix|Retry fix/ })).toBeNull();
+    expect(screen.getByText(/Inspect the branch and GitHub PRs/)).toBeVisible();
+  });
+
   it('counts cancellation as active and a retried interruption only as history', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();

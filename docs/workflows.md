@@ -72,8 +72,10 @@ original evidence and any existing PR. A failed validation takes priority over a
 summary. Fix the blocker before requesting another attempt. Automatic repairs suppress
 a recurring error when a changed deployment cannot be established.
 
-Only after inspection, an owner can request a new attempt locally for a verified
-pre-publication interruption or a confirmed closed, unmerged PR.
+After inspection, an owner can request a new attempt locally for a verified
+pre-publication interruption, a blocked or cancelled attempt with no publication,
+or a confirmed closed, unmerged PR. Use the newest job ID even if a previous
+reviewed retry failed validation.
 
 ```sh
 uv run opswatch retry-repair RF-0001 --reviewed

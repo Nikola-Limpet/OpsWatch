@@ -175,6 +175,25 @@ redacted application context, source references, workflow preference revision, a
 Conversations survive navigation and worker restarts. Failed or interrupted runs stay visible;
 they are not replaced with simulated answers. The engine uses the configured Hermes or Codex backend.
 
+### Investigation credentials
+
+Diagnoses and Studio jobs start with a limited environment. Codex uses its saved CLI login
+or `CODEX_API_KEY` and starts in an empty temporary directory. See the
+[Codex authentication guide](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
+Hermes uses its saved provider login or the selected provider's supported environment
+variables. For custom OpenAI-compatible endpoints it receives `OPENAI_BASE_URL` and
+`OPENAI_API_KEY`. OpsWatch rewrites its dedicated Hermes profile's `config.yaml` on
+each run. Keep your settings outside that generated file. The full list of forwarded
+variables is in [investigation_environment](src/opswatch/agent.py).
+Arbitrary environment variables, including proxy settings, are no longer inherited.
+
+Keep model credentials separate from monitoring credentials. When a variable is also
+configured for monitoring, OpsWatch leaves it out of the investigation environment.
+Environment filtering does not isolate files accessible to the same operating-system
+account. Run the worker under a dedicated account if it needs a separate trust boundary.
+
+### Sessions and reports
+
 The chat interface integrates the MIT-licensed [assistant-ui](https://github.com/assistant-ui/assistant-ui)
 React runtime and primitives. OpsWatch owns its session history and message storage. No hosted chat
 account is required. [TanStack Router](https://tanstack.com/router) handles navigation, Query manages

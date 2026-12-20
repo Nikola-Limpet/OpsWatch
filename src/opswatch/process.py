@@ -21,7 +21,7 @@ async def run(
 ) -> str:
     process = await asyncio.create_subprocess_exec(
         *argv,
-        env=env or os.environ.copy(),
+        env=env,
         cwd=cwd,
         start_new_session=True,
         stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,

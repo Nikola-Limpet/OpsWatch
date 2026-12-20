@@ -196,10 +196,7 @@ def _prompt(role, prepared, context, reports):
         + instructions
         + "Respond with verdict pass (no findings), changes_requested (1-5 concrete findings), "
         "or blocked (incomplete review). Give a concise summary and at most five short findings "
-        "with file and line references. Never claim to have run a check yourself.\n"
-        + evidence
-        + "\n"
-        + batch
+        "with file and line references. Never claim to have run a check yourself.\n" + evidence + "\n" + batch
     )
 
 

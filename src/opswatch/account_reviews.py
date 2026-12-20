@@ -178,9 +178,9 @@ def _reserve(requests, candidates, since, scope):
     reviewed = {
         (github.casefold(), number, head)
         for github, number, head in requests.db.execute(
-            "SELECT github,number,expected_head FROM pr_reviews WHERE auto_since=? "
-            "AND (status!='interrupted' OR started IS NOT NULL)",
-            (since,),
+            "SELECT github,number,coalesce(expected_head,head_sha) FROM pr_reviews "
+            "WHERE (expected_head IS NOT NULL OR head_sha IS NOT NULL) "
+            "AND (status!='interrupted' OR started IS NOT NULL)"
         )
     }
     for index, (_, github, pull) in enumerate(candidates):

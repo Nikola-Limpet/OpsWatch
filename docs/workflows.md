@@ -105,6 +105,9 @@ organizations or other users. This setting grants no additional repair permissio
 Activation records the current head of each open PR. Existing PRs need a new push to qualify.
 Drafts wait until ready. After downtime or several pushes before a review starts, the worker
 checks the latest eligible head of each still-open PR. Intermediate commits can be skipped.
+If you request a manual review before discovery reaches a PR, the worker waits for that
+request. A manual review that starts on the same commit counts toward coverage and stays
+local. A later push can still trigger a new automatic review and comment.
 
 **Mapped coverage** reviews each new PR number once. A prior manual review counts, and later
 pushes require a manual request. Running `opswatch auto-reviews on` again preserves the
@@ -131,7 +134,8 @@ the review stays in OpsWatch.
 
 Before posting, the worker checks the destination, account, open and ready state, base branch,
 both commit IDs and local authorization. If delivery is uncertain, it looks for the existing
-review before retrying. Each lookup checks up to 1,000 reviews over at most 20 seconds.
+review on the same head and base commits before retrying. Each lookup checks up to
+1,000 reviews over at most 20 seconds.
 An incomplete lookup defers publication to avoid a duplicate. **Agent reviews** shows
 pending deliveries, failed attempts and links to posted comments.
 

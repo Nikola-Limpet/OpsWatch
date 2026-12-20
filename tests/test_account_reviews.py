@@ -511,3 +511,63 @@ async def test_interrupted_review_retries_only_before_inference(account, started
         assert jobs.claim() is None
     else:
         assert jobs.claim()["expected_head"] == NEW
+
+
+async def test_manual_request_covers_matching_automatic_revision_only_once(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    manual = jobs.enqueue(repo["id"], 10)
+    await scan(jobs)
+    assert len(public(jobs)["pr_reviews"]) == 1
+    request = jobs.claim()
+    assert request["id"] == manual["id"]
+    await scan(jobs)
+    assert jobs.claim() is None
+    await jobs.execute(request)
+    await scan(jobs)
+    await deliver_one(jobs)
+    reviewer.assert_awaited_once()
+    publisher.assert_not_awaited()
+    assert jobs.claim() is None
+    assert public(jobs)["auto_reviews"]["last_scan"]["waiting"] == 0
+    set_head(repos, "d" * 40)
+    await scan(jobs)
+    assert jobs.claim()["publish"] == 1
+
+
+async def test_reactivated_account_cannot_start_withdrawn_manual_request(account, monkeypatch):
+    jobs, _, _ = account
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+    job = jobs.claim()
+
+    async def fetch(*args):
+        jobs.configure_automatic("off")
+        await enable_account(jobs, "owner", True)
+        return (BASE, NEW, 1, "release/next"), "diff --git a/cart.py b/cart.py\n-a\n+b"
+
+    monkeypatch.setattr(jobs, "_fetch_patch", fetch)
+    runner = AsyncMock()
+    monkeypatch.setattr("opswatch.reviews.run", runner)
+    await jobs.execute(job)
+    runner.assert_not_awaited()
+    row = jobs.db.execute("SELECT status,started FROM pr_reviews").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["started"] is None
+
+
+async def test_delivery_never_revives_an_older_verdict_after_snapshot_truncation(account):
+    jobs, _, _ = account
+    with jobs.db:
+        jobs.db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,comment_status,created,updated) "
+            "VALUES('web',?,'main',?,?,?,1,2)",
+            [(FIRST, 10, "changes_requested", "failed"), (FIRST.upper(), 10, "passed", None)]
+            + [(FIRST, n, "passed", None) for n in range(11, 32)],
+        )
+    entries = public(jobs)["pr_reviews"]
+    assert len(entries) == 21
+    assert entries[-1]["comment_status"] == "failed"
+    assert entries[-1]["superseded"]
+    assert not entries[0]["superseded"]

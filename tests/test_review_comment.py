@@ -26,7 +26,9 @@ BUGS = {
     "findings": ["cart.py:7 uses a default price of 1. Add a missing-price test."],
 }
 QUALITY = {"role": "quality", "verdict": "pass", "summary": "Clear tests.", "findings": []}
-MARKER = f"<!-- opswatch:pr-review:{HEAD} -->"
+MARKER = f"<!-- opswatch:pr-review:{HEAD}:{BASE_SHA} -->"
+LEGACY_MARKER = f"<!-- opswatch:pr-review:{HEAD} -->"
+OTHER_BASE_MARKER = f"<!-- opswatch:pr-review:{HEAD}:{'c' * 40} -->"
 POSTED = {
     "id": 42,
     "user": ACTOR,
@@ -276,12 +278,34 @@ async def test_lost_response_recovers_own_comment_on_later_page_without_repostin
     different_actor = dict(POSTED, user={"id": 88, "login": "owner"})
     different_commit = dict(POSTED, commit_id="b" * 40)
     first, last = history_page(), history_page(2)
-    first[:2] = [different_actor, different_commit]
+    first[:3] = [different_actor, different_commit, dict(POSTED, id=41, body=OTHER_BASE_MARKER)]
     last[-1] = dict(POSTED, html_url="https://untrusted.example")
     respond(github, ACTOR, first, last)
     assert await publish(authorized=lambda: False) == URL
     assert github.await_args.args[0][-1].endswith("&page=2")
     assert sum("--method" in call.args[0] for call in github.await_args_list) == 1
+
+
+async def test_same_head_with_different_base_gets_a_fresh_review(github):
+    previous = dict(POSTED, id=41, body=OTHER_BASE_MARKER)
+    respond(github, ACTOR, [previous], ACTOR, PULL, POSTED)
+    assert await publish() == URL
+    assert json.loads(github.await_args.kwargs["stdin"])["body"].endswith(MARKER)
+
+
+async def test_same_head_with_legacy_receipt_skips_ambiguous_delivery(github):
+    legacy = dict(POSTED, body=f"Previous review\n\n{LEGACY_MARKER}\n")
+    respond(github, ACTOR, [legacy])
+    with pytest.raises(StaleReview, match="did not record its base"):
+        await publish()
+    assert github.await_count == 2
+    assert all("--method" not in call.args[0] for call in github.await_args_list)
+
+
+async def test_different_base_cannot_confirm_a_new_post(github):
+    respond(github, ACTOR, [], ACTOR, PULL, dict(POSTED, body=OTHER_BASE_MARKER))
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        await publish()
 
 
 async def test_repeated_history_page_cannot_trigger_a_duplicate_write(github):
@@ -299,6 +323,8 @@ async def test_unrelated_comments_never_suppress_an_eligible_review(github):
         dict(POSTED, id=3, body=None, state="APPROVED"),
         dict(POSTED, id=4, body=None, user={"id": 88}),
         dict(POSTED, id=5, body=None, commit_id="b" * 40),
+        dict(POSTED, id=6, body=LEGACY_MARKER, user={"id": 88}),
+        dict(POSTED, id=7, body=LEGACY_MARKER, commit_id="d" * 40),
     ]
     respond(github, ACTOR, existing, ACTOR, PULL, POSTED)
     assert await publish() == URL

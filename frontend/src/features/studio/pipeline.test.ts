@@ -153,6 +153,19 @@ describe("workflow pipeline", () => {
     },
   );
 
+  it("keeps only delivery work when newer review attempts are outside the snapshot", () => {
+    const result = run({
+      pr_reviews: [
+        review(1, { superseded: true, comment_status: "pending" }),
+        review(2, { superseded: true, comment_status: "failed" }),
+        review(3, { superseded: true, comment_status: "posted" }),
+        review(4, { superseded: true, status: "reviewing" }),
+      ],
+    });
+    expect(result.running.review).toBe(1);
+    expect(result.tasks).toMatchObject([{ id: "PR-0002", state: "GitHub comment failed" }]);
+  });
+
   it("requires a manual check instead of suggesting a merge for a partially reviewed fix", () => {
     const partial = review(1, { status: "partial", coverage_limited: true });
     const result = run({

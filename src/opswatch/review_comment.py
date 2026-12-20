@@ -36,8 +36,8 @@ def _line(text: str) -> str:
     return "`" + "".join(c for c in plain if c.isprintable()) + "`"
 
 
-def _marker(head: str) -> str:
-    return f"<!-- opswatch:pr-review:{head} -->"
+def _marker(head: str, base_sha: str) -> str:
+    return f"<!-- opswatch:pr-review:{head}:{base_sha} -->"
 
 
 def _checked_review(record: dict) -> Review:
@@ -50,7 +50,7 @@ def _checked_review(record: dict) -> Review:
     return result
 
 
-def _body(head: str, reviews: list[dict]) -> str:
+def _body(head: str, reviews: list[dict], *, base_sha: str) -> str:
     by_role = {r["role"]: r for r in reviews if isinstance(r, dict) and isinstance(r.get("role"), str)}
     if len(reviews) != len(_LABELS) or by_role.keys() != _LABELS.keys():
         raise ValueError("Both agent verdicts are required")
@@ -77,7 +77,7 @@ def _body(head: str, reviews: list[dict]) -> str:
         if result.findings:
             lines.append("")
             lines.extend(f"- {_line(item)}" for item in result.findings)
-    return "\n".join([*lines, "", _marker(head)])
+    return "\n".join([*lines, "", _marker(head, base_sha)])
 
 
 async def _api(env, path, payload=None):
@@ -110,7 +110,7 @@ def _required_id(record) -> int:
     return record["id"]
 
 
-def _published_id(review, actor_id, head):
+def _published_id(review, actor_id, head, base_sha):
     identity = _required_id(review)
     state = review.get("state")
     # A missing field is safe only if another field rules out our receipt.
@@ -126,10 +126,13 @@ def _published_id(review, actor_id, head):
     body = review.get("body")
     if state != "COMMENTED" or not isinstance(body, str):
         raise RuntimeError("Incomplete GitHub review receipt")
-    return identity if body.rstrip().endswith(_marker(head)) else None
+    body = body.rstrip()
+    if body.endswith(f"<!-- opswatch:pr-review:{head} -->"):
+        raise StaleReview("An earlier review on this head did not record its base")
+    return identity if body.endswith(_marker(head, base_sha)) else None
 
 
-async def _existing(env, endpoint, actor_id, head):
+async def _existing(env, endpoint, actor_id, head, base_sha):
     # Recover the receipt after a lost POST response before attempting any new write.
     last_ids = set()
     for page in range(1, _MAX_HISTORY_PAGES + 1):
@@ -137,7 +140,7 @@ async def _existing(env, endpoint, actor_id, head):
         if not isinstance(reviews, list) or len(reviews) > _PAGE_SIZE:
             raise RuntimeError("Invalid GitHub review list")
         for review in reviews:
-            if identity := _published_id(review, actor_id, head):
+            if identity := _published_id(review, actor_id, head, base_sha):
                 return identity
         if len(reviews) < _PAGE_SIZE:
             return None
@@ -189,14 +192,14 @@ async def publish_review(
         or not re.fullmatch("[a-f0-9]{40}", base_sha)
     ):
         raise StaleReview("Invalid GitHub review destination")
-    body = _body(head, reviews)
+    body = _body(head, reviews, base_sha=base_sha)
     env = _github_environment(repair_environment())
     actor_id = await _actor_id(env, account)
     pull = f"repos/{github}/pulls/{number}"
     endpoint = f"{pull}/reviews"
     try:
         async with asyncio.timeout(_HISTORY_TIMEOUT):
-            identity = await _existing(env, endpoint, actor_id, head)
+            identity = await _existing(env, endpoint, actor_id, head, base_sha)
     except TimeoutError:
         raise RuntimeError("GitHub review history timed out") from None
     if not identity:
@@ -207,7 +210,7 @@ async def publish_review(
         if authorized() is not True:
             raise StaleReview("GitHub review publication is no longer authorized")
         posted = await _api(env, endpoint, {"commit_id": head, "event": "COMMENT", "body": body})
-        identity = _published_id(posted, actor_id, head)
+        identity = _published_id(posted, actor_id, head, base_sha)
         if not identity:
             raise RuntimeError("GitHub did not confirm the review")
     return f"https://github.com/{github}/pull/{number}#pullrequestreview-{identity}"

@@ -53,6 +53,7 @@ def _public(row):
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
             "status": row["status"],
+            "superseded": "latest_id" in row.keys() and row["id"] != row["latest_id"],
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
@@ -95,7 +96,8 @@ def review_snapshot(config, db):
                  SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
                  FROM json_each(?)
                ), visible AS (
-                 SELECT coalesce(m.repository,r.github) AS mapped_repository,r.*
+                 SELECT coalesce(m.repository,r.github) AS mapped_repository,r.*,
+                   max(r.id) OVER (PARTITION BY r.github COLLATE NOCASE, r.number) AS latest_id
                  FROM pr_reviews r LEFT JOIN mapped m
                  ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                      (m.repository=r.repository AND m.base=r.base))
@@ -214,7 +216,8 @@ class PullRequests:
         return (
             self.db.execute(
                 "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-                "AND (? IS NULL OR (expected_head=? AND (status!='interrupted' OR started IS NOT NULL))) "
+                "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
+                "AND (status!='interrupted' OR started IS NOT NULL))) "
                 "LIMIT 1",
                 (github, number, head, head),
             ).fetchone()
@@ -232,10 +235,13 @@ class PullRequests:
                 "WHERE repository=? AND github=? COLLATE NOCASE AND number=? AND base!=? AND status='queued'",
                 (time.time(), repository, github, number, base),
             )
+        # Account manual requests accept any base and only learn their
+        # commit when the worker reads the PR. Keep their results local.
         existing = self.db.execute(
             "SELECT * FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-            "AND (?='' OR base=?) AND status IN ('queued','reviewing') ORDER BY id DESC LIMIT 1",
-            (github, number, base, base),
+            "AND (?='' OR base=? OR (base='' AND repository=?)) "
+            "AND status IN ('queued','reviewing') ORDER BY id DESC LIMIT 1",
+            (github, number, base, base, repository),
         ).fetchone()
         if not existing:
             return False, None
@@ -322,10 +328,13 @@ class PullRequests:
                 >= limit
             ):
                 raise DailyLimitReached("Waiting for a review slot.")
-            db.execute(
-                "UPDATE pr_reviews SET head_sha=?,base_sha=?,started=? WHERE id=?",
+            claimed = db.execute(
+                "UPDATE pr_reviews SET head_sha=?,base_sha=?,started=? "
+                "WHERE id=? AND status='reviewing' AND started IS NULL",
                 (revision[1], revision[0], now, identity),
-            )
+            ).rowcount
+            if not claimed:
+                raise ValueError("This review request is no longer active.")
 
     async def _revision(self, job, args, env):
         self._check_request(job)

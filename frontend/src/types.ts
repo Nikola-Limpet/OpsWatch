@@ -77,6 +77,7 @@ export interface CodeReview {
 export interface PullRequestReview {
   id: string;
   automatic?: boolean;
+  superseded?: boolean;
   coverage_limited?: boolean;
   comment_status?: 'pending' | 'posted' | 'failed' | 'skipped' | null;
   comment_url?: string | null;

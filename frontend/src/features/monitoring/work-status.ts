@@ -157,7 +157,8 @@ export function reviewWork(data: Snapshot) {
   return reviews.map((job) => {
     const key = prKey(job.pr_url);
     const linked = key ? linkedRepairs.get(key) : undefined;
-    const current = !!key && latest.get(key) === job;
+    // A retained delivery can outlive the newer verdict in a limited snapshot.
+    const current = !job.superseded && !!key && latest.get(key) === job;
     // A newer verdict supersedes findings, but each GitHub delivery has
     // its own lifecycle, even after the PR is closed or merged.
     const open = current && (!linked || linked.status === 'pr_open');

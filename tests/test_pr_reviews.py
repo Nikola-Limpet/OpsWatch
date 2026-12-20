@@ -249,7 +249,7 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
         return
     assert result["status"] == ("partial" if verdict == "pass" else "changes_requested")
     assert result["comment_status"] == "pending"
-    comment = _body(HEAD, result["reviews"])
+    comment = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
     assert "Partial review" in comment
     assert "sensitive-input" not in comment
     assert "sensitiveoutput" not in comment

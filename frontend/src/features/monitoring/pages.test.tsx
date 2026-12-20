@@ -1000,6 +1000,27 @@ describe('Local code reviews', () => {
     },
   );
 
+  it('keeps a failed delivery separate when the newer verdict has aged out', async () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [
+      {
+        ...request,
+        automatic: true,
+        superseded: true,
+        status: 'changes_requested',
+        comment_status: 'failed',
+        reviews: [finding],
+      },
+    ];
+    mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    await choose(filter, 'Needs attention');
+    expect(screen.getByText('GitHub comment failed')).toBeVisible();
+    expect(screen.queryByText('Missing empty-list guard.')).toBeNull();
+    await choose(filter, 'Earlier reviews');
+    expect(screen.getByText('Missing empty-list guard.')).toBeVisible();
+  });
+
   it('shows failed deliveries for each attempt even if a newer review is pending', async () => {
     const data = snapshotFixture();
     data.auto_reviews = { ...automatic, account: 'example', post_comments: true };

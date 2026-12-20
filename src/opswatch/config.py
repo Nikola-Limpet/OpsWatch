@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
@@ -187,6 +188,8 @@ class Target(Model):
 class Config(Model):
     _source_path: Path | None = PrivateAttr(default=None)
     _selection_revision: tuple[int, int] | None = PrivateAttr(default=None)
+    _loaded_monitor_settings: str | None = PrivateAttr(default=None)
+    _monitor_restart_required: bool = PrivateAttr(default=False)
     timezone: str = "Asia/Phnom_Penh"
     data_dir: str = "data"
     concurrency: int = Field(4, ge=1, le=20)
@@ -204,9 +207,19 @@ class Config(Model):
     vercel_accounts: list[Account] = Field(default_factory=lambda: [Account(name="default")])
     targets: list[Target] = Field(default_factory=list)
 
+    def monitor_settings(self) -> str:
+        """Compare startup-only settings in memory, before resolving relative paths."""
+        raw = self.model_dump_json(
+            exclude={"targets": {"__all__": {"enabled", "project_group"}}, "repair": True}
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()
+
     @model_validator(mode="after")
     def validate_references(self):
-        ZoneInfo(self.timezone)
+        try:
+            ZoneInfo(self.timezone)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("Unknown timezone") from error
         ids = [t.id for t in self.targets]
         if len(ids) != len(set(ids)):
             raise ValueError("target IDs must be unique")
@@ -246,6 +259,7 @@ def load_config(path: str | Path) -> Config:
     load_dotenv(path.parent / ".env", override=False)
     stat = path.stat()
     config = Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    config._loaded_monitor_settings = config.monitor_settings()
     config._source_path = path
     config._selection_revision = (stat.st_mtime_ns, stat.st_size)
     data = Path(config.data_dir).expanduser()

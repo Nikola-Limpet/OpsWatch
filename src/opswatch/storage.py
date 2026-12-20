@@ -167,6 +167,7 @@ class Store:
         now: float | None = None,
         *,
         quiet_candidate: sqlite3.Row | None = None,
+        include_escalation: bool = False,
     ) -> dict | None:
         now = time.time() if now is None else now
         item.title = sanitize(item.title)
@@ -186,7 +187,22 @@ class Store:
                 return None
             evidence = _event_evidence(item, row)
             notification = self._apply_sample(item, config, row, evidence, now)
-            return self._finish_sample(item, config, notification, now)
+            result = self._finish_sample(item, config, notification, now)
+            if (
+                notification
+                and item.healthy is False
+                and notification["severity"] == "critical"
+                and (not row or row["severity"] != "critical")
+            ):
+                # A queued warning can already cover the Telegram alert. Diagnosis
+                # still sees the first escalation, without queuing another message.
+                first = self.db.execute(
+                    "INSERT OR IGNORE INTO state VALUES (?,?)",
+                    ("first_critical:" + notification["ref"], json.dumps(now)),
+                ).rowcount
+                if first and row and include_escalation:
+                    return {**notification, "first_escalation": True}
+            return result
 
     def _save_check(self, item: Observation, evidence: str, now: float) -> tuple[int, int]:
         previous = self.db.execute(
@@ -372,6 +388,11 @@ class Store:
                 """DELETE FROM checks WHERE checked<? AND healthy=1
                 AND kind IN ('application error','security')
                 AND json_extract(evidence,'$.recovery.quiet_seconds') IS NOT NULL""",
+                (cutoff,),
+            )
+            self.db.execute(
+                "DELETE FROM state WHERE name IN (SELECT printf('first_critical:OW-%04d',id) "
+                "FROM incidents WHERE status='resolved' AND updated<?)",
                 (cutoff,),
             )
             self.db.execute("DELETE FROM incidents WHERE status='resolved' AND updated<?", (cutoff,))

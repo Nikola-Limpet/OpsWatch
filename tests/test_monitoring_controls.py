@@ -82,6 +82,47 @@ async def set_enabled(client, route, enabled):
     return await client.post(route, json={"enabled": enabled}, headers=await headers(client))
 
 
+async def test_saved_monitor_changes_flag_restart_only_for_settings_that_cannot_reload(
+    workspace, monkeypatch
+):
+    from opswatch.dashboard import snapshot
+    from opswatch.health import health_report
+
+    path, config, store = workspace
+    original = yaml.safe_load(path.read_text())
+    replacement = yaml.safe_load(path.read_text())
+    replacement["targets"][-1]["url"] = "https://new.example.com"
+    replacement["targets"].append(
+        {"id": "extra", "name": "Extra", "kind": "http", "url": "https://extra.example"}
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+
+        async def pulse(loaded):
+            service = Service(loaded, store, client)
+
+            async def once():
+                from opswatch.selection import refresh_selection
+
+                refresh_selection(loaded)
+                service.stopped.set()
+
+            monkeypatch.setattr(service, "cycle", once)
+            monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *args: None)
+            await service.run()
+
+        set_selection(config, "services", "web", False)
+        await pulse(config)
+        assert not snapshot(load_config(path))["monitor"].get("restart_required")
+        path.write_text(yaml.safe_dump(replacement))
+        await pulse(config)
+        saved = load_config(path)
+        assert config.targets[-1].url == original["targets"][-1]["url"]
+        assert snapshot(saved)["monitor"]["restart_required"]
+        assert {"check": "monitor_settings", "status": "restart_required"} in health_report(saved)["problems"]
+        await pulse(saved)
+        assert not snapshot(saved)["monitor"].get("restart_required")
+
+
 async def test_single_service_setting_persists_and_disabled_service_stays_visible(workspace):
     path, config, store = workspace
     original = yaml.safe_load(path.read_text())

@@ -41,6 +41,19 @@ def test_no_database_or_enabled_targets_does_not_create_a_workspace(tmp_path):
     assert not Path(config.data_dir).exists()
 
 
+def test_unreachable_telegram_setup_is_an_independent_health_problem(workspace):
+    config, store = workspace
+    store.set("telegram_unavailable", True)
+    assert health_report(config)["status"] == "ok"
+    config.telegram.enabled = True
+    assert health_report(config)["problems"] == [{"check": "telegram", "status": "unavailable"}]
+    config.telegram.mode = "hermes"
+    assert health_report(config)["status"] == "ok"
+    config.telegram.mode = "standalone"
+    store.set("telegram_unavailable", False)
+    assert health_report(config)["status"] == "ok"
+
+
 def test_monitor_health_is_read_only_and_independent_of_application_outages(workspace):
     config, store = workspace
     config.targets.append(Target(id="off", name="Off", enabled=False, kind="logfile", log_path="x"))
@@ -54,6 +67,40 @@ def test_monitor_health_is_read_only_and_independent_of_application_outages(work
         "problems": [],
     }
     assert list(store.db.iterdump()) == before
+
+
+@pytest.mark.parametrize(
+    "age,status,expected",
+    [
+        (None, "queued", "missing"),
+        (75, "running", "stale"),
+        (-15, "queued", "stale"),
+        (75, "succeeded", None),
+        (2, "running", None),
+        (2, "queued", None),
+    ],
+)
+def test_health_reports_unattended_studio_work_without_reading_prompts(workspace, age, status, expected):
+    config, store = workspace
+    if age is not None:
+        store.set("studio_heartbeat", time.time() - age)
+    with store.db:
+        store.db.execute("CREATE TABLE studio_jobs(status TEXT, document TEXT)")
+        # A budget wait is healthy while the worker is still polling.
+        store.db.execute(
+            "INSERT INTO studio_jobs VALUES (?,?)",
+            (status, json.dumps({"wait_reason": "hourly_limit", "private": "private prompt"})),
+        )
+        store.db.execute("INSERT INTO studio_jobs VALUES ('failed','{}')")
+    before = list(store.db.iterdump())
+    report = health_report(config)
+    assert list(store.db.iterdump()) == before
+    assert "private prompt" not in json.dumps(report)
+    if expected:
+        assert report["status"] == "attention"
+        assert report["problems"] == [{"check": "studio_heartbeat", "status": expected, "count": 1}]
+    else:
+        assert report["status"] == "ok"
 
 
 @pytest.mark.parametrize("age,expected", [(0, "running"), (180, "running"), (181, "stale"), (-1, "stale")])

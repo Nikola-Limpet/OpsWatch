@@ -244,7 +244,7 @@ async def _commit_patch(command, tree: Path, base: str, branch: str, staged: str
 
 
 class DailyLimitReached(ValueError):
-    """The rolling limit was reached while reserving a repair job."""
+    """The rolling limit was reached while reserving a repair or review job."""
 
 
 def _same_incident(original: dict, current: dict | None) -> bool:
@@ -1259,6 +1259,7 @@ class RepairWorker:
         return True
 
     async def serve(self):
+        from .auto_reviews import discovery
         from .reviews import PullRequests
         from .telegram import Telegram
 
@@ -1277,7 +1278,7 @@ class RepairWorker:
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(sig, stopped.set)
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient() as client, discovery(requests):
                 bot = (
                     Telegram(self.config, self.store, client, Agent(self.config, self.store))
                     if self.config.telegram.enabled

@@ -97,7 +97,7 @@ def validate_snapshot(snapshot):
         items = snapshot.get(key, [])
         if not isinstance(items, list) or len(items) > 5000 or any(not isinstance(i, dict) for i in items):
             raise ValueError("Invalid snapshot collection")
-    for key in ("monitor", "summary", "automation"):
+    for key in ("monitor", "summary", "automation", "auto_reviews"):
         if key in snapshot and not isinstance(snapshot[key], dict):
             raise ValueError("Invalid snapshot details")
     for service in snapshot.get("services", []):

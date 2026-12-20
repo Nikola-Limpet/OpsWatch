@@ -2,14 +2,18 @@
 
 import asyncio
 import json
+import time
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
+from opswatch.auto_reviews import discovery, scan
+from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs
-from opswatch.reviews import PullRequests, review_snapshot
+from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
 
@@ -293,3 +297,253 @@ def test_snapshot_respects_mapping_history_and_preserves_active_jobs(workspace):
     assert len(rows) == 21
     assert rows[-1]["id"] == first["id"]
     assert rows[0]["number"] == 24
+
+
+@pytest.fixture
+def discover(monkeypatch):
+    client = AsyncMock(return_value=[])
+    monkeypatch.setattr("opswatch.auto_reviews.open_pulls", client)
+    return client
+
+
+async def test_scans_are_opt_in_and_keep_the_offline_cutoff_on_restart(workspace, discover, capsys):
+    config, store, jobs = workspace
+    await scan(jobs)
+    discover.assert_not_awaited()
+    await execute(parser().parse_args(["auto-reviews", "on"]), config, store)
+    since = json.loads(capsys.readouterr().out)["enabled_since"]
+    assert since > 0
+    discover.side_effect = OSError("private provider output")
+    await scan(jobs)
+    status = jobs.configure_automatic("status")
+    assert status["last_scan"]["failed"] == 1
+    assert "private" not in str(status)
+    discover.side_effect = None
+    discover.return_value = [(since + 30, 17)]
+    with closing(Store(config.data_dir)) as reopened:
+        restarted = PullRequests(config, reopened)
+        assert restarted.configure_automatic("on")["enabled_since"] == since
+        await scan(restarted)
+        await scan(restarted)
+    discover.assert_awaited_with(config.repair.repositories[0], since)
+    data = review_snapshot(config, store.db)
+    assert data["auto_reviews"]["last_scan"]["checked"] == 1
+    assert data["auto_reviews"]["last_scan"]["failed"] == 0
+    assert len(data["pr_reviews"]) == 1
+    assert data["pr_reviews"][0]["automatic"] is True
+    assert jobs.claim()["number"] == 17
+    assert jobs.claim() is None
+
+
+async def test_automatic_review_uses_both_reviewers_once_but_allows_manual_rerun(
+    workspace, commands, discover
+):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 17)]
+    commands.metadata["isDraft"] = False
+    await scan(jobs)
+    assert jobs.enqueue("web", 17)["automatic"] is True
+    await jobs.execute(jobs.claim())
+    await scan(jobs)
+    assert jobs.claim() is None
+    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    assert result["status"] == "passed"
+    assert {review["role"] for review in result["reviews"]} == {"bugs", "quality"}
+    assert len(commands.prompts) == 2
+    manual = jobs.enqueue("web", 17)
+    assert manual["automatic"] is False
+    assert manual["id"] != result["id"]
+
+
+async def test_completed_manual_review_counts_across_aliases(workspace, commands, discover):
+    config, _, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    await run_review(workspace)
+    config.repair.repositories[0].github = "Owner/WEB"
+    discover.return_value = [(since + 1, 17)]
+    await scan(jobs)
+    assert jobs.claim() is None
+
+
+async def test_budget_overflow_is_rediscovered_oldest_first(workspace, discover):
+    config, store, jobs = workspace
+    config.repair.max_reviews_per_day = 1
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 2, 19), (since + 1, 18)]
+    await scan(jobs)
+    assert jobs.claim()["number"] == 18
+    assert jobs.configure_automatic("status")["last_scan"]["limit_reached"] is True
+    with pytest.raises(ValueError, match="Daily PR review limit"):
+        jobs.enqueue("web", 17)
+    with store.db:
+        store.db.execute("UPDATE pr_reviews SET created=created-86401,status='passed'")
+    await scan(jobs)
+    assert jobs.claim()["number"] == 19
+    assert jobs.claim() is None
+
+
+async def test_repository_failure_does_not_block_other_mappings(workspace, discover, caplog):
+    config, _, jobs = workspace
+    config.targets[1].enabled = True
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.side_effect = [RuntimeError("private command output"), [(since + 1, 23)]]
+    await scan(jobs)
+    assert jobs.claim()["repository"] == "disabled"
+    status = jobs.configure_automatic("status")["last_scan"]
+    assert status["queued"] == 1
+    assert status["failed"] == 1
+    assert "private command output" not in caplog.text
+
+
+@pytest.mark.parametrize("disable", ["mapping", "automatic"])
+async def test_disable_during_discovery_prevents_queueing(workspace, discover, disable):
+    config, _, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+
+    async def delayed_response(*args):
+        if disable == "mapping":
+            config.targets[0].enabled = False
+        else:
+            jobs.configure_automatic("off")
+        return [(since + 10, 17)]
+
+    discover.side_effect = delayed_response
+    await scan(jobs)
+    assert jobs.claim() is None
+
+
+async def test_disabling_discovery_preserves_explicit_requests(workspace, discover):
+    _, _, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 18)]
+    await scan(jobs)
+    jobs.enqueue("web", 17)
+    status = jobs.configure_automatic("off")
+    assert status["enabled"] is False
+    assert status["last_scan"] is None
+    assert jobs.claim()["number"] == 17
+    assert jobs.claim() is None
+
+
+async def test_recheck_draft_status_before_inference(workspace, commands, discover):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 2, 17)]
+    commands.metadata["isDraft"] = True
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    assert not commands.prompts
+    assert review_snapshot(config, store.db)["pr_reviews"][0]["status"] == "queued"
+    with store.db:
+        store.db.execute("UPDATE pr_reviews SET updated=0")
+    commands.metadata["isDraft"] = False
+    await jobs.execute(jobs.claim())
+    assert review_snapshot(config, store.db)["pr_reviews"][0]["status"] == "passed"
+
+
+async def test_crash_recovery_only_requeues_before_reviewers_start(workspace, discover):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 17)]
+    await scan(jobs)
+    job = jobs.claim()
+    restarted = PullRequests(config, store)
+    restarted.recover_interrupted()
+    assert restarted.claim()["id"] == job["id"]
+    with store.db:
+        store.db.execute("UPDATE pr_reviews SET head_sha=?", (HEAD,))
+    restarted.recover_interrupted()
+    await scan(restarted)
+    assert restarted.claim() is None
+    assert review_snapshot(config, store.db)["pr_reviews"][0]["status"] == "interrupted"
+
+
+async def test_shutdown_during_diff_fetch_preserves_automatic_request(workspace, discover, monkeypatch):
+    _, _, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 17)]
+    await scan(jobs)
+    job = jobs.claim()
+    monkeypatch.setattr("opswatch.reviews.run", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await jobs.execute(job)
+    assert jobs.claim()["id"] == job["id"]
+
+
+async def test_failed_final_verification_does_not_repeat_inference(
+    workspace, commands, discover, monkeypatch
+):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 17)]
+    commands.metadata["isDraft"] = False
+
+    async def lose_connection(argv, **kwargs):
+        if argv[0] == "gh" and commands.prompts:
+            raise RuntimeError("private provider output")
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", lose_connection)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    await scan(jobs)
+    assert len(commands.prompts) == 2
+    assert jobs.claim() is None
+    result = review_snapshot(config, store.db)["pr_reviews"][0]
+    assert result["status"] == "blocked"
+    assert "private" not in str(result)
+
+
+async def test_network_failure_before_inference_retries_without_another_budget_slot(
+    workspace, commands, discover, monkeypatch
+):
+    config, store, jobs = workspace
+    since = jobs.configure_automatic("on")["enabled_since"]
+    discover.return_value = [(since + 1, 17)]
+    await scan(jobs)
+    with monkeypatch.context() as patch:
+        patch.setattr("opswatch.reviews.run", AsyncMock(side_effect=TimeoutError("private")))
+        await jobs.execute(jobs.claim())
+    assert jobs.claim() is None
+    assert not commands.prompts
+    with store.db:
+        store.db.execute("UPDATE pr_reviews SET updated=?", (time.time() - SCAN_INTERVAL - 1,))
+    commands.metadata["isDraft"] = False
+    await jobs.execute(jobs.claim())
+    rows = review_snapshot(config, store.db)["pr_reviews"]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "passed"
+    assert len(commands.prompts) == 2
+
+
+async def test_discovery_cancels_pending_github_read_on_shutdown(workspace, discover):
+    _, _, jobs = workspace
+    jobs.configure_automatic("on")
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def hang(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    discover.side_effect = hang
+    async with discovery(jobs):
+        async with asyncio.timeout(3):
+            await started.wait()
+    assert stopped.is_set()
+    assert jobs.claim() is None
+
+
+def test_existing_review_queue_migrates_without_losing_manual_jobs(workspace):
+    config, store, jobs = workspace
+    before = jobs.enqueue("web", 17)
+    with store.db:
+        store.db.execute("ALTER TABLE pr_reviews DROP COLUMN auto_since")
+    assert review_snapshot(config, store.db)["pr_reviews"] == [before]
+    after = PullRequests(config, store).claim()
+    assert after["id"] == before["id"]
+    assert after["auto_since"] is None

@@ -72,6 +72,33 @@ def test_studio_commands_are_bounded_actions_not_arbitrary_worker_instructions(w
     assert not worker.valid_command(command("studio", "other", valid["payload"]))
 
 
+async def test_automatic_scan_and_job_are_visible_after_bridge_sync(workspace, monkeypatch):
+    from test_cloud_store import MemoryRelay
+
+    from opswatch.auto_reviews import scan
+    from opswatch.cloud_relay import application
+    from opswatch.reviews import PullRequests
+
+    _, config, store = workspace
+    requests = PullRequests(config, store)
+    requests.configure_automatic("on")
+
+    async def ready(repo, since):
+        return [(since + 1, 17)]
+
+    monkeypatch.setattr("opswatch.auto_reviews.open_pulls", ready)
+    await scan(requests)
+    app = application(MemoryRelay(), "bridge-secret-test", "csrf-secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        assert await bridge(config, store, client).sync_once()
+        data = (await client.get("/api/snapshot")).json()
+        assert data["auto_reviews"]["enabled"] is True
+        assert data["auto_reviews"]["last_scan"]["queued"] == 1
+        assert data["pr_reviews"][0]["automatic"] is True
+
+
 async def test_review_request_round_trip_validates_and_publishes_the_local_job_once(workspace):
     from test_cloud_store import MemoryRelay
 

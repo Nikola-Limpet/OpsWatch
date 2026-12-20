@@ -19,6 +19,7 @@ This is my personal side project. The source is public so others can explore and
 - Uses Hermes or Codex to help investigate incidents. Deterministic monitoring keeps working without an LLM.
 - Runs code repair attempts in isolated Git worktrees, validates changes, and prepares draft pull requests for review.
 - Runs independent bug and code quality reviews before opening a draft PR.
+- Can automatically review new GitHub PRs while the local repair worker is online.
 - Reviews open GitHub PRs on request and keeps the findings in Agent work.
 - Keeps persistent application-aware agent conversations, saved engineering reports, and a reviewable problem stack.
 - Saves explicit engineering preferences and feedback for later investigator, report, and improvement runs.
@@ -188,6 +189,12 @@ Use **Agent work → Review a pull request** to review an existing open PR. Choo
 mapped to an enabled service and enter the PR number. This action reads the diff and saves
 findings without checking out the PR, running its code or posting to GitHub. See the
 [review workflow](docs/workflows.md#review-code-on-this-machine) for limits and revision checks.
+
+To review new PRs automatically, run `uv run opswatch auto-reviews on` on the worker machine.
+Every two minutes, the worker checks enabled repository mappings for open PRs created
+since activation. Drafts wait until ready. Results appear in **Agent work**. Use
+`uv run opswatch auto-reviews status` to check the latest scan or
+`uv run opswatch auto-reviews off` to stop discovery. This setting persists in local SQLite.
 
 To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
 with the reference from `opswatch repairs`. A queued job stops immediately. For an active

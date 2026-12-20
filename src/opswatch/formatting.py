@@ -204,6 +204,24 @@ def incident_message(item: dict, config: Config) -> str:
     )
 
 
+def _target_status(rows: list[dict], now: float, interval: int, live: bool) -> str:
+    if not rows:
+        return "WAITING"
+    fresh = [r for r in rows if recent_sample(r["checked"], now, interval)]
+    if not live or not fresh:
+        return "STALE"
+    if any(r["healthy"] == 0 for r in fresh) or any(
+        r["healthy"] == 0 and r["kind"] in {"application error", "security"} for r in rows
+    ):
+        return "ATTENTION"
+    scheduled = [r for r in rows if periodic(r)]
+    if not scheduled or any(not recent_sample(r["checked"], now, interval) for r in scheduled):
+        return "STALE"
+    if any(r["healthy"] is None for r in scheduled):
+        return "UNKNOWN"
+    return "OK"
+
+
 def status_message(
     checks: list[dict], config: Config, heartbeat: float | None = None, *, one_shot: bool = False
 ) -> str:
@@ -217,22 +235,7 @@ def status_message(
     enabled = [t for t in config.targets if t.enabled]
     for target in enabled:
         rows = groups.get(target.id, [])
-        fresh = [r for r in rows if recent_sample(r["checked"], now, target.interval_seconds)]
-        scheduled = [r for r in rows if periodic(r)]
-        if not fresh or (not one_shot and monitor != "running"):
-            state = "STALE" if rows else "WAITING"
-        elif any(r["healthy"] == 0 for r in fresh) or any(
-            r["healthy"] == 0 and r["kind"] in {"application error", "security"} for r in rows
-        ):
-            state = "ATTENTION"
-        elif not scheduled or any(
-            not recent_sample(r["checked"], now, target.interval_seconds) for r in scheduled
-        ):
-            state = "STALE"
-        elif any(r["healthy"] is None for r in scheduled):
-            state = "UNKNOWN"
-        else:
-            state = "OK"
+        state = _target_status(rows, now, target.interval_seconds, one_shot or monitor == "running")
         lines.append(f"<b>{state}</b> · {html.escape(target.name)}")
     if not enabled:
         lines.append("No enabled targets. Run opswatch discover.")

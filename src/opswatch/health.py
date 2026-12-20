@@ -48,7 +48,7 @@ def _coverage_keys(target: Target):
             yield "http-logs"
 
 
-def health_report(config: Config) -> dict:
+def _read_health_data(config: Config) -> tuple[dict, dict, int]:
     """Read only heartbeat timestamps, monitoring results and delivery counts."""
     database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
     state, checks = {}, {}
@@ -75,14 +75,11 @@ def health_report(config: Config) -> dict:
                     (time.time() - MONITOR_TIMEOUT,),
                 ).fetchone()[0]
 
-    now = time.time()
-    monitor = monitor_status(state.get("heartbeat"), now)
+    return state, checks, delivery_problems
+
+
+def _coverage_problems(targets: list[Target], checks: dict, now: float) -> list[dict]:
     problems = []
-    targets = [t for t in config.targets if t.enabled]
-    if monitor != "running":
-        problems.append({"check": "monitor", "status": monitor})
-    if not targets:
-        problems.append({"check": "targets", "status": "none_enabled"})
     for target in targets:
         for key in _coverage_keys(target):
             healthy, checked = checks.get((target.id, key), (None, None))
@@ -95,6 +92,20 @@ def health_report(config: Config) -> dict:
             else:
                 continue
             problems.append({"target": target.id, "check": key, "status": status})
+    return problems
+
+
+def health_report(config: Config) -> dict:
+    state, checks, delivery_problems = _read_health_data(config)
+    now = time.time()
+    monitor = monitor_status(state.get("heartbeat"), now)
+    problems = []
+    targets = [t for t in config.targets if t.enabled]
+    if monitor != "running":
+        problems.append({"check": "monitor", "status": monitor})
+    if not targets:
+        problems.append({"check": "targets", "status": "none_enabled"})
+    problems.extend(_coverage_problems(targets, checks, now))
     for key, enabled, limit in (
         ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
         ("last_external_heartbeat", config.heartbeat_url_env, MONITOR_TIMEOUT),

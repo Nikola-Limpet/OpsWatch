@@ -369,6 +369,20 @@ def demo():
         store.close()
 
 
+def health_command(args) -> int:
+    from .health import health_report, health_text
+
+    try:
+        report = health_report(load_config(args.config))
+    except (OSError, ValueError, KeyError, sqlite3.Error, yaml.YAMLError):
+        # These errors may contain configuration values or database paths.
+        message = "Could not read the configuration or monitor database."
+        print(json.dumps({"status": "unavailable", "error": message}) if args.json else message)
+        return 2
+    print(json.dumps(report) if args.json else health_text(report))
+    return 0 if report["status"] == "ok" else 1
+
+
 def main():
     args = parser().parse_args()
     os.umask(0o077)
@@ -379,17 +393,7 @@ def main():
         demo()
         return
     if args.command == "health":
-        from .health import health_report, health_text
-
-        try:
-            report = health_report(load_config(args.config))
-        except (OSError, ValueError, KeyError, sqlite3.Error, yaml.YAMLError):
-            # These errors may contain configuration values or database paths.
-            message = "Could not read the configuration or monitor database."
-            print(json.dumps({"status": "unavailable", "error": message}) if args.json else message)
-            raise SystemExit(2) from None
-        print(json.dumps(report) if args.json else health_text(report))
-        raise SystemExit(0 if report["status"] == "ok" else 1)
+        raise SystemExit(health_command(args))
     if args.command == "init":
         path = Path(args.config)
         if path.exists():

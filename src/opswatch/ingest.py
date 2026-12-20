@@ -81,6 +81,8 @@ def application(service) -> Starlette:
             refresh_selection(service.config)
             if not target.enabled:
                 return JSONResponse({"error": "event source monitoring is disabled"}, status_code=404)
+            # Polling the same target cannot confirm silence from a push producer.
+            item.evidence["source"] = "ingest"
             service.store.observe(item, service.config)
         return JSONResponse({"accepted": len(records)})
 

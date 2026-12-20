@@ -11,6 +11,9 @@ from .config import Config
 from .redact import sanitize
 from .types import Observation
 
+QUIET_KINDS = {"application error", "security"}
+QUIET_SECONDS = 15 * 60
+
 
 class Store:
     def __init__(self, data_dir: str):
@@ -95,6 +98,24 @@ class Store:
                 "SELECT * FROM incidents ORDER BY updated DESC LIMIT ?", (limit,)
             ).fetchall()
         return [self.incident_dict(row) for row in rows]
+
+    def quiet_candidates(self, target: str, before: float) -> list[sqlite3.Row]:
+        # The history page limit must not hide older open conditions. Materialize the
+        # keys before observe() updates the same table.
+        return self.db.execute(
+            """SELECT key,kind,json_extract(evidence,'$.source') AS source FROM incidents
+            WHERE target=? AND status='open' AND kind IN ('application error','security') AND updated<?""",
+            (target, before),
+        ).fetchall()
+
+    def interrupt_quiet(self, target: str):
+        with self.db:
+            self.db.execute(
+                """UPDATE checks SET successes=0 WHERE target=? AND successes>0
+                AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
+                AND kind IN ('application error','security'))""",
+                (target, target),
+            )
 
     def checks(self) -> list[dict]:
         result = []
@@ -181,15 +202,28 @@ class Store:
                     notification = self.incident(str(number))
                     notification["event"] = "opened" if not row else "reminder"
             elif item.healthy is True and row and successes >= config.recoveries_before_alert:
-                # A recovery describes a new observation, not the failure being investigated.
+                # Preserve the sanitized failure and keep the new observation separate.
                 failure = json.loads(row["evidence"])
                 failure["recovery"] = json.loads(evidence)
+                resolution = json.dumps(failure)
                 self.db.execute(
                     "UPDATE incidents SET status='resolved',updated=?,evidence=? WHERE id=?",
-                    (now, json.dumps(failure), row["id"]),
+                    (now, resolution, row["id"]),
                 )
+                if row["kind"] in QUIET_KINDS:
+                    # Quiet polls have no replacement health sample.
+                    self.db.execute(
+                        "UPDATE checks SET evidence=? WHERE target=? AND key=?",
+                        (resolution, item.target, item.key),
+                    )
                 notification = self.incident(str(row["id"]))
                 notification["event"] = "resolved"
+            elif item.healthy is True and row and row["kind"] in QUIET_KINDS:
+                # A partial quiet streak is still an open failure.
+                self.db.execute(
+                    """UPDATE checks SET healthy=0,title=?,evidence=?,checked=? WHERE target=? AND key=?""",
+                    (row["title"], row["evidence"], row["updated"], item.target, item.key),
+                )
             if notification:
                 from .notifications import Notifications
 
@@ -231,7 +265,8 @@ class Store:
                             {
                                 "sent_at": time.time(),
                                 "severity": notification["severity"],
-                                "recovered": notification.get("status") == "resolved",
+                                "recovered": notification.get("status") == "resolved"
+                                and notification.get("kind") not in QUIET_KINDS,
                             }
                         ),
                     ),
@@ -257,6 +292,12 @@ class Store:
         cutoff = time.time() - retention_days * 86400
         with self.db:
             self.db.execute("DELETE FROM events WHERE seen<?", (cutoff,))
+            self.db.execute(
+                """DELETE FROM checks WHERE checked<? AND healthy=1
+                AND kind IN ('application error','security')
+                AND json_extract(evidence,'$.recovery.quiet_seconds') IS NOT NULL""",
+                (cutoff,),
+            )
             self.db.execute("DELETE FROM incidents WHERE status='resolved' AND updated<?", (cutoff,))
             self.db.execute("DELETE FROM audit WHERE created<?", (cutoff,))
             self.db.execute("DELETE FROM agent_runs WHERE created<?", (cutoff,))

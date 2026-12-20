@@ -78,26 +78,50 @@ def parse_json(text: str) -> Any:
     raise ValueError("CLI returned no valid JSON document")
 
 
-def parse_json_lines(text: str) -> list[dict]:
+def has_more(value: dict) -> bool:
+    pagination = value.get("pagination") or {}
+    return not isinstance(pagination, dict) or bool(
+        value.get("hasMore") or pagination.get("hasMore") or pagination.get("next")
+    )
+
+
+def parse_log_page(text: str) -> tuple[list[dict], bool]:
+    """Return usable records and whether the output was incomplete."""
     try:
         value = json.loads(text)
         if isinstance(value, list):
-            return [v for v in value if isinstance(v, dict)]
+            records = [v for v in value if isinstance(v, dict)]
+            return records, len(records) != len(value)
         if isinstance(value, dict):
+            # A single request may have nested log messages. Unwrapping it as a
+            # page would drop the path and HTTP status used to match the failure.
+            if "requestPath" in value or "responseStatusCode" in value:
+                return [value], has_more(value)
             for key in ("logs", "entries", "data"):
                 if isinstance(value.get(key), list):
-                    return value[key]
-            return [value]
+                    records = [v for v in value[key] if isinstance(v, dict)]
+                    return records, has_more(value) or len(records) != len(value[key])
+            return [value], has_more(value) or not value or value.keys() == {"error"}
     except (ValueError, TypeError):
         pass
     result = []
+    incomplete = False
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             value = json.loads(line)
             if isinstance(value, dict):
                 result.append(value)
+                incomplete |= has_more(value)
+            else:
+                incomplete = True
         except json.JSONDecodeError:
-            continue
+            incomplete = True
     if text.strip() and not result:
         raise ValueError("log source returned nonempty output without JSON records")
-    return result
+    return result, incomplete
+
+
+def parse_json_lines(text: str) -> list[dict]:
+    return parse_log_page(text)[0]

@@ -10,16 +10,52 @@ from pathlib import Path
 import httpx
 
 from .agent import Agent
-from .config import Config
+from .config import Config, Target
 from .connectors import Collector
 from .redact import redact_text
 from .security import Security
 from .selection import refresh_selection
-from .storage import Store
+from .storage import QUIET_KINDS, QUIET_SECONDS, Store
 from .telegram import Telegram
 from .types import Observation
 
 log = logging.getLogger("opswatch")
+
+EVENT_COVERAGE = {
+    "railway": {"runtime-logs", "http-logs"},
+    "vercel": {"runtime-logs"},
+    "sentry": {"issue-coverage"},
+    "server": {"log-coverage"},
+    "logfile": {"file-cursor"},
+}
+COVERAGE_KEYS = {"collector"}.union(*EVENT_COVERAGE.values())
+
+
+def complete_event_poll(target: Target, items: list[Observation]) -> bool:
+    required = EVENT_COVERAGE.get(target.kind)
+    if not required or (target.kind in {"railway", "vercel", "server"} and not target.logs):
+        return False
+    if target.kind == "server" and not target.units:
+        return False
+    # A working health or deployment probe says nothing about event collection.
+    # Require every relevant stream in this poll, including both Railway log sources.
+    seen = set()
+    for item in items:
+        if item.target == target.id and item.kind == "monitoring" and item.key in COVERAGE_KEYS:
+            if item.healthy is not True:
+                return False
+            seen.add(item.key)
+    return "collector" in seen and required <= seen
+
+
+def poll_covers_source(target: Target, incident) -> bool:
+    if incident["source"]:
+        return incident["source"] == target.kind
+    # Sentry keys identify a polled issue. Older log and scan rows on a target
+    # shared with a push producer have no reliable source attribution.
+    if incident["key"].startswith("sentry:"):
+        return target.kind == "sentry" and incident["kind"] == "application error"
+    return target.kind != "sentry" and not target.ingest_secret_env
 
 
 class Service:
@@ -42,6 +78,7 @@ class Service:
             refresh_selection(self.config)
             if not target.enabled:
                 return
+            poll_started = time.time()
             items, events = await self.collector.collect(target)
             refresh_selection(self.config)
             if not target.enabled:
@@ -57,6 +94,8 @@ class Service:
                 refresh_selection(self.config)
                 if not target.enabled:
                     return
+                if target.ingest_secret_env and item.kind in QUIET_KINDS:
+                    item.evidence["source"] = target.kind
                 notification = self.store.observe(item, self.config)
                 if notification:
                     log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
@@ -68,37 +107,36 @@ class Service:
                         task = asyncio.create_task(self.auto_diagnose(notification))
                         self.background.add(task)
                         task.add_done_callback(self.background.discard)
+            refresh_selection(self.config)
+            if not target.enabled:
+                return
             self.store.observe(
                 Observation(target.id, "processing", "monitoring", True, "Alert processing connected"),
                 self.config,
             )
-            # Log and scan incidents stop after a quiet period. This says observation stopped,
-            # rather than asserting that a vulnerability or bug was fixed.
-            now = time.time()
-            for incident in self.store.incidents(200):
-                if (
-                    incident["target"] == target.id
-                    and incident["kind"] in {"application error", "security"}
-                    and now - incident["updated"] > 900
-                    and any(i.key == "collector" and i.healthy for i in items)
-                    and not any(
-                        i.healthy is False
-                        and i.key
-                        in {"collector", "runtime-logs", "http-logs", "issue-coverage", "log-coverage"}
-                        for i in items
-                    )
-                ):
+            refresh_selection(self.config)
+            if not target.enabled:
+                return
+            if complete_event_poll(target, items):
+                for incident in self.store.quiet_candidates(target.id, poll_started - QUIET_SECONDS):
+                    if not poll_covers_source(target, incident):
+                        continue
+                    refresh_selection(self.config)
+                    if not target.enabled:
+                        return
                     self.store.observe(
                         Observation(
                             target.id,
                             incident["key"],
                             incident["kind"],
                             True,
-                            "No matching events in the last 15 minutes",
-                            {"quiet_seconds": 900},
+                            f"No matching events in the last {QUIET_SECONDS // 60} minutes",
+                            {"quiet_seconds": QUIET_SECONDS},
                         ),
                         self.config,
                     )
+            else:
+                self.store.interrupt_quiet(target.id)
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
         if self.telegram:
             async with self.delivery_lock:
@@ -144,6 +182,7 @@ class Service:
         enabled = {t.id for t in self.config.targets if t.enabled}
         for identity in enabled - self.enabled_targets:
             self.next_check.pop(identity, None)
+            self.store.interrupt_quiet(identity)
         self.enabled_targets = enabled
         targets = [
             t
@@ -159,6 +198,7 @@ class Service:
                 if isinstance(result, Exception):
                     self.next_check[target.id] = time.monotonic() + target.interval_seconds
                     log.error("%s collection failed: %s", target.id, redact_text(str(result), 300))
+                    self.store.interrupt_quiet(target.id)
                     self.store.observe(
                         Observation(
                             target.id,

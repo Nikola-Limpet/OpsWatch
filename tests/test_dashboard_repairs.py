@@ -112,8 +112,10 @@ def test_public_repair_exposes_review_evidence_and_only_a_check_count(repair_das
         checks=["test --config /private/settings", "run /private/check"],
     )
     view = snapshot(config)["repairs"][0]
-    assert view["review_round"] == 1 and view["check_count"] == 2
-    assert "checks" not in view and "private" not in str(view)
+    assert view["review_round"] == 1
+    assert view["check_count"] == 2
+    assert "checks" not in view
+    assert "private" not in str(view)
     assert view["reviews"][0]["findings"] == ["cart.py:4 adds the quantity. token=[redacted]"]
     jobs.update(job["id"], "pr_open", commit_sha="a" * 40)
     assert snapshot(config)["repairs"][0]["commit_sha"] == "a" * 40

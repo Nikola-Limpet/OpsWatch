@@ -437,7 +437,8 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
         else:
             assert credentials.isdisjoint(env)
         if "read-only" in argv:
-            assert env["HOME"] == kwargs["cwd"] and "CODEX_HOME" in env
+            assert env["HOME"] == kwargs["cwd"]
+            assert "CODEX_HOME" in env
             assert "--add-dir" not in argv
             return
         if argv[0] in {"setup", "lint", "test", "codex"}:
@@ -1139,10 +1140,14 @@ async def test_review_correction_rechecks_new_tree_and_repeats_both_reviews(work
     assert result["review_round"] == 2
     assert [argv[0] for argv in calls if argv[0] in {"lint", "test"}] == ["lint", "test"] * 2
     assert len(prompts) == 6
-    assert prompts[1] != prompts[2] and prompts[4] != prompts[5]
-    assert "b" * 40 in prompts[1] and "d" * 40 in prompts[4]
-    assert "app.py:8" in prompts[3] and "private-value" not in str(result)
-    assert "app.py:8" not in prompts[4] and "app.py:8" not in prompts[5]
+    assert prompts[1] != prompts[2]
+    assert prompts[4] != prompts[5]
+    assert "b" * 40 in prompts[1]
+    assert "d" * 40 in prompts[4]
+    assert "app.py:8" in prompts[3]
+    assert "private-value" not in str(result)
+    assert "app.py:8" not in prompts[4]
+    assert "app.py:8" not in prompts[5]
     assert sum("push" in argv for argv in calls) == 1
 
 

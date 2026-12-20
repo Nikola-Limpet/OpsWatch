@@ -110,6 +110,16 @@ def encoded(payload: dict) -> bytes:
     return json.dumps(payload, allow_nan=False).encode()
 
 
+def _valid_studio_command(target: str, payload: dict) -> bool:
+    if target != "workspace" or set(payload) != {"action", "payload"}:
+        return False
+    try:
+        validate_action(payload["action"], payload["payload"])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
     value = snapshot(config)
     if config is not None:
@@ -400,13 +410,7 @@ class CloudBridge:
         if kind == "review":
             return valid_review_command(target, payload)
         if kind == "studio":
-            if target != "workspace" or set(payload) != {"action", "payload"}:
-                return False
-            try:
-                validate_action(payload["action"], payload["payload"])
-            except (TypeError, ValueError):
-                return False
-            return True
+            return _valid_studio_command(target, payload)
         return (
             kind in {"services", "projects"}
             and set(payload) == {"enabled"}

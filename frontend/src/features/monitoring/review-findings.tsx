@@ -7,7 +7,17 @@ const verdicts = {
   blocked: 'Blocked',
 };
 
-function Findings({ reviews }: { reviews: CodeReview[] }) {
+function findingItems(findings: readonly string[]) {
+  // Redaction can make two distinct findings read the same.
+  const occurrences = new Map<string, number>();
+  return findings.map((finding) => {
+    const count = (occurrences.get(finding) ?? 0) + 1;
+    occurrences.set(finding, count);
+    return <li key={`${count}:${finding}`}>{finding}</li>;
+  });
+}
+
+function Findings({ reviews }: { readonly reviews: readonly CodeReview[] }) {
   return (
     <div className="review-findings">
       {reviews.map((review) => (
@@ -23,11 +33,7 @@ function Findings({ reviews }: { reviews: CodeReview[] }) {
           </div>
           <p>{review.summary}</p>
           {review.findings?.length > 0 ? (
-            <ul>
-              {review.findings.map((finding, i) => (
-                <li key={i}>{finding}</li>
-              ))}
-            </ul>
+            <ul>{findingItems(review.findings)}</ul>
           ) : null}
         </div>
       ))}
@@ -40,9 +46,9 @@ export function ReviewFindings({
   reviewing,
   round,
 }: {
-  reviews?: CodeReview[];
-  reviewing: boolean;
-  round?: number;
+  readonly reviews?: readonly CodeReview[];
+  readonly reviewing: boolean;
+  readonly round?: number;
 }) {
   if (!reviews.length && !reviewing) return null;
   const current = Math.max(

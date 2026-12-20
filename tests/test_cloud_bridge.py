@@ -104,17 +104,19 @@ async def test_review_request_round_trip_validates_and_publishes_the_local_job_o
         assert not relay.data.commands
         for _ in range(2):
             response = await client.post("/api/reviews", headers=headers, json=payload)
-            assert response.status_code == 202 and response.json()["command_id"] == identity
+            assert response.status_code == 202
+            assert response.json()["command_id"] == identity
         assert len(relay.data.commands) == 1
         queued = relay.data.commands[0]
-        assert (
-            queued["kind"] == "review" and queued["target"] == "shop" and queued["payload"] == {"number": 17}
-        )
+        assert queued["kind"] == "review"
+        assert queued["target"] == "shop"
+        assert queued["payload"] == {"number": 17}
         conflict = await client.post("/api/reviews", headers=headers, json={**payload, "number": 18})
         assert conflict.status_code == 409
         assert await worker.sync_once()
         receipt = (await client.get(f"/api/commands/{identity}")).json()
-        assert receipt["state"] == "done" and receipt["result"]["status"] == "queued"
+        assert receipt["state"] == "done"
+        assert receipt["result"]["status"] == "queued"
         assert "reviews" not in receipt["result"]
         data = (await client.get("/api/snapshot")).json()
         assert len(data["pr_reviews"]) == 1
@@ -130,7 +132,8 @@ async def test_review_request_round_trip_validates_and_publishes_the_local_job_o
         set_selection(config, "services", "web", False)
         assert await worker.sync_once()
         rejected = (await client.get(f"/api/commands/{next_id}")).json()
-        assert rejected["state"] == "error" and rejected["result"] is None
+        assert rejected["state"] == "error"
+        assert rejected["result"] is None
         assert rejected["error"] == "Choose a repository mapped to an enabled service"
 
 

@@ -36,16 +36,43 @@ export function reviewTarget(job: Repair, data: Snapshot): ReviewTarget | null {
 
 export type ReviewFormHandle = { prefill(target: ReviewTarget): void };
 
+function ReviewNotice({
+  fresh,
+  duplicate,
+  invalidNumber,
+}: {
+  readonly fresh: boolean;
+  readonly duplicate?: PullRequestReview;
+  readonly invalidNumber: boolean;
+}) {
+  if (!fresh)
+    return (
+      <p className="warning">
+        Refresh after the monitor or repair worker reconnects to queue a review.
+      </p>
+    );
+  if (duplicate)
+    return (
+      <output>
+        Review {duplicate.id} is{' '}
+        {duplicate.status === 'queued' ? 'queued' : 'in progress'}.
+      </output>
+    );
+  if (invalidNumber)
+    return <p className="warning">Enter a PR number from 1 to 999,999,999.</p>;
+  return null;
+}
+
 export function ReviewForm({
   data,
   fresh,
   onQueued,
   ref,
 }: {
-  data: Snapshot;
-  fresh: boolean;
-  onQueued: () => void;
-  ref: Ref<ReviewFormHandle>;
+  readonly data: Snapshot;
+  readonly fresh: boolean;
+  readonly onQueued: () => void;
+  readonly ref: Ref<ReviewFormHandle>;
 }) {
   const client = useQueryClient();
   const [repository, setRepository] = useState('');
@@ -161,19 +188,11 @@ export function ReviewForm({
           {queue.error.message}
         </p>
       ) : null}
-      {!fresh ? (
-        <p className="warning">
-          Refresh after the monitor or repair worker reconnects to queue a
-          review.
-        </p>
-      ) : duplicate ? (
-        <output>
-          Review {duplicate.id} is{' '}
-          {duplicate.status === 'queued' ? 'queued' : 'in progress'}.
-        </output>
-      ) : number && !valid ? (
-        <p className="warning">Enter a PR number from 1 to 999,999,999.</p>
-      ) : null}
+      <ReviewNotice
+        fresh={fresh}
+        duplicate={duplicate}
+        invalidNumber={number !== '' && !valid}
+      />
     </form>
   );
 }
@@ -187,6 +206,11 @@ const labels = {
   interrupted: 'Interrupted',
 };
 
+function reviewTone(job: PullRequestReview) {
+  if (job.status === 'passed') return 'healthy';
+  return workActive(job) ? 'unknown' : 'warning';
+}
+
 export function PullRequestReviewRow({
   job,
   current,
@@ -194,11 +218,11 @@ export function PullRequestReviewRow({
   linked,
   showRepairActions,
 }: {
-  job: PullRequestReview;
-  current: boolean;
-  data: Snapshot;
-  linked?: Repair;
-  showRepairActions: boolean;
+  readonly job: PullRequestReview;
+  readonly current: boolean;
+  readonly data: Snapshot;
+  readonly linked?: Repair;
+  readonly showRepairActions: boolean;
 }) {
   const github = data.review_repositories?.find(
     (repo) => repo.id === job.repository,
@@ -219,16 +243,7 @@ export function PullRequestReviewRow({
             </h3>
           </div>
         </div>
-        <Badge
-          status={
-            job.status === 'passed'
-              ? 'healthy'
-              : workActive(job)
-                ? 'unknown'
-                : 'warning'
-          }
-          label={labels[job.status]}
-        />
+        <Badge status={reviewTone(job)} label={labels[job.status]} />
       </div>
       <div className="agent-row-meta">
         <span className="mono">{job.id}</span>

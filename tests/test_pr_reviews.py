@@ -76,13 +76,17 @@ def test_review_queue_uses_enabled_mappings_and_numeric_pr_ids(workspace):
 def test_atomic_claim_deduplication_and_restart_recovery(workspace):
     config, store, jobs = workspace
     first = jobs.enqueue("web", 17)
-    assert first["id"] == "PR-0001" and first["status"] == "queued"
-    assert first["repository"] == "web" and first["number"] == 17 and first["pr_url"] == PR_URL
+    assert first["id"] == "PR-0001"
+    assert first["status"] == "queued"
+    assert first["repository"] == "web"
+    assert first["number"] == 17
+    assert first["pr_url"] == PR_URL
     with closing(Store(config.data_dir)) as other:
         second_worker = PullRequests(config, other)
         assert second_worker.enqueue("web", 17)["id"] == first["id"]
         claimed = jobs.claim()
-        assert claimed["id"] == first["id"] and claimed["status"] == "reviewing"
+        assert claimed["id"] == first["id"]
+        assert claimed["status"] == "reviewing"
         assert second_worker.enqueue("web", 17)["id"] == first["id"]
         assert second_worker.claim() is None
         second = jobs.enqueue("web", 18)
@@ -124,7 +128,8 @@ class ReviewCommands:
 
     async def run(self, argv, **kwargs):
         if argv[:3] in (["gh", "pr", "view"], ["gh", "pr", "diff"]):
-            assert argv[3] == "17" and argv[argv.index("--repo") + 1] == "owner/web"
+            assert argv[3] == "17"
+            assert argv[argv.index("--repo") + 1] == "owner/web"
             if argv[2] == "diff":
                 return self.diff
             return json.dumps(self.metadata | (self.after_review if self.prompts else {}))
@@ -177,6 +182,23 @@ async def test_two_read_only_reviews_pin_the_head_and_allow_explicit_rereview(wo
     assert review_snapshot(config, store.db)["pr_reviews"][0]["id"] == next_review["id"]
 
 
+async def test_both_reviewers_run_concurrently_in_separate_directories(workspace, commands, monkeypatch):
+    both_started = asyncio.Barrier(2)
+    directories = set()
+
+    async def run_together(argv, **kwargs):
+        if argv[:2] == ["codex", "exec"]:
+            directories.add(kwargs["cwd"])
+            await both_started.wait()
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", run_together)
+    async with asyncio.timeout(5):
+        result = await run_review(workspace)
+    assert result["status"] == "passed", result
+    assert len(directories) == 2
+
+
 async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, commands):
     commands.results[1] = {
         "verdict": "changes_requested",
@@ -194,14 +216,16 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
 async def test_changed_pr_cannot_inherit_passing_reviews(workspace, commands, change):
     commands.after_review = change
     result = await run_review(workspace)
-    assert commands.prompts and result["status"] == "blocked", result
+    assert commands.prompts, result
+    assert result["status"] == "blocked", result
 
 
 @pytest.mark.parametrize("metadata", [{"state": "MERGED"}, {"url": "https://github.com/other/web/pull/17"}])
 async def test_ineligible_pull_requests_stop_before_inference(workspace, commands, metadata):
     commands.metadata.update(metadata)
     result = await run_review(workspace)
-    assert result["status"] == "blocked" and not commands.prompts
+    assert result["status"] == "blocked"
+    assert not commands.prompts
 
 
 @pytest.mark.parametrize(
@@ -233,7 +257,8 @@ async def test_invalid_or_failed_review_never_passes(workspace, commands, failur
 async def test_an_incomplete_or_redacted_patch_cannot_pass(workspace, commands, patch):
     commands.diff = patch
     result = await run_review(workspace)
-    assert result["status"] == "blocked" and not commands.prompts
+    assert result["status"] == "blocked"
+    assert not commands.prompts
     assert "fallback_value" not in str(result)
 
 
@@ -251,7 +276,8 @@ async def test_recheck_repository_mapping_before_fetch(workspace, commands):
 async def test_missing_file_from_github_diff_needs_manual_review(workspace, commands):
     commands.metadata["changedFiles"] = 2
     result = await run_review(workspace)
-    assert result["status"] == "blocked" and not commands.prompts
+    assert result["status"] == "blocked"
+    assert not commands.prompts
 
 
 def test_snapshot_respects_mapping_history_and_preserves_active_jobs(workspace):
@@ -264,5 +290,6 @@ def test_snapshot_respects_mapping_history_and_preserves_active_jobs(workspace):
         with store.db:
             store.db.execute("UPDATE pr_reviews SET status='passed' WHERE number=?", (number,))
     rows = review_snapshot(config, store.db)["pr_reviews"]
-    assert len(rows) == 21 and rows[-1]["id"] == first["id"]
+    assert len(rows) == 21
+    assert rows[-1]["id"] == first["id"]
     assert rows[0]["number"] == 24

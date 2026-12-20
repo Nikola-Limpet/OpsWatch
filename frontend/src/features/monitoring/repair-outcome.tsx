@@ -10,7 +10,11 @@ export function trustedPullRequest(job: Repair | PullRequestReview) {
     : null;
 }
 
-export function PullRequestLink({ job }: { job: Repair | PullRequestReview }) {
+export function PullRequestLink({
+  job,
+}: {
+  readonly job: Repair | PullRequestReview;
+}) {
   const href = trustedPullRequest(job);
   if (!href) return null;
   const review = ['pr_open', 'superseded'].includes(job.status);

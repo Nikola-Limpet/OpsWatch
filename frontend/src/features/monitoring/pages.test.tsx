@@ -12,6 +12,7 @@ import {
   OverviewPage,
   RepairsPage,
 } from './pages';
+import { ReviewFindings } from './review-findings';
 
 function mount(page: React.ReactNode, data = snapshotFixture()) {
   const client = new QueryClient({
@@ -719,6 +720,19 @@ describe('Local code reviews', () => {
     await userEvent.selectOptions(filter, 'pr_reviews');
     expect(screen.getAllByRole('article')).toHaveLength(2);
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
+  });
+
+  it('keeps duplicate redacted findings visible and preserves other rows when reordered', () => {
+    const redacted = 'cart.ts:12 · [redacted]';
+    const distinct = 'cart.ts:18 · handle a missing price';
+    const results = (findings: string[]) => (
+      <ReviewFindings reviews={[{ ...finding, findings }]} reviewing={false} />
+    );
+    const { rerender } = render(results([redacted, distinct, redacted]));
+    const price = screen.getByText(distinct);
+    rerender(results([distinct, redacted, redacted]));
+    expect(screen.getAllByText(redacted)).toHaveLength(2);
+    expect(screen.getByText(distinct)).toBe(price);
   });
 
   it.each(['merged', 'closed'])(

@@ -146,5 +146,6 @@ async def review_patch(config, model, patch, context, *, runner, round_number=1)
         }
 
     async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(review(role)) for role in ROLES]
-    return [task.result() for task in tasks]
+        bugs = group.create_task(review("bugs"))
+        quality = group.create_task(review("quality"))
+    return [bugs.result(), quality.result()]

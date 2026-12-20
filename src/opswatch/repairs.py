@@ -34,6 +34,17 @@ RUNNING = {"preparing", "coding", "validating", "reviewing", "publishing", "canc
 DEDUP = RUNNING | {"queued", "pr_open", "merged", "closed", "interrupted"}
 
 
+def _require_reviewed_tree(job: dict, publish: dict) -> None:
+    latest = [review for review in job.get("reviews", []) if review["round"] == job.get("review_round")]
+    if (
+        job["status"] != "reviewing"
+        or review_status(latest) != "passed"
+        or not publish.get("reviewed_tree")
+        or job.get("reviewed_tree") != publish["reviewed_tree"]
+    ):
+        raise ValueError("Both reviews must pass on the validated patch before publication")
+
+
 def _unpublished_failure(job: dict) -> bool:
     if job.get("pr_url") or job.get("commit_sha") or job.get("changed_files") or job.get("checks"):
         return False
@@ -771,14 +782,7 @@ class Repairs:
                 {"publishing"} if pushed else {"queued", "preparing", "coding", "validating", "reviewing"}
             )
             if publish is not None:
-                latest = [r for r in old.get("reviews", []) if r["round"] == old.get("review_round")]
-                if (
-                    old["status"] != "reviewing"
-                    or review_status(latest) != "passed"
-                    or not publish.get("reviewed_tree")
-                    or old.get("reviewed_tree") != publish["reviewed_tree"]
-                ):
-                    raise ValueError("Both reviews must pass on the validated patch before publication")
+                _require_reviewed_tree(old, publish)
             if old["status"] not in allowed or not self._check_eligibility(old, pushed=pushed):
                 return False
             if (publish is not None or pushed) and (old.get("retry_of") or job.get("retry_of")):

@@ -152,6 +152,15 @@ export function incidentState(item: Incident): Health {
       : 'resolved'
     : item.severity;
 }
+
+const blockedPhaseLabels = new Map([
+  ['preparing', 'Workspace setup failed'],
+  ['coding', 'Investigation blocked'],
+  ['validating', 'Validation failed'],
+  ['reviewing', 'Review blocked'],
+  ['publishing', 'Publication blocked'],
+]);
+
 export function jobPresentation(job?: Repair) {
   // Older published jobs never went through a review. Do not mark that step as passed.
   const hasReview = Boolean(
@@ -188,14 +197,8 @@ export function jobPresentation(job?: Repair) {
   if (job?.status === 'coding' && job.reviews?.length)
     label = 'Addressing review findings';
   if (job?.status === 'blocked' && job.blocked_phase) {
-    const blocked = states[job.blocked_phase];
-    if (blocked) phase = blocked[2];
-    if (job.blocked_phase === 'validating') label = 'Validation failed';
-    else if (job.blocked_phase === 'coding') label = 'Investigation blocked';
-    else if (job.blocked_phase === 'preparing')
-      label = 'Workspace setup failed';
-    else if (job.blocked_phase === 'reviewing') label = 'Review blocked';
-    else if (job.blocked_phase === 'publishing') label = 'Publication blocked';
+    phase = states[job.blocked_phase]?.[2] ?? phase;
+    label = blockedPhaseLabels.get(job.blocked_phase) ?? label;
   }
   if (job?.status === 'superseded')
     phase = states[job.blocked_phase || job.interrupted_phase || '']?.[2] ?? -1;

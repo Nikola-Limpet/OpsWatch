@@ -54,6 +54,71 @@ async def action_headers(client):
     return {"Origin": "http://localhost", "X-OpsWatch-CSRF": token[1]}
 
 
+async def test_standalone_pr_review_uses_protected_local_queue(repair_dashboard):
+    config, store, _ = repair_dashboard
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application(config)), base_url="http://localhost"
+    ) as client:
+        headers = await action_headers(client)
+        payload = {"repository": "web", "number": 17}
+        assert (await client.post("/api/reviews", json=payload)).status_code == 403
+        unsafe = {**headers, "Origin": "http://elsewhere.example"}
+        assert (await client.post("/api/reviews", headers=unsafe, json=payload)).status_code == 403
+        assert (await client.post("/api/reviews", headers=headers, content=b" " * 257)).status_code == 413
+        for invalid in [
+            [],
+            {"repository": "web"},
+            {**payload, "command": "push"},
+            {**payload, "repository": "owner/web"},
+            *[{**payload, "number": value} for value in (True, "17", 1.5, -1, 0, 1_000_000_000)],
+        ]:
+            response = await client.post("/api/reviews", headers=headers, json=invalid)
+            assert response.status_code == 400
+        unknown = await client.post("/api/reviews", headers=headers, json={**payload, "repository": "other"})
+        assert unknown.status_code == 409
+        before = (await client.get("/api/snapshot")).json()
+        assert before["pr_reviews"] == []
+        assert before["review_repositories"] == [{"id": "web", "github": "owner/web"}]
+        for _ in range(2):
+            response = await client.post("/api/reviews", headers=headers, json=payload)
+            assert response.status_code == 202
+            assert response.json()["id"] == "PR-0001"
+        data = (await client.get("/api/snapshot")).json()
+        assert len(data["pr_reviews"]) == 1
+        assert data["pr_reviews"][0]["pr_url"] == "https://github.com/owner/web/pull/17"
+        assert data["pr_reviews"][0]["status"] == "queued"
+        assert Repairs(config, store).list() == []
+
+
+def test_public_repair_exposes_review_evidence_and_only_a_check_count(repair_dashboard):
+    from opswatch.dashboard import snapshot
+
+    config, store, item = repair_dashboard
+    jobs = Repairs(config, store)
+    job = jobs.enqueue(item["ref"], "owner")
+    review = {
+        "role": "bugs",
+        "round": 1,
+        "verdict": "changes_requested",
+        "summary": "Incorrect total",
+        "findings": ["cart.py:4 adds the quantity. token=private-value"],
+        "local_report": "/private/review.json",
+    }
+    jobs.update(
+        job["id"],
+        "reviewing",
+        reviews=[review],
+        review_round=1,
+        checks=["test --config /private/settings", "run /private/check"],
+    )
+    view = snapshot(config)["repairs"][0]
+    assert view["review_round"] == 1 and view["check_count"] == 2
+    assert "checks" not in view and "private" not in str(view)
+    assert view["reviews"][0]["findings"] == ["cart.py:4 adds the quantity. token=[redacted]"]
+    jobs.update(job["id"], "pr_open", commit_sha="a" * 40)
+    assert snapshot(config)["repairs"][0]["commit_sha"] == "a" * 40
+
+
 def test_validation_error_survives_an_optimistic_agent_summary(repair_dashboard, monkeypatch):
     from opswatch.dashboard import snapshot
 

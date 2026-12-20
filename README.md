@@ -18,7 +18,8 @@ This is my personal side project. The source is public so others can explore and
 - Sends Telegram alerts with production context and links to the evidence.
 - Uses Hermes or Codex to help investigate incidents. Deterministic monitoring keeps working without an LLM.
 - Runs code repair attempts in isolated Git worktrees, validates changes, and prepares draft pull requests for review.
-- Shows active attempts, blocked repairs, and draft PR outcomes in a dedicated Agent work view.
+- Runs independent bug and code quality reviews before opening a draft PR.
+- Reviews open GitHub PRs on request and keeps the findings in Agent work.
 - Keeps persistent application-aware agent conversations, saved engineering reports, and a reviewable problem stack.
 - Saves explicit engineering preferences and feedback for later investigator, report, and improvement runs.
 - Provides a local dashboard and an optional private Vercel dashboard through an outbound bridge.
@@ -173,9 +174,20 @@ The CLI is also available:
 ```sh
 uv run opswatch fix OW-0001 --repo your-repository-id
 uv run opswatch repairs
+uv run opswatch review-pr 42 --repo your-repository-id
+uv run opswatch reviews
 ```
 
-The worker creates an isolated worktree, asks the coding agent to investigate, independently runs the configured checks, and opens a draft PR when validation succeeds. Blocked attempts keep their evidence and worktree for inspection. Repair limits, cooldowns, and timeouts are configurable.
+The local worker fixes an incident in an isolated worktree, runs the configured checks and asks
+two independent Codex processes to review the validated diff. One looks for bugs and the other
+checks code quality and test coverage. Both must pass before the worker opens a draft PR.
+A change request allows one correction followed by fresh checks and reviews. A blocked
+attempt retains its worktree and findings.
+
+Use **Agent work → Review a pull request** to review an existing open PR. Choose a repository
+mapped to an enabled service and enter the PR number. This action reads the diff and saves
+findings without checking out the PR, running its code or posting to GitHub. See the
+[review workflow](docs/workflows.md#review-code-on-this-machine) for limits and revision checks.
 
 To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
 with the reference from `opswatch repairs`. A queued job stops immediately. For an active

@@ -19,6 +19,47 @@ have separate eligibility rules. A warning's first escalation to critical can tr
 diagnosis within the existing budget and cooldown. In Telegram's important mode, warnings
 that clear before the configured delay remain available in the dashboard.
 
+## Review code on this machine
+
+The local repair worker processes one job at a time and gives queued fixes priority.
+When the machine sleeps or the worker stops, queued work waits. The two review processes
+run concurrently in separate temporary directories. They use the configured repair model,
+or the selected agent model when no repair model is set. Inference sends the diff and
+relevant context to the Codex provider. Only enable repositories you can share with it.
+
+**Incident repairs.** From **Database queries**, follow a matching incident link to inspect
+its recorded evidence. Viewing a sample never executes SQL. From **Incidents**, request a
+fix for an eligible service. The worker runs configured checks before review. Both reviewers
+see the same staged diff, recorded failure, check count and saved Workflow preferences
+for principles, review focus and verification. They do not see each other's findings.
+**Agent work** shows both verdicts and the original repair commit when published.
+
+A change request gives the coding agent one opportunity to address the findings.
+The revised patch must differ from the first one and pass the entire check and review
+sequence again. An incomplete review, invalid response, timeout, check failure or unresolved
+finding stops publication. An attempt uses at most two coding calls and four reviewer calls
+under the existing repair job limit. Each call uses `repair.timeout_seconds`.
+Review the draft and CI results yourself before merging. Confirm recovery after rollout.
+
+**Existing pull requests.** In **Agent work**, choose a mapped repository and enter an open
+PR number, or start from a repair's PR link and confirm the prefilled form. The CLI equivalent
+is `opswatch review-pr 42 --repo your-repository-id`. Read the result with `opswatch reviews`.
+The configured base branch must match. The worker checks the PR identity, open state and
+both commit IDs around the diff fetch and after the reviews. If they change, request a fresh
+review. The recorded verdict applies only to the displayed revision.
+
+These reads do not write to GitHub, run PR code or start a fix. Each request can spawn two
+reviewers. Duplicate active requests share a job. The separate rolling 24-hour limit
+`repair.max_reviews_per_day` defaults to four requests, including failed attempts.
+The hourly diagnosis and Studio budget is unchanged. A worker restart marks an in-progress
+review interrupted. Request a fresh review when ready.
+
+Both paths require a readable text diff no larger than 128 KiB. Binary changes or content
+that would be masked by the secret filter require manual inspection. Reviewers only see
+the supplied changes and context. Verify behavior outside that scope separately.
+The worker loads its [bundled skills](../src/opswatch/skills/) directly. For interactive
+Codex use, copy each skill folder into `$CODEX_HOME/skills` or `~/.codex/skills`.
+
 ## When work stops moving
 
 For a source installation with the standard local configuration, start with read-only checks.

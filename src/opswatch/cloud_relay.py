@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
-from .cloud_store import RelayError
+from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command
 from .favicons import image_type
 from .studio_api import read_studio_action
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
@@ -89,6 +89,8 @@ def validate_snapshot(snapshot):
         "incidents",
         "queries",
         "repairs",
+        "pr_reviews",
+        "review_repositories",
         "repair_incidents",
         "investigations",
     ):
@@ -100,6 +102,14 @@ def validate_snapshot(snapshot):
             raise ValueError("Invalid snapshot details")
     for service in snapshot.get("services", []):
         validate_service(service)
+    for repo in snapshot.get("review_repositories", []):
+        if (
+            not isinstance(repo.get("id"), str)
+            or not REPOSITORY_ID.fullmatch(repo["id"])
+            or not isinstance(repo.get("github"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo["github"])
+        ):
+            raise ValueError("Invalid review repository")
     for project in snapshot.get("projects", []):
         if not isinstance(project.get("id"), str) or not IDENTITY.fullmatch(project["id"]):
             raise ValueError("Invalid project identity")
@@ -196,6 +206,14 @@ def _mark_studio_stale(studio):
         context["monitor"]["status"] = "stale"
 
 
+async def read_review(request) -> tuple[str, dict]:
+    body = await read_json(request, 256)
+    target = body.pop("repository", None) if isinstance(body, dict) else None
+    if not valid_review_command(target, body):
+        raise RelayError(400, "Supply a repository ID and a pull request number from 1 to 999999999.")
+    return target, body
+
+
 def public_snapshot(snapshot, freshness, now):
     data = (
         copy.deepcopy(snapshot)
@@ -212,6 +230,8 @@ def public_snapshot(snapshot, freshness, now):
             "incidents_limit": 200,
             "queries": [],
             "repairs": [],
+            "pr_reviews": [],
+            "review_repositories": [],
             "automation": {},
         }
     )
@@ -320,6 +340,15 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
             or (kind != "fix" and (set(payload) != {"enabled"} or type(payload.get("enabled")) is not bool))
         ):
             raise RelayError(400, "Supply only an enabled value of true or false.")
+        return await enqueue_command(request, kind, target, payload)
+
+    async def review(request: Request):
+        if not authorized(request):
+            raise RelayError(403, "Reload the dashboard before requesting a review.")
+        target, payload = await read_review(request)
+        return await enqueue_command(request, "review", target, payload)
+
+    async def enqueue_command(request, kind, target, payload):
         identity = request.headers.get("x-opswatch-request-id")
         if identity is not None:
             try:
@@ -370,6 +399,7 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         ("/api/incidents/{ref}", incident, ["GET"]),
         ("/api/bridge/sync", sync, ["POST"]),
         ("/api/incidents/{target}/fix", enqueue, ["POST"]),
+        ("/api/reviews", review, ["POST"]),
         ("/api/{kind}/{target}/monitoring", enqueue, ["POST"]),
         ("/api/commands/{identity}", command, ["GET"]),
         ("/api/studio", studio_state, ["GET"]),

@@ -22,12 +22,13 @@ from uuid import UUID
 import httpx
 import yaml
 
-from .cloud_store import READ_RESULT_RETENTION
+from .cloud_store import READ_RESULT_RETENTION, valid_review_command
 from .config import Config, load_config, secret
 from .dashboard import public_repair, snapshot
 from .favicons import Favicons
 from .redact import display_text
 from .repairs import Repairs
+from .reviews import PullRequests
 from .selection import set_selection
 from .storage import Store
 from .studio_protocol import READ_ACTIONS, validate_action
@@ -67,6 +68,8 @@ REPAIR_ERRORS = {
 # otherwise contain provider responses, environment values or local paths.
 ACTION_ERRORS = frozenset(
     {
+        "Daily PR review limit reached",
+        "Choose a repository mapped to an enabled service",
         "The problem revision changed. Reload before saving.",
         "Preferences changed. Reload their current revision before saving.",
         "This session already has queued or running agent work.",
@@ -153,6 +156,7 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
                 item.get("status") not in {"blocked", "cancelled", "closed", "merged", "superseded"}
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
+            "pr_reviews": lambda item: item.get("status") in {"queued", "reviewing"},
             "queries": lambda item: False,
         }
         changed = False
@@ -344,6 +348,10 @@ class CloudBridge:
                     result["result"] = public_repair(
                         Repairs(config, self.store).enqueue(command["target"], "cloud-dashboard")
                     )
+                elif command["kind"] == "review":
+                    result["result"] = PullRequests(config, self.store).enqueue(
+                        command["target"], command["payload"]["number"]
+                    )
                 elif command["kind"] == "studio":
                     from .studio import Studio
 
@@ -358,6 +366,9 @@ class CloudBridge:
                     enabled = command["payload"]["enabled"]
                     targets = set_selection(config, command["kind"], command["target"], enabled)
                     result["result"] = {"enabled": enabled, "targets": targets}
+                if command["kind"] in {"fix", "review"}:
+                    # Keep findings in the refreshed snapshot and permanent command receipts small.
+                    result["result"].pop("reviews", None)
                 result["error"] = None
             except Exception as error:
                 result["result"] = None
@@ -386,6 +397,8 @@ class CloudBridge:
             return False
         if kind == "fix":
             return not payload and bool(re.fullmatch(r"OW-[0-9]{1,17}", target))
+        if kind == "review":
+            return valid_review_command(target, payload)
         if kind == "studio":
             if target != "workspace" or set(payload) != {"action", "payload"}:
                 return False

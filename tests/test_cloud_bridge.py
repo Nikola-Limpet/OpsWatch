@@ -72,6 +72,76 @@ def test_studio_commands_are_bounded_actions_not_arbitrary_worker_instructions(w
     assert not worker.valid_command(command("studio", "other", valid["payload"]))
 
 
+async def test_review_request_round_trip_validates_and_publishes_the_local_job_once(workspace):
+    from test_cloud_store import MemoryRelay
+
+    from opswatch.cloud_relay import application
+
+    path, config, store = workspace
+    relay = MemoryRelay()
+    app = application(relay, "bridge-secret-test", "csrf-secret")
+    identity = str(uuid4())
+    headers = {
+        "Origin": "http://localhost",
+        "X-OpsWatch-CSRF": "csrf-secret",
+        "X-OpsWatch-Request-ID": identity,
+    }
+    payload = {"repository": "shop", "number": 17}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        worker = bridge(config, store, client)
+        assert await worker.sync_once()
+        assert (await client.post("/api/reviews", json=payload)).status_code == 403
+        for change, code in [
+            ({"repository": "web"}, 404),  # A service ID is not an eligible repository.
+            ({"number": True}, 400),
+            ({"number": 0}, 400),
+            ({"url": "https://other.example"}, 400),
+        ]:
+            response = await client.post("/api/reviews", headers=headers, json={**payload, **change})
+            assert response.status_code == code
+        assert not relay.data.commands
+        for _ in range(2):
+            response = await client.post("/api/reviews", headers=headers, json=payload)
+            assert response.status_code == 202 and response.json()["command_id"] == identity
+        assert len(relay.data.commands) == 1
+        queued = relay.data.commands[0]
+        assert (
+            queued["kind"] == "review" and queued["target"] == "shop" and queued["payload"] == {"number": 17}
+        )
+        conflict = await client.post("/api/reviews", headers=headers, json={**payload, "number": 18})
+        assert conflict.status_code == 409
+        assert await worker.sync_once()
+        receipt = (await client.get(f"/api/commands/{identity}")).json()
+        assert receipt["state"] == "done" and receipt["result"]["status"] == "queued"
+        assert "reviews" not in receipt["result"]
+        data = (await client.get("/api/snapshot")).json()
+        assert len(data["pr_reviews"]) == 1
+        assert data["pr_reviews"][0]["id"] == receipt["result"]["id"]
+        assert data["pr_reviews"][0]["pr_url"] == "https://github.com/owner/shop/pull/17"
+        assert str(path.parent) not in str(data["pr_reviews"])
+        # A repository removed locally since synchronization cannot be used by an older snapshot.
+        next_id = str(uuid4())
+        headers["X-OpsWatch-Request-ID"] = next_id
+        assert (
+            await client.post("/api/reviews", headers=headers, json={**payload, "number": 18})
+        ).status_code == 202
+        set_selection(config, "services", "web", False)
+        assert await worker.sync_once()
+        rejected = (await client.get(f"/api/commands/{next_id}")).json()
+        assert rejected["state"] == "error" and rejected["result"] is None
+        assert rejected["error"] == "Choose a repository mapped to an enabled service"
+
+
+def test_bridge_checks_review_payload_independently(workspace):
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    for body in [{"number": 1, "publish": True}, {"number": False}, {"number": 1_000_000_000}, {}]:
+        assert not worker.valid_command(command("review", "shop", body))
+    assert not worker.valid_command(command("review", "../shop", {"number": 1}))
+
+
 def test_bridge_accepts_small_clock_lag_without_extending_expired_leases(workspace):
     _, config, store = workspace
     worker = bridge(config, store, None)
@@ -377,6 +447,8 @@ def test_snapshot_compaction_preserves_open_incidents_and_active_repairs(monkeyp
         + [{"ref": "OW-9999", "status": "open", "title": "Old open error"}],
         "repairs": [{"id": f"RF-{n:04d}", "status": "cancelled", "summary": "x" * 180} for n in range(30)]
         + [{"id": "RF-9999", "status": "coding", "summary": "Active"}],
+        "pr_reviews": [{"id": f"PR-{n:04d}", "status": "passed", "summary": "x" * 180} for n in range(30)]
+        + [{"id": "PR-9999", "status": "reviewing"}, {"id": "PR-9998", "status": "queued"}],
         "queries": [],
     }
     monkeypatch.setattr(cloud_bridge, "snapshot", lambda config: snapshot)
@@ -385,6 +457,7 @@ def test_snapshot_compaction_preserves_open_incidents_and_active_repairs(monkeyp
     assert result is not None
     assert any(i["ref"] == "OW-9999" for i in result["incidents"])
     assert any(j["id"] == "RF-9999" for j in result["repairs"])
+    assert {"PR-9999", "PR-9998"} <= {job["id"] for job in result["pr_reviews"]}
     assert len(snapshot["incidents"]) == 31
 
 

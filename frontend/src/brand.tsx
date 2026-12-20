@@ -75,12 +75,15 @@ export function workPose(status: string): MascotPose {
     case 'coding':
       return 'repairing';
     case 'publishing':
+    case 'reviewing':
       return 'glasses';
     case 'complete':
+    case 'passed':
     case 'superseded':
     case 'pr_open':
       return 'success';
     case 'failed':
+    case 'changes_requested':
     case 'blocked':
     case 'interrupted':
     case 'cancel_requested':

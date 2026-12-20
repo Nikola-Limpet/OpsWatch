@@ -649,3 +649,340 @@ describe('repair lifecycle', () => {
     expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
   });
 });
+
+describe('Local code reviews', () => {
+  const repair = {
+    id: 'RF-0023',
+    status: 'pr_open',
+    updated: 32,
+    incident: 'OW-0001',
+    pr_url: 'https://github.com/example/store/pull/27',
+  };
+  const repositories = [{ id: 'store', github: 'example/store' }];
+  const request = {
+    id: 'PR-0001',
+    repository: 'store',
+    number: 27,
+    pr_url: repair.pr_url,
+    status: 'queued' as const,
+    updated: 33,
+  };
+  const finding = {
+    role: 'bugs' as const,
+    round: 1,
+    verdict: 'changes_requested' as const,
+    summary: 'Missing empty-list guard.',
+    findings: ['app.ts:37 · handle <empty>'],
+  };
+
+  it('surfaces one actionable row per open PR with its latest findings and incident link', async () => {
+    const data = snapshotFixture();
+    data.repairs = [
+      { ...repair, pr_url: 'https://github.com/Example/Store/pull/27/' },
+    ];
+    data.pr_reviews = [
+      {
+        ...request,
+        status: 'changes_requested',
+        reviews: [
+          finding,
+          {
+            ...finding,
+            role: 'quality',
+            summary: 'A regression test is missing.',
+            findings: ['test.ts:16 · exercise an empty list'],
+          },
+        ],
+      },
+      {
+        ...request,
+        id: 'PR-0000',
+        status: 'blocked',
+        updated: 10,
+        pr_url: repair.pr_url + '/',
+        error: 'Previous review timed out.',
+      },
+    ];
+    expect(healthFor(data, false)).toMatchObject({ review: 1, blocked: 0 });
+    mount(<RepairsPage />, data);
+    const filter = screen.getByLabelText('Filter agent work');
+    await userEvent.selectOptions(filter, 'review');
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+    expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
+    expect(
+      screen.getByText('test.ts:16 · exercise an empty list'),
+    ).toBeVisible();
+    expect(
+      screen.getByRole('link', { name: /Inspect incident/ }),
+    ).toHaveAttribute('href', '/incidents?ref=OW-0001');
+    expect(screen.getByRole('link', { name: 'Review PR' })).toBeVisible();
+    await userEvent.selectOptions(filter, 'pr_reviews');
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+    expect(screen.getByText('Previous review timed out.')).toBeVisible();
+  });
+
+  it.each(['merged', 'closed'])(
+    'keeps %s PR findings in history only',
+    async (status) => {
+      const data = snapshotFixture();
+      data.repairs = [
+        {
+          ...repair,
+          status,
+          pr_url: 'https://github.com/Example/store/pull/27/',
+        },
+      ];
+      data.pr_reviews = [
+        { ...request, status: 'changes_requested', reviews: [finding] },
+      ];
+      expect(healthFor(data, false)).toMatchObject({ review: 0, blocked: 0 });
+      mount(<RepairsPage />, data);
+      const filter = screen.getByLabelText('Filter agent work');
+      await userEvent.selectOptions(filter, 'review');
+      expect(screen.queryByRole('article')).toBeNull();
+      await userEvent.selectOptions(filter, 'pr_reviews');
+      expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
+      expect(screen.getByText(`Local PR review · PR ${status}`)).toBeVisible();
+    },
+  );
+
+  it.each(['running', 'stale'])(
+    'checks the %s worker heartbeat for PR review if the monitor is stale',
+    async (status) => {
+      const data = snapshotFixture();
+      data.monitor.status = 'stale';
+      data.repair_worker = { status };
+      data.review_repositories = repositories;
+      mount(<RepairsPage />, data);
+      await userEvent.selectOptions(
+        screen.getByLabelText('Repository'),
+        'store',
+      );
+      await userEvent.type(screen.getByLabelText('PR number'), '27');
+      const button = screen.getByRole('button', { name: 'Queue review' });
+      if (status === 'running') expect(button).toBeEnabled();
+      else expect(button).toBeDisabled();
+    },
+  );
+
+  it('prefills only a mapped PR, waits for submission and prevents a duplicate request', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.repairs = [
+      repair,
+      {
+        ...repair,
+        id: 'RF-0001',
+        pr_url: 'https://github.com/example/other/pull/27',
+      },
+    ];
+    const fetch = vi.fn(async (_path: string, _init?: RequestInit) =>
+      Response.json(request),
+    );
+    vi.stubGlobal('fetch', fetch);
+    document.head.innerHTML =
+      '<meta name="opswatch-csrf" content="review-token" />';
+    mount(<RepairsPage />, data);
+    expect(screen.queryByText('Code review')).toBeNull();
+    await user.click(
+      screen.getByRole('button', { name: 'Use in local review' }),
+    );
+    expect(screen.getByLabelText('Repository')).toHaveValue('store');
+    expect(screen.getByLabelText('PR number')).toHaveValue('27');
+    expect(screen.getByLabelText('PR number')).toHaveFocus();
+    expect(fetch).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    expect(await screen.findByText('Review PR-0001 is queued.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Queue review' })).toBeDisabled();
+    expect(
+      screen.getByRole('heading', { name: 'example/store #27' }),
+    ).toBeVisible();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [path, options] = fetch.mock.calls[0];
+    expect(path).toBe('/api/reviews');
+    expect(options?.method).toBe('POST');
+    expect(new Headers(options?.headers).get('X-OpsWatch-CSRF')).toBe(
+      'review-token',
+    );
+    expect(JSON.parse(String(options?.body))).toEqual({
+      repository: 'store',
+      number: 27,
+    });
+  });
+
+  it('rejects invalid request numbers and keeps the form available after a queue failure', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    document.head.innerHTML =
+      '<meta name="opswatch-csrf" content="review-token" />';
+    const fetch = vi.fn(async () =>
+      Response.json(
+        { error: 'Daily PR review limit reached' },
+        { status: 409 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetch);
+    mount(<RepairsPage />, data);
+    await user.selectOptions(screen.getByLabelText('Repository'), 'store');
+    const input = screen.getByLabelText('PR number');
+    const button = screen.getByRole('button', { name: 'Queue review' });
+    for (const invalid of ['0', '-2', '1.5', '1e3', '9999999999']) {
+      await user.clear(input);
+      await user.type(input, invalid);
+      expect(button).toBeDisabled();
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await user.clear(input);
+    await user.type(input, '225');
+    await user.click(button);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Daily PR review limit reached',
+    );
+    expect(input).toHaveValue('225');
+    expect(button).toBeEnabled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows findings for the reviewed commit without a repair job and keeps prior failures in history', async () => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.pr_reviews = [
+      {
+        ...request,
+        id: 'PR-0002',
+        status: 'changes_requested',
+        head_sha: 'fb4386a812eebd',
+        updated: 34,
+        reviews: [finding],
+      },
+      { ...request, status: 'blocked', error: 'PR changed during review.' },
+    ];
+    expect(healthFor(data, false)).toMatchObject({
+      active: 0,
+      review: 1,
+      blocked: 0,
+    });
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('PR changed during review.')).toBeVisible();
+    await userEvent.selectOptions(
+      screen.getByLabelText('Filter agent work'),
+      'review',
+    );
+    expect(screen.queryByText('PR changed during review.')).toBeNull();
+    expect(screen.getByText('fb4386a8')).toBeVisible();
+    expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
+    expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute(
+      'href',
+      request.pr_url,
+    );
+    expect(screen.queryByText('No matching agent work')).toBeNull();
+  });
+
+  it('shows active code review in incident details and keeps old findings separate after a correction', async () => {
+    const data = snapshotFixture();
+    data.repairs = [
+      { ...repair, id: 'RF-0002', status: 'superseded', updated: 47 },
+      {
+        ...repair,
+        status: 'reviewing',
+        review_round: 2,
+        check_count: 3,
+        reviews: [finding],
+      },
+    ];
+    expect(healthFor(data, false).active).toBe(1);
+    mount(<IncidentsPage />, data);
+    const detail = within(
+      screen.getByRole('complementary', { name: 'Selected incident' }),
+    );
+    expect(detail.getByText('Reviewing code')).toBeVisible();
+    expect(detail.getByText('3 required checks passed')).toBeVisible();
+    expect(detail.getByText(/Review round 2 · 0 of 2/)).toBeVisible();
+    expect(detail.getByText('Code review').closest('li')).toHaveAttribute(
+      'aria-current',
+      'step',
+    );
+    expect(
+      detail.queryByRole('button', { name: /Investigate|Retry fix/ }),
+    ).toBeNull();
+    expect(detail.getByText('Missing empty-list guard.')).not.toBeVisible();
+    await userEvent.click(detail.getByText('View first review round'));
+    expect(detail.getByText('Missing empty-list guard.')).toBeVisible();
+  });
+
+  it('ties both passing repair reviews to the original commit', () => {
+    const data = snapshotFixture();
+    const pass = { round: 1, verdict: 'pass' as const, findings: [] };
+    data.repairs = [
+      {
+        ...repair,
+        commit_sha: 'fb4386a8'.padEnd(40, '0'),
+        reviews: [
+          { ...pass, role: 'bugs', summary: 'Covers empty responses.' },
+          { ...pass, role: 'quality', summary: 'Uses the existing parser.' },
+        ],
+      },
+    ];
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('fb4386a8')).toHaveAttribute(
+      'title',
+      data.repairs[0].commit_sha,
+    );
+    expect(screen.getAllByText('Passed')).toHaveLength(2);
+    expect(screen.getByText('Covers empty responses.')).toBeVisible();
+    expect(screen.getByText('Uses the existing parser.')).toBeVisible();
+  });
+
+  it('explains a blocked review without suggesting a PR was opened', () => {
+    const data = snapshotFixture();
+    data.repairs = [
+      {
+        ...repair,
+        status: 'blocked',
+        blocked_phase: 'reviewing',
+        pr_url: null,
+        reviews: [
+          finding,
+          {
+            round: 1,
+            role: 'quality',
+            verdict: 'blocked',
+            summary: 'The quality reviewer timed out.',
+            findings: [],
+          },
+        ],
+      },
+    ];
+    mount(<RepairsPage />, data);
+    expect(screen.getByText('Review blocked')).toBeVisible();
+    expect(screen.getByText('The quality reviewer timed out.')).toBeVisible();
+    expect(screen.getByText('Changes requested')).toBeVisible();
+    expect(screen.queryByRole('link', { name: 'Review PR' })).toBeNull();
+  });
+
+  it('links a recorded query only to the most recent incident with the same target and key', () => {
+    const data = snapshotFixture();
+    const incident = {
+      ...data.incidents[0],
+      kind: 'query performance',
+      key: 'query:1',
+      target: 'db',
+    };
+    data.incidents = [
+      { ...incident, ref: 'OW-0002', key: 'query:2' },
+      { ...incident, ref: 'OW-0003', target: 'db2' },
+      { ...incident, ref: 'OW-0004', updated: 123 },
+      incident,
+    ];
+    data.queries = [
+      { ...incident, name: 'Orders', checked: 1234, healthy: false },
+    ];
+    mount(<QueriesPage />, data);
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      '/incidents?ref=OW-0001',
+    );
+  });
+});

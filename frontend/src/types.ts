@@ -43,6 +43,7 @@ export interface Incident {
   id?: number;
   ref: string;
   target: string;
+  key?: string;
   title: string;
   kind: string;
   status: string;
@@ -66,6 +67,30 @@ export interface Investigation {
   title?: string;
   service?: string;
 }
+export interface CodeReview {
+  role: 'bugs' | 'quality';
+  round: number;
+  verdict: 'pass' | 'changes_requested' | 'blocked';
+  summary: string;
+  findings: string[];
+}
+export interface PullRequestReview {
+  id: string;
+  repository: string;
+  number: number;
+  pr_url: string;
+  status:
+    | 'queued'
+    | 'reviewing'
+    | 'passed'
+    | 'changes_requested'
+    | 'blocked'
+    | 'interrupted';
+  reviews?: CodeReview[];
+  head_sha?: string | null;
+  updated: number;
+  error?: string | null;
+}
 export interface Repair {
   id: string;
   incident: string;
@@ -78,6 +103,10 @@ export interface Repair {
   retried_by?: string | null;
   prior_pr?: string | null;
   failed_check?: string | null;
+  check_count?: number;
+  commit_sha?: string | null;
+  reviews?: CodeReview[];
+  review_round?: number;
   legacy_destination?: boolean;
   reviewable?: boolean;
   superseded_by?: string | null;
@@ -111,6 +140,8 @@ export interface Snapshot {
   history_limited?: boolean;
   queries: QuerySample[];
   repairs: Repair[];
+  review_repositories?: { id: string; github: string }[];
+  pr_reviews?: PullRequestReview[];
   investigations?: Investigation[];
   repair_incidents?: Incident[];
   automation?: {

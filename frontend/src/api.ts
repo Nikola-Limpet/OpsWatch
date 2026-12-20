@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { workActive } from './features/monitoring/work-status';
 import type { Snapshot } from './types';
 
 const HTTP_TIMEOUT_MS = 30_000;
@@ -200,9 +201,9 @@ export function useSnapshot() {
     },
     staleTime: 20_000,
     refetchInterval: (query) =>
-      query.state.data?.investigations?.some((job) =>
-        ['queued', 'running'].includes(job.status),
-      )
+      query.state.data?.investigations?.some(workActive) ||
+      query.state.data?.repairs?.some(workActive) ||
+      query.state.data?.pr_reviews?.some(workActive)
         ? 3000
         : 30_000,
     refetchOnWindowFocus: true,

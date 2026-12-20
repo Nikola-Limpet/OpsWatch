@@ -139,7 +139,8 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
         </div>
         <p className="muted">
           Saved preferences guide investigations, reports, and improvement
-          proposals.
+          proposals. Local reviewers use your principles, review focus and
+          verification expectations.
         </p>
       </div>
       <form
@@ -662,7 +663,7 @@ const stages = {
   },
   plan: {
     owner: "Repair worker",
-    result: "For eligible incidents with a mapped repository, the worker tests a change in isolation. Review the checks and any draft pull request before merging.",
+    result: "The local worker tests each fix in isolation. Two agents independently review bugs and code quality. If they request changes, the worker can correct the fix once and repeat the checks and reviews. Both reviews must pass before it opens a draft PR. From Agent work you can also review an existing PR without changing GitHub.",
     action: "Review agent work",
     href: "/agents",
   },

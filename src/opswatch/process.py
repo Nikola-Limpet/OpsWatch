@@ -37,27 +37,33 @@ async def run(
                 raise RuntimeError(f"{argv[0]} exceeded the output limit")
         return result.decode("utf-8", errors="replace")
 
-    async def execute():
+    async def write():
         if stdin is not None:
             process.stdin.write(stdin.encode())
             await process.stdin.drain()
             process.stdin.close()
-        stdout, stderr, code = await asyncio.gather(
-            read(process.stdout), read(process.stderr), process.wait()
-        )
-        if code:
-            raise RuntimeError(f"{argv[0]} exited {code}: {redact_text(stderr or stdout, 700)}")
-        return stdout
 
+    # Drain both pipes while sending a potentially large diff. If one reader hits
+    # the cap, cancel its siblings before draining the killed child to EOF.
+    tasks = [
+        asyncio.create_task(operation)
+        for operation in (read(process.stdout), read(process.stderr), write(), process.wait())
+    ]
     try:
-        return await asyncio.wait_for(execute(), timeout)
-    finally:
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await process.wait()
+        stdout, stderr, _, code = await asyncio.wait_for(asyncio.gather(*tasks), timeout)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await process.communicate()
+        raise
+    if code:
+        raise RuntimeError(f"{argv[0]} exited {code}: {redact_text(stderr or stdout, 700)}")
+    return stdout
 
 
 def parse_json(text: str) -> Any:

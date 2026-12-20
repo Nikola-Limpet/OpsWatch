@@ -6,13 +6,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { Mascot } from '../brand';
-import {
-  age,
-  jobPresentation,
-  latestRepairs,
-  repairBlocked,
-  number,
-} from '../components';
+import { age, number } from '../components';
+import { agentWork } from '../features/monitoring/work-status';
 import type { Service, Snapshot } from '../types';
 import { Alert, AlertDescription } from './ui/alert';
 import { Badge } from './ui/badge';
@@ -25,24 +20,20 @@ export function healthFor(data: Snapshot, failed: boolean) {
       .filter((item) => item.status === 'open' && item.kind === 'monitoring')
       .map((item) => item.target),
   );
-  const investigations = data.investigations ?? [];
+  const work = agentWork(data);
   return {
     fresh,
     healthy: fresh ? data.summary.healthy : 0,
     attention: fresh ? data.summary.attention : 0,
     unknown: fresh ? data.summary.unknown : data.summary.total,
     gaps,
-    active:
-      data.repairs.filter((job) => jobPresentation(job).active).length +
-      investigations.filter((job) => ['queued', 'running'].includes(job.status))
-        .length,
-    review: data.repairs.filter((job) => job.status === 'pr_open').length,
-    blocked:
-      [...latestRepairs(data.repairs).values()].filter(repairBlocked).length +
-      investigations.filter((job) =>
-        ['failed', 'interrupted'].includes(job.status),
-      ).length,
-    worker: fresh ? data.repair_worker?.status || 'unverified' : 'unverified',
+    active: work.filter((item) => item.active).length,
+    review: work.filter((item) => item.review).length,
+    blocked: work.filter((item) => item.blocked).length,
+    worker:
+      fresh || (!failed && data.repair_worker?.status === 'running')
+        ? data.repair_worker?.status || 'unverified'
+        : 'unverified',
   };
 }
 

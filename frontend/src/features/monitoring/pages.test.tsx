@@ -579,6 +579,21 @@ describe('repair lifecycle', () => {
     expect(screen.queryByRole('link', { name: /Review PR|View PR/ })).toBeNull();
   });
 
+  it.each([
+    ['blocked', false], ['blocked', true], ['cancelled', false], ['cancelled', true],
+  ] as const)('keeps a safe legacy %s retry available with newer failure %s', (status, newer) => {
+    const data = snapshotFixture();
+    // The server sends no review flags for ordinary unpublished attempts,
+    // including those saved before repository destinations were recorded.
+    data.repairs = [{ id: job.id, incident: job.incident, updated: 20, status }];
+    if (newer) data.repairs.push({
+      id: 'RF-0013', incident: job.incident, updated: 21, status: 'blocked', blocked_phase: 'validating',
+    });
+    mount(<IncidentsPage />, data);
+    expect(screen.getByRole('button', { name: 'Retry fix' })).toBeEnabled();
+    expect(screen.queryByText(/opswatch retry-repair/)).toBeNull();
+  });
+
   it.each(['blocked', 'cancelled'])('offers only local review after a %s reviewed retry', (status) => {
     const data = snapshotFixture();
     data.repairs = [

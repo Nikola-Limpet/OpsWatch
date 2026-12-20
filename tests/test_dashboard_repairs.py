@@ -87,6 +87,49 @@ def test_public_retry_hint_keeps_publication_data_private(repair_dashboard, stat
         assert "commit_sha" not in public and "destination" not in public
 
 
+@pytest.mark.parametrize("status", ["blocked", "cancelled"])
+@pytest.mark.parametrize("newer", [True, False])
+def test_older_unpublished_failures_do_not_hide_an_allowed_fix(repair_dashboard, status, newer):
+    from opswatch.dashboard import public_repair, snapshot
+
+    config, store, item = repair_dashboard
+    jobs = Repairs(config, store)
+    legacy = jobs.enqueue(item["ref"], "owner")
+    jobs.update(legacy["id"], status)
+    with store.db:
+        store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload, '$.destination')")
+    old = jobs.get(legacy["id"])
+    assert "destination" not in old
+    assert "legacy_destination" not in public_repair(old)
+    if newer:
+        next_job = jobs.enqueue(item["ref"], "owner")
+        jobs.update(next_job["id"], "blocked", blocked_phase="validating")
+    attempts = snapshot(config)["repairs"]
+    assert len(attempts) == (2 if newer else 1)
+    assert all("legacy_destination" not in row for row in attempts)
+    assert all("reviewable" not in row for row in attempts)
+    fresh = jobs.enqueue(item["ref"], "dashboard")
+    assert fresh["status"] == "queued"
+    assert fresh["id"] not in {row["id"] for row in attempts}
+
+
+@pytest.mark.parametrize("key", ["commit_sha", "retry_of", "prior_pr", "changed_files", "checks"])
+def test_uncertain_older_blocked_attempt_still_refuses_an_ordinary_fix(repair_dashboard, key):
+    from opswatch.dashboard import public_repair
+
+    config, store, item = repair_dashboard
+    jobs = Repairs(config, store)
+    legacy = jobs.enqueue(item["ref"], "owner")
+    jobs.update(legacy["id"], "blocked", **{key: "previous"})
+    with store.db:
+        store.db.execute("UPDATE repair_jobs SET payload=json_remove(payload, '$.destination')")
+    public = public_repair(jobs.get(legacy["id"]))
+    assert public["legacy_destination"]
+    assert public["reviewable"] is False
+    with pytest.raises(ValueError, match="locally"):
+        jobs.enqueue(item["ref"], "dashboard")
+
+
 def test_legacy_failure_diagnostics_stay_local(repair_dashboard):
     from opswatch.dashboard import public_repair
 

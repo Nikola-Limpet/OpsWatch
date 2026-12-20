@@ -25,7 +25,7 @@ from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
 from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent, recent_sample
 from .redact import sanitize
-from .repairs import Repairs, missing_failure_evidence, reviewable_outcome
+from .repairs import Repairs, missing_failure_evidence, requires_local_review, reviewable_outcome
 from .selection import projects, refresh_selection, set_selection
 from .storage import Store
 from .studio_api import read_studio_action
@@ -76,7 +76,7 @@ def public_repair(job: dict) -> dict:
         ):
             error = "The worker stopped at this step. Inspect the local repair log for details."
         details["error"] = error
-    if job["status"] in {"closed", "interrupted", "blocked", "cancelled"}:
+    if job["status"] in {"closed", "interrupted"} or requires_local_review(job):
         details["reviewable"] = reviewable_outcome(job)
         if not job.get("destination"):
             details["legacy_destination"] = True

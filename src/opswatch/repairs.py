@@ -61,6 +61,11 @@ def _review_link(job: dict) -> bool:
     return any(job.get(field) for field in ("retry_of", "retried_by", "prior_pr", "reviewed_by"))
 
 
+def requires_local_review(job: dict) -> bool:
+    """A missing legacy destination alone does not prevent a new mapped fix."""
+    return job["status"] in {"blocked", "cancelled"} and (_review_link(job) or not _unpublished_failure(job))
+
+
 def missing_failure_evidence(item: dict) -> str:
     evidence = item.get("evidence") or {}
     if (
@@ -363,9 +368,7 @@ class Repairs:
             existing = self.decode(row)
             if not _same_incident(existing.get("evidence", {}), item):
                 continue
-            if existing["status"] in {"blocked", "cancelled"} and (
-                _review_link(existing) or not _unpublished_failure(existing)
-            ):
+            if requires_local_review(existing):
                 if automatic:
                     return existing
                 raise ValueError("Review the latest repair locally before retrying.")

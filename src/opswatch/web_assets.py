@@ -11,6 +11,14 @@ from starlette.responses import FileResponse, HTMLResponse, Response
 SPA_PATHS = ("/", "/projects", "/incidents", "/agents", "/queries", "/studio", "/reports", "/workflow")
 FONT_NAMES = {"geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
 WEB_NOTICES = "THIRD-PARTY-LICENSES.txt"
+# Minimal serverless images may have no system MIME database.
+WEB_MEDIA_TYPES = {
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+}
 ASSET_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*\Z")
 
 
@@ -27,11 +35,12 @@ def frontend_page(assets: Path, token: str) -> HTMLResponse:
 
 
 def frontend_asset(assets: Path, name: str) -> Response:
+    suffix = Path(name).suffix
     if name in FONT_NAMES:
         path = assets / name
     elif name == WEB_NOTICES:
         path = assets / "web" / "assets" / name
-    elif ASSET_PATH.fullmatch(name) and Path(name).suffix in {".js", ".css", ".woff2", ".svg", ".webp"}:
+    elif ASSET_PATH.fullmatch(name) and suffix in WEB_MEDIA_TYPES:
         directory = (assets / "web" / "assets").resolve()
         path = (directory / name).resolve()
         if not path.is_relative_to(directory):
@@ -40,4 +49,4 @@ def frontend_asset(assets: Path, name: str) -> Response:
         return Response(status_code=404)
     if not path.is_file():
         return Response(status_code=404)
-    return FileResponse(path)
+    return FileResponse(path, media_type=WEB_MEDIA_TYPES.get(suffix, "text/plain"))

@@ -199,6 +199,22 @@ def postgres():
     return relay
 
 
+def test_postgres_only_advertises_icons_after_the_bridge_uploads_them(postgres):
+    snapshot = copy.deepcopy(SNAPSHOT)
+    snapshot["services"][0]["favicon"] = "/favicons/api"
+    snapshot["projects"][0]["services"][0]["favicon"] = "/favicons/api"
+    postgres.sync({"snapshot": snapshot})
+    before, timestamp = postgres.read_snapshot()
+    assert before["services"][0]["favicon"] is None
+    assert before["projects"][0]["services"][0]["favicon"] is None
+
+    postgres.clock = lambda: 1020.0
+    postgres.sync({"icons": [{"target": "api", "data": b"icon", "content_type": "image/png"}]})
+    after, same_timestamp = postgres.read_snapshot()
+    assert after == snapshot
+    assert timestamp == same_timestamp == 1000.0
+
+
 def test_postgres_durability_ordered_leases_expiry_and_idempotent_results(postgres):
     first = postgres.enqueue("fix", "OW-0001", {}, str(uuid4()))
     second = postgres.enqueue("services", "api", {"enabled": False})

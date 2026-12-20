@@ -523,6 +523,91 @@ async def test_removed_application_fails_queued_work_before_spending_agent_budge
     assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 0
 
 
+async def test_worker_resumes_queued_work_after_a_temporary_write_lock(workspace, monkeypatch, caplog):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    worker = module.StudioWorker(config)
+    stop = asyncio.Event()
+    attempts = 0
+    claim = worker._claim
+
+    def claim_with_contention(current):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # A competing connection holds the write lock just as the worker claims work.
+            with store.db:
+                store.db.execute("BEGIN IMMEDIATE")
+                current.db.execute("PRAGMA busy_timeout = 0")
+                return claim(current)
+        return claim(current)
+
+    async def invoke(self, prompt):
+        return "Recovered report"
+
+    monkeypatch.setattr(worker, "_claim", claim_with_contention)
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    original_run = worker.run_once
+
+    async def finish_after_job():
+        if await original_run():
+            stop.set()
+
+    monkeypatch.setattr(worker, "run_once", finish_after_job)
+    await asyncio.wait_for(worker.serve(stop), 6)
+    assert attempts == 2
+    assert "Studio database busy" in caplog.text
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+    result = action(studio, "report_read", {"report_id": queued["report"]["id"]})
+    assert result["report"]["status"] == "succeeded"
+
+
+async def test_busy_heartbeat_preserves_an_inflight_response(workspace, monkeypatch):
+    module, config, store, studio = workspace
+    queued = action(studio, "report_create")
+    started, missed = asyncio.Event(), asyncio.Event()
+    original_set = Store.set
+
+    async def invoke(self, prompt):
+        started.set()
+        await asyncio.wait_for(missed.wait(), 3)
+        return "Saved after contention"
+
+    def set_with_contention(current, key, value):
+        if key == "studio_heartbeat" and started.is_set() and not missed.is_set():
+            with store.db:
+                store.db.execute("BEGIN IMMEDIATE")
+                current.db.execute("PRAGMA busy_timeout = 0")
+                try:
+                    original_set(current, key, value)
+                except sqlite3.OperationalError:
+                    missed.set()
+                    raise
+        return original_set(current, key, value)
+
+    monkeypatch.setattr(Agent, "invoke", invoke)
+    monkeypatch.setattr(Store, "set", set_with_contention)
+    await module.StudioWorker(config).run_once()
+    assert missed.is_set()
+    report = action(studio, "report_read", {"report_id": queued["report"]["id"]})["report"]
+    assert report["content"] == "Saved after contention"
+    assert store.db.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 1
+
+
+async def test_worker_propagates_non_lock_database_failures(workspace, monkeypatch):
+    module, config, store, _ = workspace
+    worker = module.StudioWorker(config)
+
+    async def missing_table():
+        store.db.execute("SELECT * FROM missing_studio_table")
+
+    monkeypatch.setattr(worker, "run_once", missing_table)
+    stop = asyncio.Event()
+    async with asyncio.timeout(2):
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            await worker.serve(stop)
+
+
 async def test_normal_worker_stop_interrupts_work_without_raising(workspace, monkeypatch):
     module, config, _, studio = workspace
     queued = action(studio, "report_create")

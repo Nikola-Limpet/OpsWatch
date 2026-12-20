@@ -212,6 +212,35 @@ async def test_unexpected_processing_failure_creates_a_monitor_alert(tmp_path, m
     store.close()
 
 
+async def test_processing_failure_respects_target_interval_and_recovers(tmp_path, monkeypatch):
+    target = Target(id="api", name="API", kind="http", url="https://api.example.com", interval_seconds=90)
+    cfg = Config(targets=[target], recoveries_before_alert=1)
+    store = Store(str(tmp_path))
+    calls = []
+
+    async def collect(t):
+        calls.append(t.id)
+        if len(calls) == 1:
+            raise RuntimeError("Malformed event")
+        return [Observation(t.id, "collector", "monitoring", True, "Connected")], []
+
+    async with httpx.AsyncClient() as client:
+        service = Service(cfg, store, client)
+        monkeypatch.setattr(service.collector, "collect", collect)
+        started = time.monotonic()
+        await service.cycle()
+        await service.cycle()
+        assert calls == ["api"]
+        assert started + 90 <= service.next_check["api"] <= time.monotonic() + 90
+        assert store.incidents()[0]["occurrences"] == 1
+
+        service.next_check["api"] = time.monotonic() - 1
+        await service.cycle()
+        assert calls == ["api", "api"]
+        assert store.incidents() == []
+    store.close()
+
+
 def test_retried_outage_stays_before_its_recovery_but_other_incidents_can_deliver(tmp_path):
     store = Store(str(tmp_path))
     cfg = Config(failures_before_alert=1, recoveries_before_alert=1)

@@ -1,8 +1,5 @@
 import { Button } from '@/components/ui/button';
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select';
+import { SelectMenu } from '@/components/select-menu';
 import { useRef, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { PullRequestLink, RepairOutcome } from './repair-outcome';
@@ -27,6 +24,15 @@ import {
   jobPresentation,
   RepairProgress,
 } from '../../components';
+
+const workFilters = [
+  { value: 'all', label: 'All work' },
+  { value: 'active', label: 'Active' },
+  { value: 'review', label: 'Pull requests to review' },
+  { value: 'pr_reviews', label: 'Local PR reviews' },
+  { value: 'blocked', label: 'Blocked or interrupted' },
+  { value: 'completed', label: 'Finished attempts' },
+];
 
 export function RepairsPage() {
   const query = useSnapshot();
@@ -72,26 +78,12 @@ export function RepairsPage() {
             · Active attempts and recent outcomes
           </p>
         </div>
-        <NativeSelect
+        <SelectMenu
           aria-label="Filter agent work"
           value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-        >
-          <NativeSelectOption value="all">All work</NativeSelectOption>
-          <NativeSelectOption value="active">Active</NativeSelectOption>
-          <NativeSelectOption value="review">
-            Pull requests to review
-          </NativeSelectOption>
-          <NativeSelectOption value="pr_reviews">
-            Local PR reviews
-          </NativeSelectOption>
-          <NativeSelectOption value="blocked">
-            Blocked or interrupted
-          </NativeSelectOption>
-          <NativeSelectOption value="completed">
-            Finished attempts
-          </NativeSelectOption>
-        </NativeSelect>
+          onValueChange={setFilter}
+          options={workFilters}
+        />
       </div>
       <ReviewForm
         ref={form}

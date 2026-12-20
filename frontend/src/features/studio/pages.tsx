@@ -1,8 +1,12 @@
 import { Button } from "@/components/ui/button";
 import {
-  NativeSelect,
-  NativeSelectOption,
-} from "@/components/ui/native-select";
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
@@ -154,20 +158,16 @@ export function StudioPage() {
                 orientation="horizontal"
               >
                 <FieldLabel htmlFor="studio-playbook">Playbook</FieldLabel>
-                <NativeSelect
+                <SelectMenu
                   id="studio-playbook"
                   aria-label="Pstack playbook"
                   value={playbook}
-                  onChange={(event) =>
-                    setPlaybook(event.target.value as PlaybookId)
-                  }
-                >
-                  {data.pstack.playbooks.map((item) => (
-                    <NativeSelectOption key={item.id} value={item.id}>
-                      {item.title}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
+                  onValueChange={(value) => setPlaybook(value as PlaybookId)}
+                  options={data.pstack.playbooks.map((item) => ({
+                    value: item.id,
+                    label: item.title,
+                  }))}
+                />
               </Field>
             ) : null}
             <WorkerState worker={data.worker} />
@@ -204,13 +204,17 @@ export function StudioPage() {
                   <span className="sr-only">Search sessions</span>
                 </InputGroupAddon>
               </InputGroup>
-              <label className="studio-archive-toggle">
+              <Field
+                className="studio-archive-toggle"
+                orientation="horizontal"
+              >
                 <Checkbox
+                  id="show-archived"
                   checked={archived}
                   onCheckedChange={(checked) => setArchived(checked === true)}
                 />
-                Show archived
-              </label>
+                <FieldLabel htmlFor="show-archived">Show archived</FieldLabel>
+              </Field>
               <div className="studio-session-list">
                 {sessions.length ? (
                   sessions.map((session) => (
@@ -248,21 +252,25 @@ export function StudioPage() {
                     </Button>
                   ))
                 ) : (
-                  <div className="studio-empty-list">
-                    <MessageSquare size={23} />
-                    <h3>
+                  <Empty>
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <MessageSquare aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>
                       {search
                         ? "No matching sessions"
                         : archived
                           ? "No archived sessions"
                           : "No saved sessions"}
-                    </h3>
-                    <p>
+                      </EmptyTitle>
+                      <EmptyDescription>
                       {search
                         ? "Try a different search."
                         : "Choose an agent role and scope, then create a session."}
-                    </p>
-                  </div>
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 )}
               </div>
               <OlderRecords

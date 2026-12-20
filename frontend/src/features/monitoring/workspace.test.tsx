@@ -193,7 +193,19 @@ describe('Monitoring workspace', () => {
     expect(router.state.location.search).toEqual({ ref: 'OW-0001' });
     expect(heading).toBeInTheDocument();
   });
+  it('moves focus to the page after choosing a mobile destination', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    const { user, router } = renderWorkspace('/projects');
+    await user.click(await screen.findByRole('button', { name: 'Open menu' }));
+    await user.click(await screen.findByRole('link', { name: 'Incidents' }));
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe('/incidents'),
+    );
+    expect(screen.queryByRole('navigation')).toBeNull();
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
   it('allows the mobile navigation to be dismissed with Escape', async () => {
+    vi.stubGlobal('innerWidth', 390);
     const { user } = renderWorkspace('/projects');
     const toggle = await screen.findByRole('button', { name: 'Open menu' });
     await user.click(toggle);
@@ -204,7 +216,7 @@ describe('Monitoring workspace', () => {
     expect(within(nav).getByRole('link', { name: 'Projects' })).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(toggle).toHaveFocus();
+    await waitFor(() => expect(toggle).toHaveFocus());
   });
   it('keeps collection gaps separate from recorded health and reports stale workers explicitly', async () => {
     const data = snapshotFixture();
@@ -248,7 +260,9 @@ describe('Monitoring workspace', () => {
   it('keeps search, focus and queue position when the browser returns from the incident URL', async () => {
     vi.stubGlobal(
       'matchMedia',
-      vi.fn(() => ({ matches: true })),
+      vi.fn(() =>
+        Object.assign(new EventTarget(), { matches: true }),
+      ),
     );
     const { user, router } = renderWorkspace();
     const search = await screen.findByRole('searchbox', {

@@ -1,8 +1,5 @@
 import { Badge } from "@/components/ui/badge";
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from "@/components/ui/native-select";
+import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { useState } from "react";
 import { ArrowUpRight, BookOpen } from "lucide-react";
@@ -62,17 +59,15 @@ export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
             <FieldLabel htmlFor="workflow-playbook">
               Inspect a playbook
             </FieldLabel>
-            <NativeSelect
+            <SelectMenu
               id="workflow-playbook"
               value={playbook?.id ?? ""}
-              onChange={(event) => setSelected(event.target.value)}
-            >
-              {catalog.playbooks.map((item) => (
-                <NativeSelectOption key={item.id} value={item.id}>
-                  {item.title}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
+              onValueChange={setSelected}
+              options={catalog.playbooks.map((item) => ({
+                value: item.id,
+                label: item.title,
+              }))}
+            />
           </Field>
           {playbook ? (
             <>

@@ -2,9 +2,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  NativeSelect,
-  NativeSelectOption,
-} from "@/components/ui/native-select";
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -49,6 +53,11 @@ import {
   useStudioAction,
   useStudioCollection,
 } from "./queries";
+
+const stateOptions = problemStates.map((value) => ({
+  value,
+  label: value[0].toUpperCase() + humanize(value).slice(1),
+}));
 import { PstackGuide } from "./pstack";
 
 type PreferenceFields =
@@ -461,20 +470,15 @@ function ProblemReview({ problem }: { problem: Problem }) {
             <FieldLabel htmlFor={`problem-status-${problem.id}`}>
               Review status
             </FieldLabel>
-            <NativeSelect
+            <SelectMenu
               id={`problem-status-${problem.id}`}
               value={status}
-              onChange={(event) => {
+              onValueChange={(value) => {
                 setSaved(false);
-                setStatus(event.target.value as ProblemStatus);
+                setStatus(value as ProblemStatus);
               }}
-            >
-              {problemStates.map((state) => (
-                <NativeSelectOption key={state} value={state}>
-                  {humanize(state)}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
+              options={stateOptions}
+            />
           </Field>
           <Field className="studio-field">
             <FieldLabel htmlFor={`problem-notes-${problem.id}`}>
@@ -580,19 +584,16 @@ function ProblemStack({
         </p>
         <Field className="studio-problem-filter" orientation="horizontal">
           <FieldLabel htmlFor="problem-filter">Show</FieldLabel>
-          <NativeSelect
+          <SelectMenu
             id="problem-filter"
             value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-          >
-            <NativeSelectOption value="open">Open problems</NativeSelectOption>
-            <NativeSelectOption value="all">All problems</NativeSelectOption>
-            {problemStates.map((state) => (
-              <NativeSelectOption key={state} value={state}>
-                {humanize(state)}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
+            onValueChange={setFilter}
+            options={[
+              { value: "open", label: "Open problems" },
+              { value: "all", label: "All problems" },
+              ...stateOptions,
+            ]}
+          />
         </Field>
       </div>
       {visible.length ? (
@@ -624,19 +625,23 @@ function ProblemStack({
           ) : null}
         </div>
       ) : (
-        <div className="studio-empty-list">
-          <ClipboardList size={25} />
-          <h3>
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ClipboardList aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>
             {problems.length
               ? "No problems in this view"
               : "No problems proposed yet"}
-          </h3>
-          <p>
+            </EmptyTitle>
+            <EmptyDescription>
             {problems.length
               ? "Choose another status to inspect saved problems."
               : "Run the improvement agent to turn recorded evidence into proposals you can review."}
-          </p>
-        </div>
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       )}
       <OlderRecords
         label="problems"

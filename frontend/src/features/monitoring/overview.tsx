@@ -13,7 +13,9 @@ import {
   timestamp,
 } from '../../components';
 import { orderedServices } from '@/components/monitoring-summary';
+import { Hint } from '@/components/hint';
 import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
 import {
   Card,
   CardContent,
@@ -92,14 +94,15 @@ export function OverviewPage() {
                         <div className="service-cell">
                           <Avatar service={service} />
                           <div>
-                            <button
+                            <Button
+                              variant="link"
                               className="service-button"
                               aria-label={`View ${service.name} evidence`}
                               aria-describedby={`environment-${service.id}`}
                               onClick={() => setEvidence(service)}
                             >
                               {service.name}
-                            </button>
+                            </Button>
                             <span
                               className="service-sub"
                               id={`environment-${service.id}`}
@@ -170,9 +173,9 @@ export function OverviewPage() {
                       {data.services.find((s) => s.id === incident.target)
                         ?.name || incident.target}
                     </strong>
-                    <time title={timestamp(incident.updated, data.timezone)}>
-                      {age(incident.updated)}
-                    </time>
+                    <Hint label={timestamp(incident.updated, data.timezone)}>
+                      <time>{age(incident.updated)}</time>
+                    </Hint>
                   </div>
                   <p>{incident.title}</p>
                   <div>
@@ -215,16 +218,13 @@ export function OverviewPage() {
                       <span>{service.name}</span>
                       <strong>{number(value)} ms</strong>
                     </div>
-                    <progress
+                    <Progress
                       className="response-track"
                       data-slow={value > service.threshold_ms}
                       aria-label={`${service.name} response in milliseconds`}
-                      value={value}
-                      max={scale}
+                      value={(value / scale) * 100}
                       aria-valuetext={`${number(value)} milliseconds, threshold ${number(service.threshold_ms)} milliseconds`}
-                    >
-                      {number(value)} ms
-                    </progress>
+                    />
                   </div>
                 );
               })}

@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReportsPage, StudioPage, WorkflowPage } from "./pages";
 import { studioKeys } from "./queries";
+import { choose } from "../../test/select";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 const api = vi.hoisted(() => ({
   request: vi.fn(),
@@ -123,7 +125,9 @@ function mount(component: React.ReactNode) {
     },
   });
   const view = render(
-    <QueryClientProvider client={client}>{component}</QueryClientProvider>,
+    <QueryClientProvider client={client}>
+      <TooltipProvider>{component}</TooltipProvider>
+    </QueryClientProvider>,
   );
   return { ...view, client };
 }
@@ -446,10 +450,9 @@ describe("persistent Studio interfaces", () => {
       },
     });
     mount(<StudioPage />);
-    const disclosure = (
-      await screen.findByText("Model input coverage")
-    ).closest("details");
-    expect(disclosure).toHaveAttribute("open");
+    expect(
+      await screen.findByRole("button", { name: /Model input coverage/ }),
+    ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("Services").parentElement).toHaveTextContent(
       "None recorded",
     );
@@ -499,8 +502,8 @@ describe("persistent Studio interfaces", () => {
       await screen.findByRole("radio", { name: "Improvement agent" }),
     );
     const playbook = screen.getByRole("combobox", { name: "Pstack playbook" });
-    expect((playbook as HTMLSelectElement).value).toBe("reflection");
-    await user.selectOptions(playbook, "perf-issue");
+    expect(playbook).toHaveTextContent("Reflection");
+    await choose(playbook, "Performance issue", user);
     await user.click(screen.getByRole("button", { name: "New session" }));
     await waitFor(() =>
       expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
@@ -1075,10 +1078,7 @@ describe("persistent Studio interfaces", () => {
     });
     mount(<WorkflowPage />);
     await screen.findByRole("heading", { name: "Review repeated errors" });
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: "Review status" }),
-      "accepted",
-    );
+    await choose(screen.getByRole("combobox", { name: "Review status" }), "Accepted", user);
     await user.type(
       screen.getByRole("textbox", { name: "Your review notes" }),
       "Investigate next",
@@ -1099,15 +1099,41 @@ describe("persistent Studio interfaces", () => {
     const user = userEvent.setup();
     mount(<ReportsPage />);
     await screen.findByRole("heading", { name: "Reports" });
-    await user.selectOptions(
-      await screen.findByLabelText("Reporting period"),
-      "custom",
-    );
+    await choose(await screen.findByLabelText("Reporting period"), "Custom window", user);
     await user.click(screen.getByRole("button", { name: "Generate report" }));
     await screen.findByText(/Choose a start and end time/);
     expect(api.action).not.toHaveBeenCalledWith(
       "/api/studio/actions",
       expect.objectContaining({ action: "report_create" }),
+    );
+  });
+  it("sends the custom report window chosen from the calendar", async () => {
+    const user = userEvent.setup();
+    mount(<ReportsPage />);
+    await choose(await screen.findByLabelText("Reporting period"), "Custom window", user);
+    const year = new Date().getFullYear();
+    const month = new Date().getMonth();
+    for (const [label, day] of [["Start time", 10], ["End time", 12]] as const) {
+      await user.click(screen.getByLabelText(label));
+      const date = new Date(year, month, day).toLocaleDateString();
+      await user.click(
+        document.querySelector<HTMLElement>(`[data-day="${date}"]`)!,
+      );
+      await waitFor(() => expect(screen.queryByRole("grid")).toBeNull());
+    }
+    fireEvent.change(screen.getByLabelText("End time, time of day"), {
+      target: { value: "14:30" },
+    });
+    await user.click(screen.getByRole("button", { name: "Generate report" }));
+    await waitFor(() =>
+      expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
+        action: "report_create",
+        payload: expect.objectContaining({
+          period: "custom",
+          window_start: new Date(year, month, 10).getTime() / 1000,
+          window_end: new Date(year, month, 12, 14, 30).getTime() / 1000,
+        }),
+      }),
     );
   });
 });

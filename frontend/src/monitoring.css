@@ -45,7 +45,7 @@
 .workspace-toolbar [data-slot='toggle-group-item'] span {
   font-variant-numeric: tabular-nums;
 }
-.workspace-toolbar [data-slot='native-select-wrapper'] {
+.workspace-toolbar [data-slot='select-trigger'] {
   width: 100%;
 }
 .incidents-list {
@@ -86,9 +86,22 @@
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+/* These buttons stretch over their whole row or cell. The shared press offset
+   would turn the button into the containing block and drop the click. */
+.triage-trigger[data-slot],
+.service-button[data-slot] {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  white-space: normal;
+  text-decoration: none;
+  translate: none;
+}
 .triage-trigger {
   display: block;
   width: 100%;
+  color: var(--foreground);
   text-align: left;
   font-size: 14px;
   font-weight: 650;
@@ -290,7 +303,6 @@
   margin-bottom: 14px;
 }
 .section-heading,
-.dialog-top,
 .check-title {
   display: flex;
   align-items: center;
@@ -320,6 +332,11 @@
   border: 1px solid var(--border);
   border-radius: calc(var(--radius) * 0.8);
   overflow-wrap: anywhere;
+}
+.affected-service[data-slot] {
+  height: auto;
+  text-align: left;
+  white-space: normal;
 }
 .affected-service:is(:hover, .is-selected) {
   background: var(--selection);
@@ -392,7 +409,7 @@
   .workspace-toolbar [data-slot='toggle-group'] {
     gap: 8px;
   }
-  .workspace-toolbar [data-slot='native-select-wrapper'] {
+  .workspace-toolbar [data-slot='select-trigger'] {
     grid-column: 2;
   }
   .incident-heading {
@@ -453,7 +470,7 @@
     gap: 8px;
     padding: 10px;
   }
-  .workspace-toolbar [data-slot='native-select-wrapper'] {
+  .workspace-toolbar [data-slot='select-trigger'] {
     grid-column: auto;
   }
   .workspace-toolbar [data-slot='toggle-group'] {
@@ -649,30 +666,8 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.response-track {
-  display: block;
-  appearance: none;
-  width: 100%;
-  height: 5px;
-  overflow: hidden;
-  border-radius: 4px;
-  border: none;
-  background: var(--muted);
-  color: var(--primary);
-}
-.response-track[data-slow='true'] {
-  color: var(--warning);
-}
-.response-track::-webkit-progress-bar {
-  background: var(--muted);
-}
-.response-track::-webkit-progress-value {
-  background: currentColor;
-  border-radius: 4px;
-}
-.response-track::-moz-progress-bar {
-  background: currentColor;
-  border-radius: 4px;
+.response-track[data-slow='true'] [data-slot='progress-indicator'] {
+  background: var(--warning);
 }
 .panel-header,
 .service-tabs-bar,
@@ -690,8 +685,7 @@
   border-bottom: 1px solid var(--border);
 }
 .panel-header p,
-.service-tab-description,
-.selection-feedback {
+.service-tab-description {
   color: var(--subtle);
   font-size: 12px;
 }
@@ -719,12 +713,8 @@
   max-width: 420px;
 }
 .selection-feedback {
-  padding: 10px 16px;
-  color: var(--success);
-  background: color-mix(in srgb, var(--success) 6%, var(--card));
-}
-.selection-feedback.is-error {
-  color: var(--danger);
+  width: auto;
+  margin-inline: 16px;
 }
 .services-workspace {
   display: grid;
@@ -753,18 +743,24 @@
   justify-content: space-between;
   gap: 12px;
 }
-.project-disclosure {
-  display: inline-flex;
-  align-items: center;
+.project-disclosure[data-slot] {
+  justify-content: flex-start;
   gap: 10px;
-  min-height: 32px;
+  height: auto;
+  margin-left: -6px;
   flex-wrap: wrap;
+}
+.project-disclosure[aria-expanded='true']:not(:hover) {
+  background: none;
 }
 .project-disclosure strong {
   font-size: 13px;
 }
+.project-disclosure svg {
+  transition: rotate 150ms;
+}
 .project-disclosure[aria-expanded='false'] svg {
-  transform: rotate(-90deg);
+  rotate: -90deg;
 }
 .project-count,
 .project-coverage {
@@ -864,35 +860,19 @@
 .service-settings-facts dd {
   text-align: right;
 }
-dialog {
-  margin: auto;
-  width: min(700px, calc(100vw - 28px));
-  max-height: 86dvh;
-  overflow: auto;
-  padding: 20px;
-  color: var(--popover-foreground);
-  background: var(--popover);
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  box-shadow: 0 15px 50px #0002;
-}
-dialog::backdrop {
-  background: rgb(9 9 11 / 48%);
-}
-.dialog-top {
-  color: var(--subtle);
-  font-size: 12px;
-  margin-bottom: 5px;
-}
-.dialog-title {
-  font-size: 21px;
+.evidence-body {
+  min-height: 0;
+  margin-inline: -16px;
+  padding-inline: 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .evidence-service-heading {
-  margin: 10px 0 16px;
-}
-.evidence-service-heading p {
-  font-size: 12px;
-  margin: 8px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 16px;
 }
 .evidence-incident-link {
   display: flex;
@@ -918,7 +898,7 @@ dialog::backdrop {
 .check-title h3 {
   font-size: 13px;
 }
-.check-item details {
+.check-item .disclosure {
   margin-top: 4px;
 }
 
@@ -945,16 +925,8 @@ dialog::backdrop {
   grid-template-columns: minmax(0, 1fr) 96px auto;
   gap: 10px;
 }
-.pr-review-fields label {
-  display: block;
-  margin-bottom: 4px;
-  font-weight: 550;
-}
-.pr-review-fields [data-slot='native-select-wrapper'] {
+.pr-review-fields [data-slot='select-trigger'] {
   width: 100%;
-}
-.pr-review-fields select {
-  text-overflow: ellipsis;
 }
 .code-reviews {
   margin-top: 14px;
@@ -1000,7 +972,7 @@ dialog::backdrop {
   .pr-review-fields {
     grid-template-columns: minmax(0, 1fr) 96px;
   }
-  .pr-review-fields button {
+  .pr-review-fields > [data-slot='button'] {
     grid-column: 1 / -1;
   }
 }
@@ -1050,9 +1022,6 @@ dialog::backdrop {
   color: var(--label);
   line-height: 1.6;
   margin-top: 10px;
-}
-.agent-failure summary {
-  color: var(--danger);
 }
 .agent-actions {
   margin-top: 16px;
@@ -1164,7 +1133,7 @@ dialog::backdrop {
     max-width: none;
     flex-basis: 100%;
   }
-  .service-filters [data-slot='native-select-wrapper'] {
+  .service-filters [data-slot='select-trigger'] {
     min-width: 0;
     flex: 1;
   }
@@ -1301,10 +1270,6 @@ dialog::backdrop {
 @media (max-width: 420px) {
   .service-management-table [data-slot='avatar'] {
     display: none;
-  }
-  .service-filters [data-slot='native-select'] {
-    font-size: 13px;
-    text-overflow: ellipsis;
   }
   .service-tabs-bar > [data-slot='button'] {
     margin-left: auto;

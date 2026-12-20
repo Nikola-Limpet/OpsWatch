@@ -1,9 +1,8 @@
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Hint } from '@/components/hint';
+import { SelectMenu } from '@/components/select-menu';
 import {
   useIsMutating,
   useMutation,
@@ -188,41 +187,37 @@ export function ReviewForm({
         </p>
       </div>
       <div className="pr-review-fields">
-        <div>
-          <label htmlFor="review-repository">Repository</label>
-          <NativeSelect
+        <Field>
+          <FieldLabel htmlFor="review-repository">Repository</FieldLabel>
+          <SelectMenu
             id="review-repository"
             value={selected}
-            required
-            onChange={(event) => {
-              setRepository(event.target.value);
+            placeholder="Choose a repository"
+            onValueChange={(value) => {
+              setRepository(value);
               if (!pending) queue.reset();
             }}
-          >
-            <NativeSelectOption value="" disabled>
-              Choose a repository
-            </NativeSelectOption>
-            {repositories.map((repo) => (
-              <NativeSelectOption key={repo.id} value={repo.id}>
-                {repo.github}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </div>
-        <div>
-          <label htmlFor="review-number">PR number</label>
+            options={repositories.map((repo) => ({
+              value: repo.id,
+              label: repo.github,
+            }))}
+          />
+        </Field>
+        <Field data-invalid={Boolean(number && !valid) || undefined}>
+          <FieldLabel htmlFor="review-number">PR number</FieldLabel>
           <Input
             id="review-number"
             ref={input}
             required
             inputMode="numeric"
+            aria-invalid={Boolean(number && !valid) || undefined}
             value={number}
             onChange={(event) => {
               setNumber(event.target.value);
               if (!pending) queue.reset();
             }}
           />
-        </div>
+        </Field>
         <Button type="submit" disabled={!ready}>
           <GitPullRequest data-icon="inline-start" aria-hidden="true" />
           {pending ? 'Queueing…' : 'Queue review'}
@@ -299,7 +294,10 @@ export function PullRequestReviewRow({
         {job.automatic ? <span>Queued automatically</span> : null}
         {job.head_sha ? (
           <span>
-            Commit <code title={job.head_sha}>{job.head_sha.slice(0, 8)}</code>
+            Commit{' '}
+            <Hint label={job.head_sha}>
+              <code>{job.head_sha.slice(0, 8)}</code>
+            </Hint>
           </span>
         ) : null}
         <span>Updated {age(job.updated)}</span>

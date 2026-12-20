@@ -1,3 +1,4 @@
+import { Hint } from '@/components/hint';
 import { External, safeURL } from '../../components';
 import type { Incident, PullRequestReview, Repair } from '../../types';
 import { ReviewFindings } from './review-findings';
@@ -141,7 +142,10 @@ export function RepairOutcome({
       {job.reviews?.length && job.commit_sha ? (
         <p className="agent-summary">
           Reviews apply to the original repair commit{' '}
-          <code title={job.commit_sha}>{job.commit_sha.slice(0, 8)}</code>.
+          <Hint label={job.commit_sha}>
+            <code>{job.commit_sha.slice(0, 8)}</code>
+          </Hint>
+          .
         </p>
       ) : null}
       <ReviewFindings

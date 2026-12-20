@@ -147,6 +147,7 @@ Keep diagnostic output private.
 | Symptom | What to check |
 | --- | --- |
 | Monitor online, Studio heartbeat stale | Verify the local dashboard, cloud bridge or standalone Studio worker. Each can host Studio. A local lock permits one claim at a time. The embedded worker restarts after an unexpected exit, starting at two seconds and backing off to one minute. |
+| Studio database busy | Workers share a heartbeat and skip writes when idle between updates. Brief SQLite lock conflicts retry within the poll. If warnings persist, check disk latency, free space and other writers. Check the saved job before submitting again. A pending reservation or result save retries without repeating the agent call. |
 | Waiting for the hourly budget | Check the next slot in Studio. Diagnoses and Studio share a rolling limit. Queued work resumes automatically. Failed provider calls and cancelled calls that started still count. |
 | Waiting for a conversation or report | A saved record is a read. After a minute the UI offers a retry. A read never starts inference. Check the bridge if all records are slow. |
 | No confirmation after a save | Refresh the saved record before trying again. A leased command may finish after expiry. A late receipt can confirm it without repeating the operation. |

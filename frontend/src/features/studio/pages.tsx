@@ -34,6 +34,7 @@ import {
   type StudioSession,
 } from "./model";
 import { useStudio, useStudioAction, useStudioCollection } from "./queries";
+import { useStudioSelection } from "./selection";
 import "../../studio.css";
 export { ReportsPage } from "./reports";
 export { WorkflowPage } from "./workflow";
@@ -42,10 +43,8 @@ const roleIcons = { chat: Search, report: FileText, improvement: WandSparkles };
 export function StudioPage() {
   const query = useStudio();
   const create = useStudioAction<{ session: StudioSession }>();
-  const [selected, setSelected] = useState<string | null>(() =>
-    new URLSearchParams(window.location.search).get("session"),
-  );
-  const [mobileDetail, setMobileDetail] = useState(Boolean(selected));
+  const { selected, mobileDetail, stage, select, back } =
+    useStudioSelection("session");
   const [role, setRole] = useState<StudioRole>("chat");
   const [playbook, setPlaybook] = useState<PlaybookId>("investigation");
   const [scope, setScope] = useState<Scope>(WORKSPACE);
@@ -69,13 +68,6 @@ export function StudioPage() {
           .toLowerCase()
           .includes(search.toLowerCase()),
     ) ?? [];
-  function select(id: string) {
-    setSelected(id);
-    setMobileDetail(true);
-    const url = new URL(window.location.href);
-    url.searchParams.set("session", id);
-    window.history.replaceState({}, "", url);
-  }
   function newSession() {
     create.mutate(
       { name: "session_create", payload: { role, scope, playbook } },
@@ -172,8 +164,15 @@ export function StudioPage() {
               retry={() => void query.refetch()}
             />
           ) : null}
-          <div className={`studio-stage ${mobileDetail ? "show-detail" : ""}`}>
-            <aside className="panel studio-sessions" aria-label="Sessions">
+          <div
+            ref={stage}
+            className={`studio-stage ${mobileDetail ? "show-detail" : ""}`}
+          >
+            <aside
+              className="panel studio-sessions"
+              aria-label="Sessions"
+              tabIndex={-1}
+            >
               <div className="studio-session-heading">
                 <h2>Sessions</h2>
                 <span className="studio-small muted">{sessions.length}</span>
@@ -259,7 +258,7 @@ export function StudioPage() {
                 key={currentId}
                 sessionId={currentId}
                 overview={data}
-                onBack={() => setMobileDetail(false)}
+                onBack={back}
               />
             ) : (
               <>

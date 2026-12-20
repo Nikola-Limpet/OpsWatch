@@ -1,6 +1,7 @@
 /* Studio inherits the OpsWatch graphite tokens and recorded-state vocabulary. */
 .studio-page {
   min-width: 0;
+  overflow-wrap: anywhere;
   padding-bottom: 24px;
 }
 .studio-page button,
@@ -131,16 +132,24 @@
   color: var(--text);
 }
 .studio-toolbar > .studio-select-label {
+  flex: 1 1 220px;
   border-left: 1px solid var(--border);
   padding-left: 20px;
+}
+.studio-toolbar > .studio-select-label > span {
+  flex: none;
+}
+.studio-toolbar > .studio-select-label select {
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 .studio-worker {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   font-size: 12px;
   color: var(--muted);
-  white-space: nowrap;
 }
 .studio-toolbar > .studio-worker {
   margin-left: auto;
@@ -1387,9 +1396,6 @@
     font-size: 11px;
     padding: 7px 8px;
   }
-  .studio-toolbar > .studio-select-label {
-    flex: 1;
-  }
   .studio-toolbar > .studio-select-label select {
     max-width: 100%;
   }
@@ -1619,10 +1625,6 @@
   .studio-pstack-playbook {
     border-right: 0;
     border-bottom: 1px solid var(--border);
-  }
-  .studio-toolbar > .studio-playbook-select select {
-    max-width: 100%;
-    min-width: 0;
   }
 }
 @media (max-width: 520px) {

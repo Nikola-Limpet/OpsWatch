@@ -38,6 +38,7 @@ import {
   useStudioAction,
   useStudioCollection,
 } from "./queries";
+import { useStudioSelection } from "./selection";
 
 function ReportComposer({
   onCreated,
@@ -192,19 +193,21 @@ function ReportDetail({
   const [improvement, setImprovement] = useState<CreatedWork | null>(null);
   const detail = query.data?.report;
   const report = detail ?? summary;
-  if (query.isPending && !report)
-    return (
-      <section className="panel studio-report-detail">
-        <Loading>Loading report…</Loading>
-      </section>
-    );
   if (!report)
     return (
       <section className="panel studio-report-detail">
-        <ErrorNotice
-          error={query.error ?? new Error("Report unavailable.")}
-          retry={() => void query.refetch()}
-        />
+        <button type="button" className="studio-back button" onClick={onBack}>
+          <ArrowLeft size={15} />
+          Back to reports
+        </button>
+        {query.isPending ? (
+          <Loading>Loading report…</Loading>
+        ) : (
+          <ErrorNotice
+            error={query.error ?? new Error("Report unavailable.")}
+            retry={() => void query.refetch()}
+          />
+        )}
       </section>
     );
   return (
@@ -350,7 +353,7 @@ function SavedReports({
     data.has_more.reports,
   );
   return (
-    <section className="panel studio-saved-reports">
+    <section className="panel studio-saved-reports" tabIndex={-1}>
       <div className="studio-section-heading">
         <h2>
           Saved reports <span className="muted">{reports.items.length}</span>
@@ -402,17 +405,8 @@ function SavedReports({
 }
 export function ReportsPage() {
   const query = useStudio();
-  const [selected, setSelected] = useState<string | null>(() =>
-    new URLSearchParams(window.location.search).get("report"),
-  );
-  const [mobileDetail, setMobileDetail] = useState(Boolean(selected));
-  function select(id: string) {
-    setSelected(id);
-    setMobileDetail(true);
-    const url = new URL(window.location.href);
-    url.searchParams.set("report", id);
-    window.history.replaceState({}, "", url);
-  }
+  const { selected, mobileDetail, stage, select, back } =
+    useStudioSelection("report");
   const data = query.data;
   return (
     <div className="studio-page">
@@ -429,6 +423,7 @@ export function ReportsPage() {
       ) : data ? (
         <>
           <div
+            ref={stage}
             className={`studio-reports-grid ${mobileDetail ? "show-detail" : ""}`}
           >
             <div className="studio-reports-sidebar">
@@ -447,7 +442,7 @@ export function ReportsPage() {
                   summary={data.reports.find(
                     (report) => report.id === selected,
                   )}
-                  onBack={() => setMobileDetail(false)}
+                  onBack={back}
                 />
               ) : (
                 <section className="panel studio-report-placeholder">

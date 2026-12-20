@@ -35,6 +35,51 @@ export function reviewTarget(job: Repair, data: Snapshot): ReviewTarget | null {
 
 export type ReviewFormHandle = { prefill(target: ReviewTarget): void };
 
+function AutomaticReviewStatus({
+  settings,
+  online,
+}: {
+  readonly settings: Snapshot['auto_reviews'];
+  readonly online: boolean;
+}) {
+  if (!settings?.enabled) return null;
+  if (!online)
+    return (
+      <p className="warning">
+        Automatic reviews will resume when the repair worker reconnects.
+      </p>
+    );
+
+  const scan = settings.last_scan;
+  const limit = `${settings.max_per_day} per 24 hours`;
+  const warnings = [];
+  if (scan?.failed) {
+    const noun = scan.failed === 1 ? 'repository' : 'repositories';
+    warnings.push(
+      `The automatic PR scan failed for ${scan.failed} ${noun}. Check GitHub access. The worker will retry.`,
+    );
+  }
+  if (scan?.limit_reached)
+    warnings.push(
+      `Automatic reviews paused at the shared limit of ${limit}. Eligible PRs will be checked again when a slot opens.`,
+    );
+  if (warnings.length)
+    return (
+      <output className="warning" aria-label="Automatic PR reviews">
+        {warnings.join(' ')}
+      </output>
+    );
+
+  const minutes = settings.interval_seconds / 60;
+  return (
+    <p className="muted">
+      While online, the worker checks for new non-draft PRs every{' '}
+      {minutes === 1 ? 'minute' : `${minutes} minutes`}. Automatic and manual
+      reviews share a limit of {limit}.
+    </p>
+  );
+}
+
 function ReviewNotice({
   fresh,
   duplicate,
@@ -178,6 +223,10 @@ export function ReviewForm({
           {pending ? 'Queueing…' : 'Queue review'}
         </Button>
       </div>
+      <AutomaticReviewStatus
+        settings={data.auto_reviews}
+        online={fresh && data.repair_worker?.status === 'running'}
+      />
       {queue.error ? (
         <p role="alert" className="error">
           {queue.error.message}
@@ -242,6 +291,7 @@ export function PullRequestReviewRow({
       </div>
       <div className="agent-row-meta">
         <span className="mono">{job.id}</span>
+        {job.automatic ? <span>Queued automatically</span> : null}
         {job.head_sha ? (
           <span>
             Commit{' '}

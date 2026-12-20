@@ -165,11 +165,17 @@ async def test_real_git_fallback_reads_over_four_mib_without_checking_out_or_dif
     assert "unrelated" not in patch
     assert patch.endswith("+last line\n")
 
-    # GitHub's PR metadata counts text lines even for .gitattributes -diff files.
+    # GitHub's PR metadata counts text lines even for .gitattributes -diff files,
+    # and prepare_review still marks the omitted binary-marked asset as partial.
     patch_with_github_counts = await fetch_diff(
         JOB, ARGS, env, Revision(base, head, 3, "main", 4100, 0), runner=local
     )
     assert patch_with_github_counts == patch
+    from opswatch.review_safety import prepare_review
+
+    prepared = prepare_review(patch_with_github_counts, allow_partial=True)
+    assert prepared.limited is True
+    assert prepared.omitted_files == 1
 
 
 async def test_git_fallback_still_rejects_missing_file_even_when_binary_present():
@@ -179,15 +185,27 @@ async def test_git_fallback_still_rejects_missing_file_even_when_binary_present(
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
 
 
-async def test_git_fallback_rejects_truncated_text_file_after_binary_file():
+async def test_git_fallback_rejects_truncated_text_file_and_wildcard_binary_name():
     truncated = (
-        "diff --git a/app.css b/app.css\nBinary files a/app.css and b/app.css differ\n"
-        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+        "diff --git a/*.css b/*.css\nBinary files a/*.css and b/*.css differ\n"
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n"
     )
-    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", truncated, "1\t1\tapp.css\n"])
+    numstat = "1\t1\t*.css\x001\t1\tapp.css\x00"
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", truncated, numstat])
     with pytest.raises(ValueError, match="does not cover"):
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
     numstat_call = runner.await_args_list[-1]
     assert "--numstat" in numstat_call.args[0]
-    assert numstat_call.args[0][-2:] == ["--", "app.css"]
+    assert "-z" in numstat_call.args[0]
+    assert numstat_call.args[0][-1] == "--"
     assert "GIT_ATTR_SOURCE" not in numstat_call.kwargs["env"]
+
+
+async def test_git_fallback_reconciles_git_quoted_binary_filenames():
+    quoted_patch = (
+        'diff --git "a/caf\\303\\251\\tfile.bundle" "b/caf\\303\\251\\tfile.bundle"\n'
+        'Binary files /dev/null and "b/caf\\303\\251\\tfile.bundle" differ\n' + PART
+    )
+    numstat = "1\t1\tcafé\tfile.bundle\x001\t1\tapp.py\x00"
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", quoted_patch, numstat])
+    assert await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner) == quoted_patch

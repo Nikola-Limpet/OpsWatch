@@ -78,26 +78,81 @@ def parse_json(text: str) -> Any:
     raise ValueError("CLI returned no valid JSON document")
 
 
-def parse_json_lines(text: str) -> list[dict]:
+def has_more(value: dict) -> bool:
+    pagination = value.get("pagination") or {}
+    return not isinstance(pagination, dict) or bool(
+        value.get("hasMore") or pagination.get("hasMore") or pagination.get("next")
+    )
+
+
+_RECORD_FIELDS = {
+    "message",
+    "MESSAGE",
+    "level",
+    "path",
+    "requestPath",
+    "httpStatus",
+    "responseStatusCode",
+    "status",
+}
+
+
+def _log_rows(rows: list) -> tuple[list[dict], bool]:
+    usable, incomplete = [], False
+    for row in rows:
+        if not isinstance(row, dict) or _RECORD_FIELDS.isdisjoint(row):
+            incomplete = True
+            continue
+        usable.append(row)
+        # Nested entries belong to their request. Keep the parent, including its
+        # status, even when a child is unreadable.
+        children = row.get("logs", [])
+        incomplete |= (
+            has_more(row)
+            or not isinstance(children, list)
+            or any(not isinstance(child, dict) or _RECORD_FIELDS.isdisjoint(child) for child in children)
+        )
+    return usable, incomplete
+
+
+def _log_document(value) -> tuple[list[dict], bool]:
+    if isinstance(value, list):
+        return _log_rows(value)
+    if not isinstance(value, dict):
+        return [], True
+    if not _RECORD_FIELDS.isdisjoint(value):
+        return _log_rows([value])
+    for key in ("logs", "entries", "data"):
+        if key in value:
+            if not isinstance(value[key], list):
+                return [], True
+            rows, incomplete = _log_rows(value[key])
+            return rows, incomplete or has_more(value) or bool(value.get("error"))
+    return [], True
+
+
+def parse_log_page(text: str) -> tuple[list[dict], bool]:
+    """Return usable records and whether any part of the page was incomplete."""
     try:
-        value = json.loads(text)
-        if isinstance(value, list):
-            return [v for v in value if isinstance(v, dict)]
-        if isinstance(value, dict):
-            for key in ("logs", "entries", "data"):
-                if isinstance(value.get(key), list):
-                    return value[key]
-            return [value]
-    except (ValueError, TypeError):
+        return _log_document(json.loads(text))
+    except json.JSONDecodeError:
         pass
     result = []
+    incomplete = parsed = False
     for line in text.splitlines():
-        try:
-            value = json.loads(line)
-            if isinstance(value, dict):
-                result.append(value)
-        except json.JSONDecodeError:
+        if not line.strip():
             continue
-    if text.strip() and not result:
+        try:
+            rows, partial = _log_document(json.loads(line))
+            parsed = True
+            result.extend(rows)
+            incomplete |= partial
+        except json.JSONDecodeError:
+            incomplete = True
+    if text.strip() and not parsed:
         raise ValueError("log source returned nonempty output without JSON records")
-    return result
+    return result, incomplete
+
+
+def parse_json_lines(text: str) -> list[dict]:
+    return parse_log_page(text)[0]

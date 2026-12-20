@@ -245,7 +245,9 @@ Agent diagnoses and Studio jobs share the configured `agent.max_per_hour` budget
 
 Monitoring stops when the machine running it sleeps, disconnects, or shuts down. Use an always-on host and an external missing-heartbeat alert if continuous coverage matters. Provider polling and bounded log windows cannot guarantee capture of every event on busy applications.
 
-A quiet error stream means matching events stopped; it does not prove a code defect was fixed. A draft PR means a change is ready for review; it does not prove production recovery. Historical evidence that was never retained cannot be reconstructed by the dashboard.
+**Quiet** means 15 minutes elapsed since the last matching failure and the configured number of consecutive polls confirmed coverage. Railway requires both HTTP and runtime logs. A missing, malformed, or capped page interrupts confirmation. After a cap, the next log poll retries the full 15-minute window. Earlier gaps can still contain lost events.
+
+Signed push events and failures seen through both push and polling stay open because a poll cannot confirm that a push producer is still sending events. Check the producer separately. The original failure and the latest recovery observation are stored separately in the incident evidence. Use fresh production checks to verify a deployed fix. A quiet stream or a draft PR alone cannot confirm recovery.
 
 ## Project direction
 

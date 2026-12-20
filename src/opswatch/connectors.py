@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -15,10 +16,10 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .config import Account, Config, Target, secret
-from .process import parse_json, parse_json_lines, run
+from .process import has_more, parse_json, parse_log_page, run
 from .railway_auth import saved_account_token
 from .redact import redact_text, scrub_sql
-from .storage import Store
+from .storage import QUIET_SECONDS, Store
 from .types import AccessEvent, Observation
 
 
@@ -101,6 +102,8 @@ async def vercel_production_url(account: Account, project: dict) -> str | None:
 
 
 def epoch(value) -> float:
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
     if isinstance(value, (float, int)):
         while value > 100_000_000_000:
             value /= 1000
@@ -116,6 +119,16 @@ def epoch(value) -> float:
     return 0
 
 
+def _flatten_logs(records: list[dict]):
+    for record in records:
+        children = record.get("logs")
+        messages = [c for c in children if isinstance(c, dict)] if isinstance(children, list) else []
+        if not messages:
+            yield record
+        for message in messages:
+            yield {**record, **message}
+
+
 def parse_logs(
     target: Target,
     records: list[dict],
@@ -123,16 +136,11 @@ def parse_logs(
     *,
     platform_http: bool = False,
     oldest: float | None = None,
+    file_position: str | None = None,
+    pushed: bool = False,
 ) -> tuple[list[Observation], list[AccessEvent]]:
     observations, events = [], []
-    flattened = []
-    for record in records:
-        nested_logs = record.get("logs")
-        if isinstance(nested_logs, list) and nested_logs:
-            flattened.extend({**record, **entry} for entry in nested_logs if isinstance(entry, dict))
-        else:
-            flattened.append(record)
-    for record in flattened:
+    for index, record in enumerate(_flatten_logs(records)):
         message = str(record.get("message", record.get("MESSAGE", "")))
         nested = record
         if message.startswith("{"):
@@ -161,7 +169,8 @@ def parse_logs(
             status = int(status or 0)
         except (TypeError, ValueError):
             status = 0
-        fingerprint = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        position = f"{file_position}:{index}:" if file_position else ""
+        fingerprint = hashlib.sha256((position + json.dumps(record, sort_keys=True)).encode()).hexdigest()
         event_id = str(record.get("requestId", record.get("id", nested.get("event_id", fingerprint))))
         if path:
             events.append(
@@ -188,7 +197,10 @@ def parse_logs(
             )
         if level not in {"error", "fatal", "critical"} and status < 500:
             continue
-        seen_key = f"logseen:{target.id}:{fingerprint}"
+        # Do not drop a pushed failure because the same row was polled first.
+        # Access events above still deduplicate by request across both sources.
+        stream = "ingest:" if pushed else ""
+        seen_key = f"logseen:{target.id}:{stream}{fingerprint}"
         if store.get(seen_key):
             continue
         normalized = re.sub(r"\b[0-9a-f-]{8,}\b|\d+", "?", message[:300])
@@ -224,23 +236,40 @@ class Collector:
 
     def log_window(self, target: Target, key: str) -> tuple[float, float, str]:
         collected = time.time()
-        previous = self.store.get(f"log-poll:{target.id}:{key}", collected - 600)
-        oldest = max(collected - 86400, previous - 120)
+        previous = self.store.get(f"log-poll:{target.id}:{key}", collected - QUIET_SECONDS)
+        oldest = max(collected - 86400, min(previous, collected) - 120)
+        # A large burst can keep a frozen checkpoint over the page limit for a
+        # day. Retry the entire quiet window while retaining the gap incident.
+        if self.store.db.execute(
+            """SELECT 1 FROM checks WHERE target=? AND key=? AND healthy=0
+            AND json_extract(evidence,'$.limit') IS NOT NULL""",
+            (target.id, key),
+        ).fetchone():
+            oldest = collected - QUIET_SECONDS
         since = datetime.fromtimestamp(oldest, UTC).isoformat().replace("+00:00", "Z")
         return collected, oldest, since
 
-    def log_result(self, target: Target, key: str, count: int, collected: float) -> Observation:
-        capped = count >= 1000
+    def log_result(
+        self,
+        target: Target,
+        key: str,
+        count: int,
+        collected: float,
+        *,
+        incomplete: bool = False,
+        limit: int = 1000,
+    ) -> Observation:
+        incomplete = incomplete or count >= limit
         return Observation(
             target.id,
             key,
             "monitoring",
-            not capped,
-            "Log collection reached its limit" if capped else "Log collection connected",
-            {"records": count, "limit": 1000},
-            immediate=capped,
+            not incomplete,
+            "Log collection incomplete" if incomplete else "Log collection connected",
+            {"records": count, "limit": limit},
+            immediate=incomplete,
             next_step="Configure push log ingestion for complete high-volume error coverage.",
-            checkpoint={} if capped else {f"log-poll:{target.id}:{key}": collected},
+            checkpoint={} if incomplete else {f"log-poll:{target.id}:{key}": collected},
         )
 
     async def collect(self, target: Target) -> tuple[list[Observation], list[AccessEvent]]:
@@ -395,7 +424,7 @@ class Collector:
                 log_key = "http-logs" if http else "runtime-logs"
                 collected, oldest, since = self.log_window(target, log_key)
                 try:
-                    records = parse_json_lines(
+                    records, incomplete = parse_log_page(
                         await run(
                             [
                                 "railway",
@@ -428,7 +457,9 @@ class Collector:
                 logs, access = parse_logs(target, records, self.store, platform_http=http, oldest=oldest)
                 observations.extend(logs)
                 events.extend(access)
-                observations.append(self.log_result(target, log_key, len(records), collected))
+                observations.append(
+                    self.log_result(target, log_key, len(records), collected, incomplete=incomplete)
+                )
         return observations, events
 
     async def vercel(self, target: Target):
@@ -492,7 +523,7 @@ class Collector:
         if target.logs:
             collected, oldest, since = self.log_window(target, "runtime-logs")
             try:
-                records = parse_json_lines(
+                records, incomplete = parse_log_page(
                     await run(
                         [
                             "vercel",
@@ -514,7 +545,9 @@ class Collector:
                 )
                 logs, events = parse_logs(target, records, self.store, oldest=oldest)
                 observations.extend(logs)
-                observations.append(self.log_result(target, "runtime-logs", len(records), collected))
+                observations.append(
+                    self.log_result(target, "runtime-logs", len(records), collected, incomplete=incomplete)
+                )
             except Exception as error:
                 observations.append(
                     Observation(
@@ -552,13 +585,20 @@ class Collector:
                 timeout=target.timeout_seconds,
             )
         )
-        rows = result if isinstance(result, list) else result.get("data", result.get("issues", []))
+        rows, incomplete = _issue_page(result)
         observations = []
         collected = time.time()
-        previous = self.store.get(f"sentry-poll:{target.id}", collected - 600)
+        previous = self.store.get(f"sentry-poll:{target.id}", collected - QUIET_SECONDS)
         cutoff = max(collected - 86400, previous - 120)
         for issue in rows:
-            if epoch(issue.get("lastSeen")) < cutoff:
+            if not isinstance(issue, dict) or not issue.get("id"):
+                incomplete = True
+                continue
+            last_seen = epoch(issue.get("lastSeen"))
+            if not last_seen:
+                incomplete = True
+                continue
+            if last_seen < cutoff:
                 continue
             # An unresolved issue remains visible without announcing the same count every poll.
             observations.append(
@@ -578,18 +618,17 @@ class Collector:
                     f"{issue.get('lastSeen')}:{issue.get('count')}",
                 )
             )
-        capped = isinstance(result, dict) and result.get("hasMore", False)
         observations.append(
             Observation(
                 target.id,
                 "issue-coverage",
                 "monitoring",
-                not capped,
-                "Sentry issue collection reached its limit" if capped else "Sentry issue collection complete",
+                not incomplete,
+                "Sentry issue collection incomplete" if incomplete else "Sentry issue collection complete",
                 {"limit": 1000, "records": len(rows)},
-                immediate=bool(capped),
+                immediate=incomplete,
                 next_step="Use push ingestion or narrow the query window to avoid missing issue activity.",
-                checkpoint={} if capped else {f"sentry-poll:{target.id}": collected},
+                checkpoint={} if incomplete else {f"sentry-poll:{target.id}": collected},
             )
         )
         return observations, []
@@ -726,6 +765,9 @@ class Collector:
             )
 
         observations, events = [], []
+        if target.logs and target.units:
+            collected, oldest, _ = self.log_window(target, "log-coverage")
+            largest, incomplete = 0, False
         for unit in target.units:
             state = (
                 await remote(["systemctl", "show", "--property=ActiveState", "--value", "--", unit])
@@ -742,14 +784,14 @@ class Collector:
                 )
             )
             if target.logs:
-                records = parse_json_lines(
+                records, partial = parse_log_page(
                     await remote(
                         [
                             "journalctl",
                             "--unit",
                             unit,
                             "--since",
-                            "5 min ago",
+                            f"@{int(oldest)}",
                             "--lines",
                             "200",
                             "--output=json",
@@ -757,9 +799,16 @@ class Collector:
                         ]
                     )
                 )
-                logs, access = parse_logs(target, records, self.store)
+                largest = max(largest, len(records))
+                incomplete |= partial
+                logs, access = parse_logs(target, records, self.store, oldest=oldest)
                 observations.extend(logs)
                 events.extend(access)
+        if target.logs and target.units:
+            # Each journal has its own limit. A single truncated unit leaves a gap.
+            observations.append(
+                self.log_result(target, "log-coverage", largest, collected, incomplete=incomplete, limit=200)
+            )
         for container in target.containers:
             state = parse_json(
                 await remote(["docker", "inspect", "--format", "{{json .State}}", "--", container])
@@ -786,34 +835,82 @@ class Collector:
         return observations, events
 
     async def logfile(self, target: Target):
-        path = Path(target.log_path)
-        stat = path.stat()
         saved = self.store.get(f"file:{target.id}", {})
-        offset = saved.get("offset", max(0, stat.st_size - 256 * 1024))
-        if saved.get("inode", stat.st_ino) != stat.st_ino or stat.st_size < offset:
-            offset = 0
-        with path.open("rb") as stream:
-            stream.seek(offset)
-            data = stream.read(512 * 1024)
-        # Retain an unfinished last line for the next pass.
-        end = data.rfind(b"\n") + 1
-        if not end:
-            return [], []
-        content = data[:end].decode(errors="replace")
-        if not saved and offset:
-            content = content.partition("\n")[2]
-        observations, events = parse_logs(target, parse_json_lines(content), self.store)
+        records, position, cursor, complete = read_log_chunk(Path(target.log_path), saved)
+        observations, events = parse_logs(
+            target,
+            records,
+            self.store,
+            file_position=position,
+            oldest=time.time() - max(QUIET_SECONDS, target.interval_seconds * 3),
+        )
         observations.append(
             Observation(
                 target.id,
                 "file-cursor",
                 "monitoring",
-                True,
-                "Log file read",
-                checkpoint={f"file:{target.id}": {"inode": stat.st_ino, "offset": offset + end}},
+                True if complete else None,
+                "Log file read" if complete else "Log file read incomplete",
+                checkpoint={f"file:{target.id}": cursor},
             )
         )
         return observations, events
+
+
+def _issue_page(result) -> tuple[list, bool]:
+    rows = result if isinstance(result, list) else result.get("data", result.get("issues"))
+    if not isinstance(rows, list):
+        raise ValueError("Sentry returned no issue list")
+    incomplete = len(rows) >= 1000 or (isinstance(result, dict) and has_more(result))
+    return rows, incomplete
+
+
+def _parse_file_lines(content: bytes) -> tuple[list[dict], bool]:
+    text = content.decode(errors="replace")
+    try:
+        records, incomplete = parse_log_page(text)
+        return records, incomplete or "\ufffd" in text
+    except ValueError:
+        return [], True
+
+
+def _read_file_bytes(path: Path, saved: dict, limit: int):
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        offset = saved.get("offset", max(0, stat.st_size - limit // 2))
+        rotated = saved.get("inode", stat.st_ino) != stat.st_ino or stat.st_size < offset
+        if rotated:
+            offset = 0
+        stream.seek(offset)
+        return stat, offset, rotated, stream.read(limit)
+
+
+def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool]:
+    limit = 512 * 1024
+    stat, offset, rotated, data = _read_file_bytes(path, saved, limit)
+    generation = saved.get("generation", 0) + int(rotated)
+    position = f"{stat.st_ino}:{generation}:{offset}"
+    end = data.rfind(b"\n") + 1
+    # Keep a partial last line for the next read. Skip an oversized line in
+    # bounded chunks until the next newline, recording that coverage was lost.
+    skipping = (not saved and offset > 0) or (not rotated and saved.get("skipping", False))
+    oversized = end == 0 and len(data) == limit
+    content = data[:end]
+    if skipping:
+        content = content.partition(b"\n")[2]
+    records, incomplete = _parse_file_lines(content)
+    now = time.time()
+    gap = now if rotated or skipping or oversized or incomplete else saved.get("gap")
+    cursor = {
+        "inode": stat.st_ino,
+        "generation": generation,
+        "offset": offset + (limit if oversized else end),
+    }
+    if oversized or (skipping and not end):
+        cursor["skipping"] = True
+    if gap is not None and now - gap < QUIET_SECONDS:
+        cursor["gap"] = gap
+    return records, position, cursor, "gap" not in cursor and offset + end == stat.st_size
 
 
 async def discover(config: Config, providers: list[str]) -> tuple[list[Target], dict]:

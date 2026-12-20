@@ -22,7 +22,7 @@ VISIBLE = patch("logic.py", "+def total(price, n):\n+    return price + n")
 def test_diff_markers_do_not_turn_decorators_into_addresses(allow_partial):
     raw = patch("views.py", '+@app.route("/health")\n+def health(): ...')
     result = prepare_review(raw, allow_partial=allow_partial)
-    assert result.text == raw
+    assert result.batches[0] == raw
     assert not result.limited
 
 
@@ -43,7 +43,7 @@ def test_diff_markers_do_not_exempt_sensitive_source_text(line):
     raw = patch("logic.py", f"{line}\n+keep()")
     result = prepare_review(raw, allow_partial=True)
     assert result.limited
-    assert result.text == raw.replace(line, line[0] + "[line omitted]")
+    assert result.batches[0] == raw.replace(line, line[0] + "[line omitted]")
     with pytest.raises(ValueError):
         prepare_review(raw, allow_partial=False)
 
@@ -52,7 +52,7 @@ def test_decorator_handling_keeps_whole_block_secret_detection(monkeypatch):
     monkeypatch.setenv("SERVICE_PRIVATE_KEY", "+@one.example\n+@two.example")
     raw = patch("logic.py", "+@one.example\n+@two.example")
     result = prepare_review(raw + VISIBLE, allow_partial=True)
-    assert result.text == VISIBLE
+    assert result.batches[0] == VISIBLE
     assert result.limited
 
 
@@ -81,9 +81,9 @@ def test_visible_changes_in_same_file_survive_hidden_lines(value):
     raw = patch("logic.py", f"+{value}\n+call_visible_code()")
     result = prepare_review(raw, allow_partial=True)
     assert result.limited
-    assert SECRET not in result.text
-    assert "+[line omitted]\n+call_visible_code()" in result.text
-    assert len(result.text.splitlines()) == len(raw.splitlines())
+    assert SECRET not in result.batches[0]
+    assert "+[line omitted]\n+call_visible_code()" in result.batches[0]
+    assert len(result.batches[0].splitlines()) == len(raw.splitlines())
     with pytest.raises(ValueError):
         prepare_review(raw, allow_partial=False)
 
@@ -93,8 +93,8 @@ def test_handles_configured_values_in_context_deletions_and_insertions(monkeypat
     raw = patch("logic.py", f" {SECRET}\n-{SECRET}\n+{SECRET}\n+call_visible_code()")
     result = prepare_review(raw, allow_partial=True)
     assert result.limited
-    assert SECRET not in result.text
-    assert " [line omitted]\n-[line omitted]\n+[line omitted]" in result.text
+    assert SECRET not in result.batches[0]
+    assert " [line omitted]\n-[line omitted]\n+[line omitted]" in result.batches[0]
     assert SECRET not in safe_report_text(f"logic.py:9 returned {SECRET}", 600)
 
 
@@ -127,19 +127,19 @@ def test_unsafe_file_is_omitted_and_never_reviewed_on_its_own(hidden):
         prepare_review(hidden, allow_partial=True)
     assert SECRET not in str(error.value)
     result = prepare_review(hidden + VISIBLE, allow_partial=True)
-    assert result.text == VISIBLE
+    assert result.batches[0] == VISIBLE
     assert result.limited
     with pytest.raises(ValueError):
         prepare_review(hidden + VISIBLE, allow_partial=False)
 
 
-def test_oversized_payload_prioritizes_source_code_without_splitting_a_file():
+def test_oversized_payload_covers_every_file_in_order():
     docs = patch("docs/README.md", "+" + "é" * 40000)
     source = patch("src/app.py", "+" + "a" * 80000)
     result = prepare_review(docs + source + VISIBLE, allow_partial=True)
-    assert result.text == source + VISIBLE
-    assert result.limited
-    assert len(result.text.encode()) <= MAX_PATCH_BYTES
+    assert result.batches == (docs, source + VISIBLE)
+    assert not result.limited
+    assert all(len(batch.encode()) <= MAX_PATCH_BYTES for batch in result.batches)
     with pytest.raises(ValueError):
         prepare_review(docs + source + VISIBLE, allow_partial=False)
 
@@ -148,7 +148,7 @@ def test_small_safe_diff_retains_order_and_full_coverage():
     raw = patch("docs/README.md", "+feedback") + VISIBLE
     for partial in (False, True):
         result = prepare_review(raw, allow_partial=partial)
-        assert result.text == raw
+        assert result.batches[0] == raw
         assert not result.limited
 
 
@@ -165,3 +165,78 @@ def test_small_safe_diff_retains_order_and_full_coverage():
 )
 def test_output_redaction_happens_before_storage_and_preserves_location(secret):
     assert safe_report_text("src/app.py:10 " + secret, 700) == "src/app.py:10 [redacted]"
+
+
+def test_huge_utf8_line_is_covered_by_numbered_fragments_without_losing_characters():
+    long_line = "xច🌿" * 52000 + "END"
+    raw = patch("big.ts", "+" + long_line + "\n+after()")
+    result = prepare_review(raw, allow_partial=True)
+    assert not result.limited
+    assert len(result.batches) >= 3
+    reconstructed = ""
+    for batch in result.batches:
+        assert len(batch.encode()) <= MAX_PATCH_BYTES
+        assert batch.startswith("diff --git a/big.ts b/big.ts\n")
+        for line in batch.splitlines():
+            if line.startswith("@@") and "[line fragment" in line:
+                assert f"byte {len(reconstructed.encode())}]" in line
+            if line.startswith("+") and not line.startswith(("+++ ", "+after()")):
+                reconstructed += line[1:]
+    assert reconstructed == long_line
+    assert "+after()" in result.batches[-1]
+
+
+def test_split_hunk_keeps_correct_old_and_new_line_numbers():
+    raw = (
+        "diff --git a/work.py b/work.py\n--- a/work.py\n+++ b/work.py\n"
+        "@@ -70,3 +100,3 @@ method\n"
+        "-" + "x" * 70000 + "\n context\n+" + "y" * 70000 + "\n tail\n"
+    )
+    first, second = prepare_review(raw, allow_partial=True).batches
+    assert "@@ -70,2 +100,1 @@\n-" in first
+    assert first.endswith("\n context\n")
+    assert "@@ -72,1 +101,2 @@\n+" in second
+    assert second.endswith("\n tail\n")
+
+
+@pytest.mark.parametrize("marker", ["", "\\ No newline at end of file\n"])
+def test_paired_replacements_show_both_versions_and_preserve_every_utf8_byte(marker):
+    old = "ខ" * 54000 + "old end"
+    new = "🌿" * 41000 + "new end"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{old}\n{marker}+{new}\n{marker}"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert len(batches) == 3
+    before = after = ""
+    for index, batch in enumerate(batches):
+        assert len(batch.encode()) <= MAX_PATCH_BYTES
+        if marker:
+            assert batch.count(marker) == (2 if index == len(batches) - 1 else 0)
+            batch = batch.replace(marker, "")
+        header, deletion, addition = batch.splitlines()[-3:]
+        assert header.startswith("@@ -2,1 +2,1 @@ [paired fragments")
+        assert header.endswith(f"-{len(before.encode())} +{len(after.encode())}]")
+        assert deletion.startswith("-")
+        assert addition.startswith("+")
+        before += deletion[1:]
+        after += addition[1:]
+    assert before == old
+    assert after == new
+
+
+def test_mode_changes_and_renames_do_not_require_partial_coverage():
+    raw = (
+        "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n"
+        "diff --git a/a.py b/b.py\nsimilarity index 100%\nrename from a.py\nrename to b.py\n"
+    )
+    result = prepare_review(raw, allow_partial=True)
+    assert not result.limited
+    assert result.batches == (raw,)
+
+
+def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):
+    monkeypatch.setattr("opswatch.review_safety.MAX_DIFF_BYTES", len(VISIBLE.encode()) - 1)
+    with pytest.raises(ValueError, match="local review limit"):
+        prepare_review(VISIBLE, allow_partial=True)

@@ -22,6 +22,7 @@ from .config import Config
 from .process import run
 from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
+from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store
 
@@ -42,6 +43,11 @@ def _repositories(config):
 
 def _public(row):
     reports = json.loads(row["reviews"])
+    progress = (
+        json.loads(row["review_progress"])
+        if "review_progress" in row.keys() and row["review_progress"]
+        else None
+    )
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -58,7 +64,9 @@ def _public(row):
             "updated": row["updated"],
             "head_sha": row["head_sha"],
             "reviews": reports,
-            "coverage_limited": any(r.get("coverage_limited") for r in reports),
+            "review_progress": progress,
+            "coverage_limited": any(r.get("coverage_limited") for r in reports)
+            or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),
             "error": row["error"],
         }
     )
@@ -153,6 +161,7 @@ class PullRequests:
                 "expected_head": "TEXT",
                 "base_sha": "TEXT",
                 "started": "REAL",
+                "review_progress": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
                 "comment_url": "TEXT",
@@ -353,14 +362,14 @@ class PullRequests:
             claimed = db.execute(
                 "UPDATE pr_reviews SET head_sha=?,base_sha=?,started=? "
                 "WHERE id=? AND status='reviewing' AND started IS NULL",
-                (revision[1], revision[0], now, identity),
+                (revision.head, revision.base, now, identity),
             ).rowcount
             if not claimed:
                 raise ValueError("This review request is no longer active.")
 
     async def _revision(self, job, args, env):
         self._check_request(job)
-        fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles"
+        fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
         info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
         if (
@@ -371,6 +380,7 @@ class PullRequests:
             or (job["base"] and info["baseRefName"] != job["base"])
             or type(info.get("changedFiles")) is not int
             or info["changedFiles"] < 1
+            or any(type(info.get(k)) is not int or info[k] < 0 for k in ("additions", "deletions"))
             or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
         ):
             raise ValueError("Expected an open PR targeting the configured base branch")
@@ -378,13 +388,18 @@ class PullRequests:
             raise _DraftPull("Automatic reviews require a PR ready for review.")
         if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
             raise ValueError("A new push superseded this revision.")
-        return info["baseRefOid"], info["headRefOid"], info["changedFiles"], info["baseRefName"]
+        return Revision(
+            info["baseRefOid"],
+            info["headRefOid"],
+            info["changedFiles"],
+            info["baseRefName"],
+            info["additions"],
+            info["deletions"],
+        )
 
     async def _fetch_patch(self, job, args, env):
         revision = await self._revision(job, args, env)
-        patch = await run(["gh", "pr", "diff", *args, "--color", "never"], env=env, timeout=120)
-        if len(re.findall(r"^diff --git ", patch, re.MULTILINE)) != revision[2]:
-            raise ValueError("The diff does not cover every changed file. Review manually.")
+        patch = await fetch_diff(job, args, env, revision, runner=run)
         if await self._revision(job, args, env) != revision:
             raise ValueError("PR changed while fetching the diff. Request a new review.")
         return revision, patch
@@ -404,10 +419,28 @@ class PullRequests:
                 self._start(job, identity, revision)
                 started = True
 
+            async def progress(counts, *, check_revision=False):
+                with self.db as db:
+                    active = db.execute(
+                        "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
+                        (json.dumps(counts), time.time(), identity),
+                    ).rowcount
+                if not active:
+                    raise ValueError("This review request is no longer active.")
+                if check_revision and await self._revision(job, args, env) != revision:
+                    raise ValueError("PR changed between review batches. Request a new review.")
+
             # Published reviews never include private workspace preferences or incident context.
             context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
             results = await review_patch(
-                self.config, model, patch, context, runner=run, before_start=begin_review, allow_partial=True
+                self.config,
+                model,
+                patch,
+                context,
+                runner=run,
+                before_start=begin_review,
+                allow_partial=True,
+                on_progress=progress,
             )
             if await self._revision(job, args, env) != revision:
                 raise ValueError("PR changed during review. Request a new review.")

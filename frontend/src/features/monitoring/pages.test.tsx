@@ -674,6 +674,72 @@ describe('Local code reviews', () => {
     summary: 'Missing empty-list guard.',
     findings: ['app.ts:37 · handle <empty>'],
   };
+  const reviewProgress = {
+    batches: 4,
+    completed: 1,
+    files: 18,
+    omitted_files: 0,
+    masked_lines: 0,
+  };
+
+  it('updates paired batch progress without counting a large PR as multiple reviews', async () => {
+    const data = snapshotFixture();
+    const job = { ...request, status: 'reviewing' as const, review_progress: reviewProgress };
+    data.pr_reviews = [job];
+    const { client } = mount(<ReviewsPage />, data);
+    expect(screen.getByText(/Manual reviews stay local/)).toHaveTextContent(
+      /Both agents check each batch.*one review slot/,
+    );
+    const row = within(screen.getByRole('article'));
+    const bar = row.getByRole('progressbar', { name: /Review batches/ });
+    expect(bar).toHaveAttribute('aria-valuenow', '25');
+    expect(bar).toHaveAttribute('aria-valuetext', '1 of 4 batches reviewed by both agents');
+    expect(row.getByText('18 changed files')).toBeVisible();
+    expect(row.queryByText(/0 of 2 reviews/)).toBeNull();
+    client.setQueryData(['snapshot'], {
+      ...data,
+      pr_reviews: [{ ...job, status: 'passed', review_progress: { ...reviewProgress, completed: 4 } }],
+    });
+    expect(await row.findByText('4 of 4 batches reviewed by both agents')).toBeVisible();
+    expect(row.queryByRole('progressbar')).toBeNull();
+    expect(row.getByText('Reviews passed')).toBeVisible();
+    expect(row.queryByText(/hidden changes/)).toBeNull();
+  });
+
+  it('shows which content was filtered even after all batches completed', async () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [{
+      ...request,
+      status: 'passed',
+      review_progress: { ...reviewProgress, completed: 4, omitted_files: 1, masked_lines: 3 },
+    }];
+    mount(<ReviewsPage />, data);
+    await choose(screen.getByLabelText('Filter agent reviews'), 'Needs attention');
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText('Partial review')).toBeVisible();
+    expect(row.getByText(/1 file omitted and 3 lines masked/)).toHaveTextContent(
+      'Check the hidden changes manually.',
+    );
+    expect(row.queryByText(/passed/i)).toBeNull();
+  });
+
+  it('retains the last completed batch and filtered line count after a blocked review', () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [{
+      ...request,
+      status: 'blocked',
+      error: 'A reviewer timed out.',
+      review_progress: { ...reviewProgress, files: 1, masked_lines: 1 },
+    }];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText('Review blocked')).toBeVisible();
+    expect(row.getByText('A reviewer timed out.')).toBeVisible();
+    expect(row.getByText('1 of 4 batches reviewed by both agents')).toBeVisible();
+    expect(row.getByText('1 changed file')).toBeVisible();
+    expect(row.getByText(/1 line masked/)).toBeVisible();
+    expect(row.queryByRole('progressbar')).toBeNull();
+  });
 
   it('surfaces one actionable row per open PR with its latest findings and incident link', async () => {
     const data = snapshotFixture();

@@ -44,19 +44,18 @@ that clear before the configured delay remain available in the dashboard.
 ## Review code on this machine
 
 The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
-handles open PRs independently. Each review runs two Codex processes concurrently in separate
+handles open PRs independently. Each batch runs two Codex processes concurrently in separate
 temporary directories. One looks for bugs and the other checks code quality and test coverage.
 They use the configured repair model, or the selected agent model when no repair model is set.
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
 
-The worker filters diffs locally before invoking either reviewer. It hides lines with
-detected secrets or email addresses. Git's `+` and `-` markers leave decorators such as
-`@pytest.mark.parametrize` visible. A sensitive argument still hides the entire line.
-The worker omits credential files, files with ambiguous multiline values, private
-keys, binary data or unreadable text. For large PRs it selects
-whole file diffs within a 128 KiB budget, prioritizing source code. The filter cannot
-recognize every possible secret. Keep credentials out of source control.
+The worker screens each complete file diff locally before dividing it into batches. It
+hides lines with detected secrets or email addresses. Git's `+` and `-` markers leave
+decorators such as `@pytest.mark.parametrize` visible. A sensitive argument still hides
+the entire line. The worker omits credential files, files with ambiguous multiline values,
+private keys, binary data or unreadable text. The filter cannot recognize every possible
+secret. Keep credentials out of source control.
 
 **Partial review** means some changes still need manual inspection. The dashboard and
 GitHub comment label these reviews even when the agents found no issues in the visible
@@ -85,9 +84,25 @@ In **Agent reviews**, choose a repository and enter the PR number. In mapped mod
 you can also use `opswatch review-pr 42 --repo your-repository-id`. Manual reviews never
 post to GitHub. Read the findings in **Agent reviews** or run `opswatch reviews`.
 
-The worker reads the diff without checking out or running PR code. It checks the PR identity,
-open state, base branch and both commit IDs around the diff fetch and after review.
-The verdict applies only to the displayed revision. A review cannot start a repair.
+The worker verifies the changed file, addition and deletion counts against GitHub. If
+GitHub returns an incomplete diff or rejects it for size, the worker tries to reconstruct
+the diff from the merge base and head in a private temporary bare Git repository. It
+removes temporary objects before review. It never checks out or runs PR code. Diffs above
+32 MiB or with unverifiable coverage stop before either agent starts.
+
+Both agents review every eligible batch in order. Each batch contains up to 128 KiB of
+diff text. The worker keeps files and hunks together where possible, preserving source
+line numbers and marking fragments of very long lines with UTF-8 byte offsets. Each
+reviewer receives its own last four filtered summaries as context. **Agent reviews**
+shows completed batches, changed files, excluded files and masked lines.
+
+The worker checks the PR identity, open state, base branch and both commit IDs around the
+fetch, between batches and after review. A changed revision, invalid response or process
+failure stops the review. If an agent cannot assess a particular fragment, the reviewers
+continue with the remaining changes. The incomplete verdict and any findings stay local.
+The dashboard and combined comment show up to 20
+distinct findings from each reviewer, with a count when more findings were reported.
+A review cannot start a repair.
 
 ### Choose automatic review coverage
 
@@ -117,10 +132,12 @@ current scope and activation time. Run `opswatch auto-reviews off` before switch
 to mapped coverage or changing accounts. Turning discovery back on starts a new interval.
 
 **Limits and recovery.** Manual and automatic PR reviews share `repair.max_reviews_per_day`.
-The default is four review pairs per rolling 24 hours. Each pair can use two Codex calls.
-Failed reviewer calls count. Additional eligible PRs wait for a slot and are reconsidered
-on later scans. Check the worker, backlog and scan warnings in **Agent reviews** or run
-`opswatch auto-reviews status` for the latest scan. The worker retries temporary GitHub
+The default is four review requests per rolling 24 hours. Each request uses one slot when
+the reviewers start, including requests that later fail. Each batch uses two Codex calls.
+For example, a PR split into 250 batches uses 500 calls and one slot. Additional eligible
+PRs wait for a slot and are reconsidered on later scans. Check the worker, backlog and scan
+warnings in **Agent reviews** or run `opswatch auto-reviews status` for the latest scan.
+The worker retries temporary GitHub
 read failures before automatic reviews for up to 24 hours. A restart can resume an interrupted
 fetch. Once the reviewers have started, an interrupted job needs a manual re-review.
 

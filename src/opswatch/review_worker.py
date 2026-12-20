@@ -82,11 +82,18 @@ async def deliver_one(requests):
 
 async def _consume(requests):
     while True:
-        await deliver_one(requests)
         if job := requests.claim():
             await requests.execute(job)
         else:
             await asyncio.sleep(3)
+
+
+async def _deliver(requests):
+    # A long PR can span many batches. Older comments must still be reconciled
+    # while its reviewers are busy. Only this task owns the outbox.
+    while True:
+        await deliver_one(requests)
+        await asyncio.sleep(3)
 
 
 async def _heartbeat(requests):
@@ -108,8 +115,10 @@ async def serve(config, store):
             async with discovery(requests), asyncio.TaskGroup() as group:
                 heartbeat = group.create_task(_heartbeat(requests))
                 worker = group.create_task(_consume(requests))
+                delivery = group.create_task(_deliver(requests))
                 await stop.wait()
                 worker.cancel()
+                delivery.cancel()
                 heartbeat.cancel()
         finally:
             for sig in (signal.SIGTERM, signal.SIGINT):

@@ -14,6 +14,7 @@ from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.dashboard import snapshot
 from opswatch.owned_pulls import Pull
+from opswatch.review_fetch import Revision
 from opswatch.review_worker import deliver_one, serve
 from opswatch.reviews import PullRequests, review_snapshot
 from opswatch.storage import Store
@@ -64,7 +65,7 @@ def reviewer(monkeypatch):
     async def read(argv, **kwargs):
         assert argv[0] == "gh"
         if argv[2] == "diff":
-            return "diff --git a/cart.py b/cart.py\n-a\n+b"
+            return "diff --git a/cart.py b/cart.py\n@@ -1 +1 @@\n-a\n+b\n"
         return json.dumps(
             dict(
                 url=PR,
@@ -74,6 +75,8 @@ def reviewer(monkeypatch):
                 baseRefOid=BASE,
                 headRefOid=NEW,
                 changedFiles=1,
+                additions=1,
+                deletions=1,
             )
         )
 
@@ -250,7 +253,7 @@ async def test_limit_rechecked_on_start_after_configuration_change(account, revi
     other = jobs.claim()
     jobs.config.repair.max_reviews_per_day = 1
     with pytest.raises(ValueError, match="Waiting for a review slot"):
-        jobs._start(other, int(other["id"][3:]), (BASE, NEW))
+        jobs._start(other, int(other["id"][3:]), Revision(BASE, NEW, 1, "main", 1, 1))
     reviewer.assert_awaited_once()
 
 
@@ -374,6 +377,33 @@ async def test_review_service_has_its_own_heartbeat_lock_and_shutdown(account, m
                 await serve(jobs.config, jobs.store)
             worker.cancel()
     assert snapshot(jobs.config)["review_worker"]["status"] == "not_started"
+
+
+async def test_pending_deliveries_are_serviced_during_long_reviews(account, monkeypatch):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    reviewing = asyncio.Event()
+    delivery = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args: None)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+
+    async def busy(self, job):
+        reviewing.set()
+        await asyncio.Event().wait()
+
+    async def deliver(requests):
+        await reviewing.wait()
+        delivery.set()
+
+    monkeypatch.setattr(PullRequests, "execute", busy)
+    monkeypatch.setattr("opswatch.review_worker.deliver_one", deliver)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        worker = group.create_task(serve(jobs.config, jobs.store))
+        await delivery.wait()
+        assert public(jobs)["pr_reviews"][0]["status"] == "reviewing"
+        worker.cancel()
 
 
 async def test_local_publication_revocation_succeeds_offline(account, reviewer, publisher):
@@ -551,7 +581,7 @@ async def test_reactivated_account_cannot_start_withdrawn_manual_request(account
     async def fetch(*args):
         jobs.configure_automatic("off")
         await enable_account(jobs, "owner", True)
-        return (BASE, NEW, 1, "release/next"), "diff --git a/cart.py b/cart.py\n-a\n+b"
+        return Revision(BASE, NEW, 1, "release/next", 1, 1), "diff --git a/cart.py b/cart.py\n-a\n+b"
 
     monkeypatch.setattr(jobs, "_fetch_patch", fetch)
     runner = AsyncMock()

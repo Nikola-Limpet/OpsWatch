@@ -11,10 +11,11 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,6 +29,8 @@ from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
 from .storage import Store
 from .studio_protocol import READ_ACTIONS, text_value, uuid_value, validate_action
+
+log = logging.getLogger(__name__)
 
 ACTIVE = {"queued", "running"}
 TERMINAL = {"succeeded", "failed", "interrupted", "cancelled"}
@@ -1279,6 +1282,19 @@ class Studio:
             _save(self.db, "studio_reports", report)
 
 
+@contextmanager
+def _retry_on_next_poll():
+    """Let SQLite contention delay a poll without retrying an agent request."""
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        # The low byte of an extended SQLite result is its primary code.
+        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        log.warning("Studio database busy. Retrying on the next worker poll.")
+
+
 class StudioWorker:
     """Run one bounded inference at a time, independently of HTTP and bridge polling."""
 
@@ -1508,7 +1524,9 @@ class StudioWorker:
                 asyncio.wait_for(agent.invoke(prompt), self.config.agent.timeout_seconds)
             )
             while not task.done():
-                studio.store.set("studio_heartbeat", time.time())
+                # Heartbeats are periodic. A missed write must not discard a live response.
+                with _retry_on_next_poll():
+                    studio.store.set("studio_heartbeat", time.time())
                 current = studio._get("jobs", job["id"], "Agent job")
                 if current["status"] != "running":
                     task.cancel()
@@ -1585,7 +1603,8 @@ class StudioWorker:
                 if stop.is_set():
                     await asyncio.gather(work, return_exceptions=True)
                 else:
-                    await work
+                    with _retry_on_next_poll():
+                        await work
             finally:
                 stopping.cancel()
                 await asyncio.gather(stopping, return_exceptions=True)

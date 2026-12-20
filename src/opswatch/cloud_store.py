@@ -190,11 +190,23 @@ class PostgresRelay:
     def read_snapshot(self):
         with self._connect() as db:
             row = db.execute(
-                "SELECT snapshot,last_seen,published_at FROM opswatch_relay_state WHERE id=1"
+                "SELECT snapshot,last_seen,published_at,ARRAY(SELECT target FROM opswatch_relay_icons) "
+                "AS icon_targets FROM opswatch_relay_state WHERE id=1"
             ).fetchone()
             if not row:
                 raise RuntimeError("Relay schema is not initialized")
-            return row["snapshot"], min(row["last_seen"], row["published_at"])
+            # The bridge sends icons separately. Show initials until the corresponding
+            # image exists, without fetching icon bytes or changing the stored snapshot.
+            snapshot = row["snapshot"]
+            if snapshot:
+                available = set(row["icon_targets"])
+                services = snapshot.get("services", []) + [
+                    item for project in snapshot.get("projects", []) for item in project.get("services", [])
+                ]
+                for service in services:
+                    if service.get("favicon") and service.get("id") not in available:
+                        service["favicon"] = None
+            return snapshot, min(row["last_seen"], row["published_at"])
 
     def icon(self, target: str):
         with self._connect() as db:

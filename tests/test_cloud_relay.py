@@ -78,6 +78,7 @@ async def test_bridge_bearer_auth_is_separate_from_browser_csrf(client):
         assert (await http.post("/api/bridge/sync", json={}, headers=headers)).status_code == 401
     reply = await http.post("/api/bridge/sync", json={}, headers=AUTH)
     assert reply.status_code == 200 and reply.json() == {"acknowledged": [], "command": None}
+    assert reply.headers["X-OpsWatch-Project-Checks"] == "from-services"
     page = await http.get("/")
     assert 'content="stable-secret"' in page.text
     assert "bridge-secret" not in page.text

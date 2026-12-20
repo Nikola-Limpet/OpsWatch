@@ -35,6 +35,31 @@ from .studio_protocol import READ_ACTIONS, validate_action
 log = logging.getLogger(__name__)
 REQUEST_LIMIT = 4 * 1024 * 1024
 COMMAND_CLOCK_SKEW = 30
+REPAIR_ERRORS = {
+    "Daily repair-job limit reached; monitoring continues": (
+        "Daily repair limit reached. Monitoring continues. Check Agent work before trying again."
+    ),
+    "Repairs are not enabled": "Repairs are disabled in the local configuration.",
+    "Cannot verify saved repair settings or repairs are disabled": (
+        "Check that local repair settings are valid and repairs are enabled."
+    ),
+    "Use /fix OW-0001 with an incident ID from /incidents": (
+        "Incident not found. Refresh Incidents before requesting a repair."
+    ),
+    "No repair repository is mapped to this target. Use /repos, then /fix OW-0001 REPOSITORY_ID.": (
+        "Check that monitoring is enabled and a repair repository is mapped to this service."
+    ),
+    "Unknown repair repository. Use /repos.": "Check the service's repair repository mapping.",
+    "This monitoring/security incident needs configuration review; use /diagnose": (
+        "This incident needs configuration review. Investigate it in Agent Studio."
+    ),
+    "Original error evidence is unavailable. Wait for another failure before starting a repair.": (
+        "Original error evidence is unavailable. Wait for another failure before starting a repair."
+    ),
+    "Incident changed. Check the incident reference and try again.": (
+        "Incident changed. Check the incident reference and try again."
+    ),
+}
 # Only these exact, static messages can cross the boundary. Exceptions can
 # otherwise contain provider responses, environment values or local paths.
 ACTION_ERRORS = frozenset(
@@ -79,20 +104,21 @@ def encoded(payload: dict) -> bytes:
     return json.dumps(payload, allow_nan=False).encode()
 
 
-def relay_snapshot(config: Config) -> dict | None:
+def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
     value = snapshot(config)
     if config is not None:
         from .studio import studio_snapshot
 
         value["studio"] = studio_snapshot(config)
-    # Project rows repeat the service data. Send each potentially large list
-    # of checks once. The public API restores it for project detail views.
+    # Older relays cannot reconstruct project detail from service checks.
+    # Only use the smaller representation after the relay advertises support.
     value = _display_data(value)
-    checks = {item["id"]: item.get("checks") for item in value.get("services", [])}
-    for project in value.get("projects", []):
-        for item in project.get("services", []):
-            if item.get("checks") and item["checks"] == checks.get(item["id"]):
-                item.update(checks=[], checks_from_service=True)
+    if share_checks:
+        checks = {item["id"]: item.get("checks") for item in value.get("services", [])}
+        for project in value.get("projects", []):
+            for item in project.get("services", []):
+                if item.get("checks") and item["checks"] == checks.get(item["id"]):
+                    item.update(checks=[], checks_from_service=True)
     # Query samples are newest first. Bound their collection even when the
     # entries are small enough to fit the byte limit.
     if len(value.get("queries", [])) > 5000:
@@ -130,7 +156,10 @@ def relay_snapshot(config: Config) -> dict | None:
         # Old event samples also live in each service. Trimming only the
         # separate query list cannot keep an active workspace within budget.
         # Keep every periodic check and all recent signals, including failures.
-        for service in value.get("services", []):
+        services = list(value.get("services", []))
+        for project in value.get("projects", []):
+            services.extend(project.get("services", []))
+        for service in services:
             observations = service.get("checks", [])
             history = sorted(
                 (
@@ -221,6 +250,7 @@ class CloudBridge:
         self.icons: dict[str, dict] = {}
         self.icon_hashes: dict[str, str] = {}
         self.next_snapshot = 0.0
+        self.share_checks = False
         self.settings_invalid = False
         self.active_until = 0.0
         self.stop = asyncio.Event()
@@ -328,7 +358,9 @@ class CloudBridge:
                 result["error"] = None
             except Exception as error:
                 result["result"] = None
-                if isinstance(error, ValueError) and str(error) in ACTION_ERRORS:
+                if command["kind"] == "fix" and isinstance(error, ValueError) and str(error) in REPAIR_ERRORS:
+                    result["error"] = REPAIR_ERRORS[str(error)]
+                elif isinstance(error, ValueError) and str(error) in ACTION_ERRORS:
                     result["error"] = str(error)
                 else:
                     result["error"] = (
@@ -413,6 +445,7 @@ class CloudBridge:
                 result = json.loads(data)
                 if not isinstance(result, dict) or not isinstance(result.get("acknowledged"), list):
                     raise ValueError("Invalid relay response")
+                self.share_checks = response.headers.get("X-OpsWatch-Project-Checks") == "from-services"
                 return result
 
         if self.client:
@@ -427,7 +460,7 @@ class CloudBridge:
             self.current_config(display_only=True)
             payload = {}
             if self.clock() >= self.next_snapshot:
-                if (current := relay_snapshot(self.config)) is not None:
+                if (current := relay_snapshot(self.config, share_checks=self.share_checks)) is not None:
                     payload["snapshot"] = current
             if (
                 self.publish_icons
@@ -453,6 +486,7 @@ class CloudBridge:
                         break
                 if icons:
                     payload["icons"] = icons
+                previous_support = self.share_checks
                 response = await self.exchange(payload)
                 sent_ids = {result["id"] for result in pending}
                 with self.store.db:
@@ -463,6 +497,9 @@ class CloudBridge:
                             )
                 if "snapshot" in payload:
                     self.next_snapshot = self.clock() + 30
+                if previous_support and not self.share_checks:
+                    # A rollback needs a complete snapshot on the next poll.
+                    self.next_snapshot = 0
                 for icon in icons:
                     if self.icons.get(icon["target"]) == icon:
                         del self.icons[icon["target"]]
@@ -474,7 +511,11 @@ class CloudBridge:
                 # including a mutation in the final slot of a full batch.
                 if mutated:
                     self.next_snapshot = 0
-                current = relay_snapshot(self.config) if mutated and batch_index < 7 else None
+                current = (
+                    relay_snapshot(self.config, share_checks=self.share_checks)
+                    if mutated and batch_index < 7
+                    else None
+                )
                 payload = {"snapshot": current} if current is not None else {}
             return True
         except Exception as error:

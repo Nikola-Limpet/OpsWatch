@@ -105,6 +105,32 @@ def test_old_evidence_and_command_text_cannot_block_sync(workspace, monkeypatch)
     assert [item["result"] for item in sync["results"]] == [good, good]
 
 
+async def test_upgrade_and_rollback_preserve_project_checks_with_an_older_relay(workspace):
+    _, config, store = workspace
+    store.observe(Observation("web", "http", "availability", True, "Up"), config)
+    sent = []
+
+    def exchange(request):
+        sent.append(body(request))
+        # Upgrade the dashboard on request two, roll back on request three.
+        headers = {"X-OpsWatch-Project-Checks": "from-services"} if len(sent) == 2 else {}
+        return httpx.Response(200, json={"acknowledged": [], "command": None}, headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+        worker = bridge(config, store, client)
+        for _ in range(3):
+            worker.next_snapshot = 0
+            assert await worker.sync_once()
+        assert await worker.sync_once()
+    for i, payload in enumerate(sent):
+        snapshot = payload["snapshot"]
+        web = next(s for p in snapshot["projects"] for s in p["services"] if s["id"] == "web")
+        if i == 2:
+            assert web["checks_from_service"] and not web["checks"]
+        else:
+            assert web["checks"] and web["checks"] == snapshot["services"][0]["checks"]
+
+
 def test_mirrored_project_checks_only_travel_once_and_remain_readable(workspace):
     from opswatch.cloud_bridge import relay_snapshot
     from opswatch.cloud_relay import public_snapshot, validate_sync
@@ -538,7 +564,32 @@ async def test_fix_reloads_configuration_and_rejects_removed_mapping(workspace):
     async with httpx.AsyncClient(transport=httpx.MockTransport(relay)) as client:
         assert await bridge(config, store, client).sync_once()
     assert Repairs(config, store).list() == []
-    assert sent[1]["results"][0]["error"]
+    assert "repair repository is mapped" in sent[1]["results"][0]["error"]
+
+
+def test_cloud_repair_refusals_are_actionable_and_do_not_echo_private_details(workspace, monkeypatch):
+    path, config, store = workspace
+    worker = bridge(config, store, None)
+    raw = yaml.safe_load(path.read_text())
+    raw["repair"]["max_per_day"] = 1
+    path.write_text(yaml.safe_dump(raw))
+
+    def submit(key, kind="application error"):
+        entry = store.observe(Observation("web", key, kind, False, "Problem", immediate=True), config)
+        request = command("fix", entry["ref"], {})
+        worker.process_command(request)
+        return next(r["error"] for r in worker.pending_results() if r["id"] == request["id"])
+
+    assert submit("first") is None
+    assert "daily repair limit" in submit("second").lower()
+    assert "configuration review" in submit("third", "security")
+
+    def unknown(*args, **kwargs):
+        raise ValueError("Repairs are not enabled /private/local/data")
+
+    monkeypatch.setattr(Repairs, "enqueue", unknown)
+    assert submit("fourth") == "Command could not be completed locally. Review local configuration and state."
+    assert len(Repairs(config, store).list()) == 1
 
 
 async def test_project_command_resolves_current_local_group(workspace):

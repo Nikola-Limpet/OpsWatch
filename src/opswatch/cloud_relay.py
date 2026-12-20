@@ -299,7 +299,10 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
             payload = validate_sync(await read_json(request, compressed=True))
         except (ValueError, TypeError, binascii.Error, RecursionError) as error:
             raise RelayError(400, "Invalid synchronization payload.") from error
-        return JSONResponse(await run_in_threadpool(store.sync, payload))
+        return JSONResponse(
+            await run_in_threadpool(store.sync, payload),
+            headers={"X-OpsWatch-Project-Checks": "from-services"},
+        )
 
     async def enqueue(request: Request):
         if not authorized(request):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -101,6 +102,8 @@ async def vercel_production_url(account: Account, project: dict) -> str | None:
 
 
 def epoch(value) -> float:
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
     if isinstance(value, (float, int)):
         while value > 100_000_000_000:
             value /= 1000
@@ -116,6 +119,16 @@ def epoch(value) -> float:
     return 0
 
 
+def _flatten_logs(records: list[dict]):
+    for record in records:
+        children = record.get("logs")
+        messages = [c for c in children if isinstance(c, dict)] if isinstance(children, list) else []
+        if not messages:
+            yield record
+        for message in messages:
+            yield {**record, **message}
+
+
 def parse_logs(
     target: Target,
     records: list[dict],
@@ -123,16 +136,11 @@ def parse_logs(
     *,
     platform_http: bool = False,
     oldest: float | None = None,
+    file_position: str | None = None,
+    pushed: bool = False,
 ) -> tuple[list[Observation], list[AccessEvent]]:
     observations, events = [], []
-    flattened = []
-    for record in records:
-        nested_logs = record.get("logs")
-        if isinstance(nested_logs, list) and nested_logs:
-            flattened.extend({**record, **entry} for entry in nested_logs if isinstance(entry, dict))
-        else:
-            flattened.append(record)
-    for record in flattened:
+    for index, record in enumerate(_flatten_logs(records)):
         message = str(record.get("message", record.get("MESSAGE", "")))
         nested = record
         if message.startswith("{"):
@@ -161,7 +169,8 @@ def parse_logs(
             status = int(status or 0)
         except (TypeError, ValueError):
             status = 0
-        fingerprint = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        position = f"{file_position}:{index}:" if file_position else ""
+        fingerprint = hashlib.sha256((position + json.dumps(record, sort_keys=True)).encode()).hexdigest()
         event_id = str(record.get("requestId", record.get("id", nested.get("event_id", fingerprint))))
         if path:
             events.append(
@@ -188,7 +197,10 @@ def parse_logs(
             )
         if level not in {"error", "fatal", "critical"} and status < 500:
             continue
-        seen_key = f"logseen:{target.id}:{fingerprint}"
+        # Do not drop a pushed failure because the same row was polled first.
+        # Access events above still deduplicate by request across both sources.
+        stream = "ingest:" if pushed else ""
+        seen_key = f"logseen:{target.id}:{stream}{fingerprint}"
         if store.get(seen_key):
             continue
         normalized = re.sub(r"\b[0-9a-f-]{8,}\b|\d+", "?", message[:300])
@@ -225,7 +237,15 @@ class Collector:
     def log_window(self, target: Target, key: str) -> tuple[float, float, str]:
         collected = time.time()
         previous = self.store.get(f"log-poll:{target.id}:{key}", collected - QUIET_SECONDS)
-        oldest = max(collected - 86400, previous - 120)
+        oldest = max(collected - 86400, min(previous, collected) - 120)
+        # A large burst can keep a frozen checkpoint over the page limit for a
+        # day. Retry the entire quiet window while retaining the gap incident.
+        if self.store.db.execute(
+            """SELECT 1 FROM checks WHERE target=? AND key=? AND healthy=0
+            AND json_extract(evidence,'$.limit') IS NOT NULL""",
+            (target.id, key),
+        ).fetchone():
+            oldest = collected - QUIET_SECONDS
         since = datetime.fromtimestamp(oldest, UTC).isoformat().replace("+00:00", "Z")
         return collected, oldest, since
 
@@ -818,32 +838,14 @@ class Collector:
         return observations, events
 
     async def logfile(self, target: Target):
-        path = Path(target.log_path)
         saved = self.store.get(f"file:{target.id}", {})
-        with path.open("rb") as stream:
-            stat = os.fstat(stream.fileno())
-            offset = saved.get("offset", max(0, stat.st_size - 256 * 1024))
-            rotated = saved.get("inode", stat.st_ino) != stat.st_ino or stat.st_size < offset
-            if rotated:
-                offset = 0
-            stream.seek(offset)
-            data = stream.read(512 * 1024)
-        # Retain an unfinished last line for the next pass.
-        end = data.rfind(b"\n") + 1
-        content = data[:end].decode(errors="replace")
-        skipped_prefix = not saved and offset > 0
-        if skipped_prefix:
-            content = content.partition("\n")[2]
-        records, incomplete = parse_log_page(content)
-        # A later EOF cannot fill a gap left by a rotated file or discarded bytes.
-        now = time.time()
-        gap = now if rotated or skipped_prefix or incomplete else saved.get("gap")
-        cursor = {"inode": stat.st_ino, "offset": offset + end}
-        if gap is not None and now - gap < QUIET_SECONDS:
-            cursor["gap"] = gap
-        complete = "gap" not in cursor and offset + end == stat.st_size
+        records, position, cursor, complete = read_log_chunk(Path(target.log_path), saved)
         observations, events = parse_logs(
-            target, records, self.store, oldest=now - max(QUIET_SECONDS, target.interval_seconds * 3)
+            target,
+            records,
+            self.store,
+            file_position=position,
+            oldest=time.time() - max(QUIET_SECONDS, target.interval_seconds * 3),
         )
         observations.append(
             Observation(
@@ -852,10 +854,48 @@ class Collector:
                 "monitoring",
                 True if complete else None,
                 "Log file read" if complete else "Log file read incomplete",
-                checkpoint={f"file:{target.id}": cursor} if end or not data else {},
+                checkpoint={f"file:{target.id}": cursor},
             )
         )
         return observations, events
+
+
+def read_log_chunk(path: Path, saved: dict) -> tuple[list[dict], str, dict, bool]:
+    limit = 512 * 1024
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        offset = saved.get("offset", max(0, stat.st_size - limit // 2))
+        rotated = saved.get("inode", stat.st_ino) != stat.st_ino or stat.st_size < offset
+        if rotated:
+            offset = 0
+        stream.seek(offset)
+        data = stream.read(limit)
+    generation = saved.get("generation", 0) + int(rotated)
+    position = f"{stat.st_ino}:{generation}:{offset}"
+    end = data.rfind(b"\n") + 1
+    # Keep a partial last line for the next read. Skip an oversized line in
+    # bounded chunks until the next newline, recording that coverage was lost.
+    skipping = (not saved and offset > 0) or (not rotated and saved.get("skipping", False))
+    oversized = end == 0 and len(data) == limit
+    content = data[:end]
+    if skipping:
+        content = content.partition(b"\n")[2]
+    try:
+        records, incomplete = parse_log_page(content.decode())
+    except ValueError:
+        records, incomplete = [], True
+    now = time.time()
+    gap = now if rotated or skipping or oversized or incomplete else saved.get("gap")
+    cursor = {
+        "inode": stat.st_ino,
+        "generation": generation,
+        "offset": offset + (limit if oversized else end),
+    }
+    if oversized or (skipping and not end):
+        cursor["skipping"] = True
+    if gap is not None and now - gap < QUIET_SECONDS:
+        cursor["gap"] = gap
+    return records, position, cursor, "gap" not in cursor and offset + end == stat.st_size
 
 
 async def discover(config: Config, providers: list[str]) -> tuple[list[Target], dict]:

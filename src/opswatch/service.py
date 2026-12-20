@@ -90,57 +90,60 @@ class Service:
                 item = await self.security.inspect(target, event)
                 if item:
                     items.append(item)
-            for item in items:
-                refresh_selection(self.config)
-                if not target.enabled:
-                    return
-                if target.ingest_secret_env and item.kind in QUIET_KINDS:
-                    item.evidence["source"] = target.kind
-                notification = self.store.observe(item, self.config)
-                if notification:
-                    log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
-                    if (
-                        self.config.agent.auto_diagnose
-                        and notification["event"] == "opened"
-                        and self.telegram
-                    ):
-                        task = asyncio.create_task(self.auto_diagnose(notification))
-                        self.background.add(task)
-                        task.add_done_callback(self.background.discard)
-            refresh_selection(self.config)
-            if not target.enabled:
+            if not self._observe_items(target, items):
                 return
-            self.store.observe(
-                Observation(target.id, "processing", "monitoring", True, "Alert processing connected"),
-                self.config,
-            )
-            refresh_selection(self.config)
-            if not target.enabled:
-                return
-            if complete_event_poll(target, items):
-                for incident in self.store.quiet_candidates(target.id, poll_started - QUIET_SECONDS):
-                    if not poll_covers_source(target, incident):
-                        continue
-                    refresh_selection(self.config)
-                    if not target.enabled:
-                        return
-                    self.store.observe(
-                        Observation(
-                            target.id,
-                            incident["key"],
-                            incident["kind"],
-                            True,
-                            f"No matching events in the last {QUIET_SECONDS // 60} minutes",
-                            {"quiet_seconds": QUIET_SECONDS},
-                        ),
-                        self.config,
-                    )
-            else:
-                self.store.interrupt_quiet(target.id)
+            self._confirm_quiet(target, items, poll_started)
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
         if self.telegram:
             async with self.delivery_lock:
                 await self.telegram.deliver()
+
+    def _observe_items(self, target: Target, items: list[Observation]) -> bool:
+        for item in items:
+            refresh_selection(self.config)
+            if not target.enabled:
+                return False
+            if target.ingest_secret_env and item.kind in QUIET_KINDS:
+                item.evidence["source"] = target.kind
+            notification = self.store.observe(item, self.config)
+            if notification:
+                log.info("%s %s %s", notification["ref"], notification["event"], notification["title"])
+                if self.config.agent.auto_diagnose and notification["event"] == "opened" and self.telegram:
+                    task = asyncio.create_task(self.auto_diagnose(notification))
+                    self.background.add(task)
+                    task.add_done_callback(self.background.discard)
+        refresh_selection(self.config)
+        if not target.enabled:
+            return False
+        self.store.observe(
+            Observation(target.id, "processing", "monitoring", True, "Alert processing connected"),
+            self.config,
+        )
+        refresh_selection(self.config)
+        return target.enabled
+
+    def _confirm_quiet(self, target: Target, items: list[Observation], poll_started: float):
+        if complete_event_poll(target, items):
+            for incident in self.store.quiet_candidates(target.id, poll_started - QUIET_SECONDS):
+                if not poll_covers_source(target, incident):
+                    continue
+                refresh_selection(self.config)
+                if not target.enabled:
+                    return
+                self.store.observe(
+                    Observation(
+                        target.id,
+                        incident["key"],
+                        incident["kind"],
+                        True,
+                        f"No matching events in the last {QUIET_SECONDS // 60} minutes",
+                        {"quiet_seconds": QUIET_SECONDS},
+                    ),
+                    self.config,
+                    quiet_candidate=incident,
+                )
+        else:
+            self.store.interrupt_quiet(target.id)
 
     async def auto_diagnose(self, incident):
         from .notifications import Notifications

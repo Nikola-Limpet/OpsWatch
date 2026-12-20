@@ -64,7 +64,7 @@ def application(service) -> Starlette:
                 raise ValueError("expected up to 100 log records")
             if not all(isinstance(r, dict) for r in records):
                 raise ValueError("each record must be an object")
-            observations, access = parse_logs(target, records, service.store)
+            observations, access = parse_logs(target, records, service.store, pushed=True)
         except (ValueError, TypeError):
             return JSONResponse({"error": "invalid event batch"}, status_code=400)
         for event in access:

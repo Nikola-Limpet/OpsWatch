@@ -103,8 +103,9 @@ class Store:
         # The history page limit must not hide older open conditions. Materialize the
         # keys before observe() updates the same table.
         return self.db.execute(
-            """SELECT key,kind,json_extract(evidence,'$.source') AS source FROM incidents
-            WHERE target=? AND status='open' AND kind IN ('application error','security') AND updated<?""",
+            """SELECT id,key,kind,updated,occurrences,json_extract(evidence,'$.source') AS source
+            FROM incidents WHERE target=? AND status='open'
+            AND kind IN ('application error','security') AND updated<?""",
             (target, before),
         ).fetchall()
 
@@ -125,15 +126,31 @@ class Store:
             result.append(item)
         return result
 
-    def observe(self, item: Observation, config: Config, now: float | None = None) -> dict | None:
+    def observe(
+        self,
+        item: Observation,
+        config: Config,
+        now: float | None = None,
+        *,
+        quiet_candidate: sqlite3.Row | None = None,
+    ) -> dict | None:
         now = time.time() if now is None else now
-        evidence = json.dumps(sanitize(item.evidence))
         item.title = sanitize(item.title)
         item.action = sanitize(item.action)
         item.next_step = sanitize(item.next_step)
         with self.db:
+            # One-shot checks, ingestion and the monitor can write concurrently.
+            # Lock before reading the dedup marker, incident and success streak.
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
             if item.dedup_key and self.get(item.dedup_key):
                 return None
+            row = self.db.execute(
+                "SELECT * FROM incidents WHERE target=? AND key=? AND status='open'", (item.target, item.key)
+            ).fetchone()
+            if quiet_candidate is not None and not _unchanged(row, quiet_candidate):
+                return None
+            evidence = _event_evidence(item, row)
             previous = self.db.execute(
                 "SELECT * FROM checks WHERE target=? AND key=?", (item.target, item.key)
             ).fetchone()
@@ -154,9 +171,6 @@ class Store:
                     now,
                 ),
             )
-            row = self.db.execute(
-                "SELECT * FROM incidents WHERE target=? AND key=? AND status='open'", (item.target, item.key)
-            ).fetchone()
             required = 1 if item.immediate else config.failures_before_alert
             notification = None
             if item.healthy is False and failures >= required:
@@ -306,3 +320,21 @@ class Store:
                 "AND CAST(value AS REAL)<?",
                 (cutoff,),
             )
+
+
+def _unchanged(row: sqlite3.Row | None, candidate: sqlite3.Row) -> bool:
+    return (
+        row is not None
+        and all(row[k] == candidate[k] for k in ("id", "kind", "updated", "occurrences"))
+        and json.loads(row["evidence"]).get("source") == candidate["source"]
+    )
+
+
+def _event_evidence(item: Observation, row: sqlite3.Row | None) -> str:
+    evidence = sanitize(item.evidence)
+    if row and item.healthy is False and item.kind in QUIET_KINDS:
+        source = json.loads(row["evidence"]).get("source")
+        if source != evidence.get("source") and not item.key.startswith("sentry:"):
+            # A new sample from one source cannot clear the other source's failure.
+            evidence["source"] = "mixed"
+    return json.dumps(evidence)

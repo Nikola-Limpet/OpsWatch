@@ -8,9 +8,10 @@ import httpx
 import pytest
 
 from opswatch.config import Config, Target
-from opswatch.connectors import parse_logs
+from opswatch.connectors import epoch, parse_logs
 from opswatch.formatting import incident_message
 from opswatch.ingest import application
+from opswatch.process import parse_log_page
 from opswatch.service import Service
 from opswatch.storage import Store
 from opswatch.studio import Studio
@@ -338,3 +339,132 @@ async def test_file_rotation_starts_a_new_coverage_window(monitor, tmp_path, mon
     monkeypatch.setattr("opswatch.connectors.time.time", lambda: later)
     await monitor.check_target(target)
     assert monitor.store.incident(error["ref"])["status"] == "resolved"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '{"logs":null}',
+        '{"entries":"unexpected"}',
+        '{"data":[{}]}',
+        '{"error":"offline","logs":[]}',
+        '{}\n{"error":"incomplete"}\n{"message":"ok"}',
+        '[{"message":"ok"}, null]',
+        '[]\n{"entries":[],"pagination":{"next":1}}',
+    ],
+)
+def test_unrecognized_page_rows_prevent_quiet(page):
+    assert parse_log_page(page)[1]
+
+
+async def test_nested_bad_messages_keep_parent_http_failure(monitor):
+    rows, partial = parse_log_page('{"requestPath":"/orders","responseStatusCode":503,"logs":[null]}')
+    assert partial
+    errors, _ = parse_logs(monitor.config.targets[0], rows, monitor.store)
+    assert errors[0].evidence["status"] == 503
+
+
+def test_nonfinite_timestamps_are_not_valid_samples():
+    assert epoch(float("inf")) == epoch(float("nan")) == 0
+
+
+async def test_identical_appends_are_distinct_but_retries_are_idempotent(monitor, tmp_path, monkeypatch):
+    path = tmp_path / "orders.jsonl"
+    target = Target(id="web", name="Web", kind="logfile", log_path=str(path))
+    monitor.config.targets = [target]
+    start = time.time()
+    for i in range(3):
+        now = start + i * 901
+        monkeypatch.setattr("opswatch.connectors.time.time", lambda now=now: now)
+        with path.open("a") as stream:
+            stream.write('{"level":"error","message":"Order failed"}\n')
+        # Simulate a restart after the failure committed but before the cursor did.
+        batch, _ = await monitor.collector.logfile(target)
+        monitor.store.observe(batch[0], monitor.config)
+        await monitor.check_target(target)
+        (incident,) = monitor.store.incidents()
+        assert incident["occurrences"] == i + 1 and incident["status"] == "open"
+
+
+async def test_oversized_line_does_not_block_later_events_or_certify_quiet(monitor, tmp_path):
+    path = tmp_path / "orders.jsonl"
+    target = Target(id="web", name="Web", kind="logfile", log_path=str(path))
+    monitor.config.targets = [target]
+    path.touch()
+    await monitor.check_target(target)
+    original = open_event(monitor)
+    path.write_bytes(b"x" * (512 * 1024 + 50) + b'\n{"level":"error","message":"Fresh"}\n')
+    await monitor.check_target(target)
+    assert monitor.store.get("file:web")["skipping"] is True
+    await monitor.check_target(target)
+    assert monitor.store.get("file:web")["offset"] == path.stat().st_size
+    assert len(monitor.store.incidents()) == 2
+    assert monitor.store.incident(original["ref"])["status"] == "open"
+
+
+@pytest.mark.parametrize("push_first", [True, False])
+async def test_same_failure_from_mixed_sources_cannot_be_closed_by_poll(
+    monitor, poll, monkeypatch, push_first
+):
+    target = monitor.config.targets[0]
+    target.ingest_secret_env = "PUSH"
+    records = [{"level": "error", "message": "Remote call failed"}]
+    for pushed in (push_first, not push_first, False):
+        rows, _ = parse_logs(target, records, monitor.store, pushed=pushed)
+        if pushed:
+            rows[0].evidence["source"] = "ingest"
+            monitor.store.observe(rows[0], monitor.config)
+        else:
+            await poll(events=rows)
+    later = time.time() + 901
+    monkeypatch.setattr("opswatch.service.time.time", lambda: later)
+    await poll()
+    (incident,) = monitor.store.incidents()
+    assert incident["evidence"]["source"] == "mixed"
+    assert incident["occurrences"] == 2
+
+
+async def test_newer_failure_from_another_connection_invalidates_quiet_snapshot(monitor, poll, monkeypatch):
+    item = open_event(monitor)
+    candidates = monitor.store.quiet_candidates
+
+    def interleaved_read(*args):
+        rows = candidates(*args)
+        other = Store(monitor.config.data_dir)
+        try:
+            other.observe(
+                Observation(
+                    "web",
+                    item["key"],
+                    item["kind"],
+                    False,
+                    "New failure",
+                    {"source": "ingest"},
+                    immediate=True,
+                ),
+                monitor.config,
+            )
+        finally:
+            other.close()
+        return rows
+
+    monkeypatch.setattr(monitor.store, "quiet_candidates", interleaved_read)
+    await poll()
+    current = monitor.store.incident(item["ref"])
+    assert current["status"] == "open" and current["occurrences"] == 2
+    assert current["title"] == "New failure" and "recovery" not in current["evidence"]
+    assert next(c for c in monitor.store.checks() if c["key"] == item["key"])["successes"] == 0
+
+
+async def test_capped_journal_retries_full_quiet_window_without_aging_for_a_day(monitor, monkeypatch):
+    target = Target(id="web", name="Web", kind="server", ssh_host="host", units=["web"], logs=True)
+    start = time.time()
+    monitor.store.set("log-poll:web:log-coverage", start - 3600)
+    gap = monitor.collector.log_result(target, "log-coverage", 200, start, limit=200)
+    monitor.store.observe(gap, monitor.config)
+    later = start + 910
+    monkeypatch.setattr("opswatch.connectors.time.time", lambda: later)
+    _, oldest, _ = monitor.collector.log_window(target, "log-coverage")
+    assert oldest == later - 900
+    assert monitor.store.get("log-poll:web:log-coverage") == start - 3600
+    assert monitor.store.incidents()[0]["key"] == "log-coverage"

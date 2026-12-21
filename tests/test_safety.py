@@ -68,6 +68,8 @@ def test_relay_check_is_opt_in_uses_no_credentials_and_never_reads_the_body(
     expected = [issue, issue] if status is None else [issue] if issue else []
     assert [item["check"] for item in report["findings"]] == expected
     assert report["controls"]["relay"] == ("review" if issue else "anonymous_requests_denied")
+    assert report["controls"]["relay_dashboard"] == ("unreachable" if status is None else "HTTP 401")
+    assert report["controls"]["relay_snapshot"] == ("unreachable" if status is None else f"HTTP {status}")
 
 
 @pytest.mark.parametrize(

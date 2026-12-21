@@ -64,7 +64,11 @@ bridge credentials, environment proxies or the [automation bypass header](https:
 It follows no redirects and reads no response body.
 
 Both paths must return **401 or 403**. Otherwise the bridge pauses uploads and command
-polling. Check `uv run opswatch health --json` locally for the reason.
+polling. Check `uv run opswatch health --json` locally for the reason. Run
+`uv run opswatch safety --check-relay --json` to see the separate HTTP status codes in
+`controls.relay_dashboard` and `controls.relay_snapshot`. Repeat with
+`OPSWATCH_RELAY_URL` set to the preview origin before promoting a deployment. The report
+omits origins, cookies, headers, redirects and response bodies.
 
 | Status | What to do |
 | --- | --- |

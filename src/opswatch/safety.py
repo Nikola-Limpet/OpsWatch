@@ -137,7 +137,7 @@ def relay_access_problem(status: int | None, location: str) -> str | None:
     return "relay_unverified"
 
 
-def _relay_checks():
+def _relay_checks(controls: dict):
     try:
         origin = relay_origin(os.environ.get("OPSWATCH_RELAY_URL", ""))
     except ValueError:
@@ -154,6 +154,7 @@ def _relay_checks():
                 location = response.headers.get("location", "")
         except (httpx.HTTPError, httpx.InvalidURL):
             status, location = None, ""
+        controls[f"relay_{label}"] = f"HTTP {status}" if status is not None else "unreachable"
         if problem := relay_access_problem(status, location):
             yield _finding(problem, RELAY_ACCESS_PROBLEMS[problem], label)
 
@@ -183,7 +184,7 @@ def safety_report(config: Config, *, check_relay: bool = False) -> dict:
         except ValueError as error:
             findings.append(_finding("repair_model", str(error)))
     if check_relay:
-        relay = list(_relay_checks())
+        relay = list(_relay_checks(controls))
         controls["relay"] = "review" if relay else "anonymous_requests_denied"
         findings.extend(relay)
     return {"status": "review" if findings else "ok", "controls": controls, "findings": findings}

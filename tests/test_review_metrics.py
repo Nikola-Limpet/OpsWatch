@@ -22,6 +22,8 @@ RECEIPT = json.dumps({"type": "turn.completed", "usage": USAGE})
         "{" + "z" * 1024**2,
         "{" + "\n" + RECEIPT,
         RECEIPT + "\n" + RECEIPT,
+        RECEIPT.replace('"type":', '"type":"item.completed","type":'),
+        RECEIPT.replace('"input_tokens":', '"input_tokens":0,"input_tokens":'),
         '{"type":"turn.completed","usage":{}}',
         json.dumps({"type": "item.completed", "text": f"\u2028{RECEIPT}\u2028"}, ensure_ascii=False),
         *[
@@ -63,3 +65,15 @@ def test_timing_boundaries_and_combined_receipts(monkeypatch):
         parsed = parse_metrics(json.dumps({**data, **damaged, "queue_wait_ms": False, "body": "private"}))
         assert "usage_calls" not in parsed and "output_tokens" not in parsed and "queue_wait_ms" not in parsed
         assert parsed["elapsed_ms"] == 1250 and "private" not in str(parsed)
+
+
+def test_nightly_calls_are_counted_without_borrowing_another_calls_tokens():
+    metrics = ReviewMetrics()
+    metrics.count_call("redacted", nightly=True)
+    metrics.count_call("ok")
+    metrics.count_usage(RECEIPT)
+    raw = metrics.record("passed", 1, review_metrics.time.monotonic(), 1)
+    result = parse_metrics(raw)
+    assert result["calls"] == 2 and result["nightly_calls"] == 1 and result["usage_calls"] == 1
+    assert "usage_calls" not in parse_metrics(json.dumps({**result, "usage_calls": 2}))
+    assert parse_metrics(raw.replace('"calls":', '"calls":1,"calls":')) is None

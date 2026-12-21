@@ -499,7 +499,7 @@ async def _review_batches(
             tasks = {}
             for role, reports in by_role.items():
                 prompt = _prompt(role, prepared, context, reports)
-                metrics.count_call(prompt)
+                metrics.count_call(prompt, nightly=isinstance(runner, NightlyReviews))
                 tasks[role] = group.create_task(
                     _run_review(role, prompt, batch, config, model, env, runner, metrics)
                 )
@@ -537,7 +537,7 @@ async def _review_batches(
                 + citation_guide(batch)
                 + _prompt(role, prepared, context, by_role[role][:-1])
             )
-            metrics.count_call(prompt)
+            metrics.count_call(prompt, nightly=isinstance(runner, NightlyReviews))
             metrics.citation_retries += 1
             corrected = await _run_review(
                 role, prompt, batch, config, model, env, runner, metrics, expected=expected

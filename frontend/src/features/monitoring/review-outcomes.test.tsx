@@ -212,6 +212,14 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
           cached_input_tokens: 12,
           output_tokens: 30,
           timed_findings: 1,
+          timed_receipts: 2,
+          median_to_receipt_ms: 44000,
+          p95_to_receipt_ms: 174700,
+          reviews_with_full_usage: 1,
+          median_review_tokens: 332,
+          p95_review_tokens: 332,
+          nightly_calls: 2,
+          routed_calls: 5,
           median_to_findings_ms: 240000,
           p95_to_findings_ms: 240000,
           calls: 5,
@@ -246,6 +254,19 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
   ).toBeVisible();
   expect(
     table.getByRole('row', { name: 'Median runtime 1.5 s Unmeasured' }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', {
+      name: 'Request to GitHub receipt · median 44.0 s Unmeasured',
+    }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', { name: 'Tokens per review · p95 332 Unmeasured' }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', {
+      name: 'Nightly calls without receipts 2 of 5 Unmeasured',
+    }),
   ).toBeVisible();
   expect(
     table.getByRole('row', { name: 'False positives 2 of 9 Unrated' }),

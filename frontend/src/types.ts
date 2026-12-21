@@ -189,6 +189,7 @@ export interface PullRequestReview extends NightlyJob {
     elapsed_ms: number;
     to_findings_ms?: number;
     calls: number;
+    nightly_calls?: number;
     usage_calls?: number;
     input_tokens?: number;
     cached_input_tokens?: number;

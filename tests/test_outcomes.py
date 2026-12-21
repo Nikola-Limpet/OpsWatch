@@ -138,6 +138,8 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "failed_delivery": 1,
         "measured": 3,
         "calls": 5,
+        "nightly_calls": 0,
+        "routed_calls": 0,
         "usage_calls": 1,
         "input_tokens": 180,
         "cached_input_tokens": 50,
@@ -153,6 +155,12 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "timed_findings": 1,
         "median_to_findings_ms": 1500,
         "p95_to_findings_ms": 1500,
+        "timed_receipts": 0,
+        "median_to_receipt_ms": None,
+        "p95_to_receipt_ms": None,
+        "reviews_with_full_usage": 0,
+        "median_review_tokens": None,
+        "p95_review_tokens": None,
         "prompt_bytes": 9876,
         "sized": 1,
         "median_ms": 375,
@@ -166,6 +174,49 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
     assert limited["current"]["reviews"]["total"] == 1
     assert not limited["previous"]["reviews"]["truncated"]
     assert "latest 1 requests" in outcomes_text(limited)
+
+
+def test_outcomes_separate_receipt_latency_and_fully_metered_usage(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+
+    def paid(n, **overrides):
+        values = dict(usage_calls=2, input_tokens=n, cached_input_tokens=n // 2, output_tokens=10)
+        return metrics(1600, **(values | overrides))
+
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT,created REAL,started REAL,"
+            "updated REAL,comment_status TEXT,comment_attempts INTEGER,metrics TEXT)"
+        )
+        # Match the installed legacy outbox, including a receipt after the request window.
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,started,updated,comment_status,"
+            "comment_attempts,metrics) VALUES (?,?,?,?,?,?,?)",
+            [
+                ("passed", NOW - 80, NOW - 70, NOW - 20, "posted", 1, None),
+                ("changes_requested", NOW - 30, NOW - 28, NOW - 10, "posted", 2, paid(100)),
+                ("partial", NOW - 20, NOW - 18, NOW - 10, "pending", 1, paid(300)),
+                ("passed", NOW - 20, NOW - 18, NOW - 5, "failed", 6, paid(500, usage_calls=1)),
+                ("blocked", NOW - 20, NOW - 18, NOW - 5, "posted", 1, paid(1000)),
+                ("passed", NOW - 20, NOW - 18, NOW - 5, "posted", 0, metrics(3500, nightly_calls=2)),
+                ("passed", NOW - 20, NOW - 18, NOW - 5, "skipped", 1, None),
+                ("passed", NOW - 20, NOW - 21, NOW - 5, "posted", 1, None),
+                ("passed", NOW - 20, NOW - 18, NOW - 19, "posted", 1, None),
+                ("passed", NOW - 20, NOW - 18, NOW + 1, "posted", 1, None),
+                ("passed", NOW - 20, None, NOW, "posted", 1, None),
+                ("passed", NOW - 7 * DAY, NOW - 7 * DAY + 10, NOW - 7 * DAY + 20, "posted", 1, None),
+            ],
+        )
+    result = outcomes(config)
+    current = result["current"]["reviews"]
+    assert current["timed_receipts"] == 2
+    assert current["median_to_receipt_ms"] == 40000 and current["p95_to_receipt_ms"] == 60000
+    assert result["previous"]["reviews"]["median_to_receipt_ms"] == 20000
+    assert current["reviews_with_full_usage"] == 2
+    assert current["median_review_tokens"] == 210 and current["p95_review_tokens"] == 310
+    assert current["nightly_calls"] == 2
+    assert current["routed_calls"] == 2
+    assert "2 calls without per-call token receipts" in outcomes_text(result)
 
 
 def test_ratings_follow_the_review_cohort_on_correction_and_exclude_orphans(config, tmp_path, monkeypatch):

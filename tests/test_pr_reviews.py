@@ -1496,6 +1496,8 @@ async def test_nightly_large_review_isolates_each_batch(
     assert "nightly_thread_history" not in result
     job = snapshot(workspace[0], include_nightly=True)["pr_reviews"][0]
     calls = job["nightly_thread_history"]
+    metrics = json.loads(workspace[1].db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
+    assert metrics["nightly_calls"] == 6 and "usage_calls" not in metrics
     assert set(calls) == {"bugs", "quality"}
     assert all([item["call"] for item in role] == [1, 2, 3] for role in calls.values())
     assert len({item["path"] for role in calls.values() for item in role}) == 6

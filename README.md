@@ -306,11 +306,15 @@ for each measured request.
 
 - Queue time runs from request to final claim, including quota waits and earlier
   GitHub read retries. Runtime covers the last attempt. Request to findings ends
-  at the revision-checked verdict, before GitHub delivery.
+  at the revision-checked verdict, before GitHub delivery. Request to GitHub
+  receipt measures the time from queueing to recording a confirmed post, including
+  retries. It also works with older outbox records that have consistent timestamps.
 - Token counts come from [Codex CLI completion events](https://developers.openai.com/codex/noninteractive).
   Cached input is part of total input. Missing or ambiguous receipts, including
   Nightly calls, stay unmeasured. Check the number of reporting calls before
-  comparing totals. Prompt bytes describe input size only. No billing estimate is made.
+  comparing totals. Tokens per review include input plus output once for each
+  finished review where every call reported usage. Prompt bytes describe input
+  size only. No billing estimate is made.
 - Mark individual findings **Confirmed** or **False positive** on this machine.
   Select the same rating again to clear it. Editing a rating updates the original
   review period. Ratings never change the verdict or start a fix. Unrated findings

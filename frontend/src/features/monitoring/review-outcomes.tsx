@@ -32,9 +32,17 @@ interface Period {
     timed_findings: number;
     median_to_findings_ms: number | null;
     p95_to_findings_ms: number | null;
+    timed_receipts: number;
+    median_to_receipt_ms: number | null;
+    p95_to_receipt_ms: number | null;
+    reviews_with_full_usage: number;
+    median_review_tokens: number | null;
+    p95_review_tokens: number | null;
     prompt_bytes: number;
     sized: number;
     calls: number;
+    nightly_calls: number;
+    routed_calls: number;
     usage_calls: number;
     input_tokens: number;
     cached_input_tokens: number;
@@ -99,6 +107,13 @@ export function ReviewTiming({
             {m.output_tokens?.toLocaleString()} output tokens
           </p>
         ) : null}
+        {m.nightly_calls ? (
+          <p>
+            Nightly ran {m.nightly_calls}{' '}
+            {m.nightly_calls === 1 ? 'call' : 'calls'} without per-call token
+            receipts.
+          </p>
+        ) : null}
       </div>
     </Disclosure>
   );
@@ -128,6 +143,9 @@ function measurements({
     'Timed reviews with findings': r.timed_findings,
     'Request to findings · median': runtime(r.median_to_findings_ms),
     'Request to findings · p95': runtime(r.p95_to_findings_ms),
+    'Timed GitHub posts': r.timed_receipts ?? 0,
+    'Request to GitHub receipt · median': runtime(r.median_to_receipt_ms),
+    'Request to GitHub receipt · p95': runtime(r.p95_to_receipt_ms),
     'Review prompt size': r.sized
       ? `${(r.prompt_bytes / 1024).toFixed(1)} KiB in ${r.sized} jobs`
       : 'Unmeasured',
@@ -145,6 +163,14 @@ function measurements({
       : 'Unmeasured',
     'Reported output tokens': r.usage_calls
       ? r.output_tokens.toLocaleString()
+      : 'Unmeasured',
+    'Reviews with full token usage': r.reviews_with_full_usage ?? 0,
+    'Tokens per review · median':
+      r.median_review_tokens?.toLocaleString() ?? 'Unmeasured',
+    'Tokens per review · p95':
+      r.p95_review_tokens?.toLocaleString() ?? 'Unmeasured',
+    'Nightly calls without receipts': r.routed_calls
+      ? `${r.nightly_calls} of ${r.routed_calls}`
       : 'Unmeasured',
     'Batches started': r.measured ? r.batches : 'Unmeasured',
     'Citations corrected': r.measured
@@ -216,8 +242,9 @@ function Comparison({
       </Table>
       <p className="mt-3 text-xs text-muted-foreground">
         Jobs and ratings use the request date. Scans use their last update.
-        Queue wait includes retries before the final attempt. Token counts cover
-        only calls that reported usage. Local ratings never change a verdict or
+        GitHub receipt time includes queueing and delivery retries. Token totals
+        cover reporting calls. Per-review figures include only finished reviews
+        with a receipt for every call. Local ratings never change a verdict or
         trigger a fix.
       </p>
     </>

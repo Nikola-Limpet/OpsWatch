@@ -20,11 +20,18 @@ def _valid_usage(data):
     return _counts(data, _USAGE) and data["cached_input_tokens"] <= data["input_tokens"]
 
 
-def _duration(start, end):
+def duration_ms(start, end):
     if type(start) in (int, float) and type(end) in (int, float) and 0 <= start <= end <= 2**53:
         if end - start <= 365 * 86400:
             return round((end - start) * 1000)
     return None
+
+
+def _unique_fields(pairs):
+    values = dict(pairs)
+    if len(pairs) != len(values):
+        raise ValueError("Ambiguous review metrics")
+    return values
 
 
 def _codex_usage(events):
@@ -38,7 +45,7 @@ def _codex_usage(events):
         if not line.strip():
             continue
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_fields)
         except (ValueError, RecursionError):
             return None
         if not isinstance(event, dict):
@@ -55,6 +62,7 @@ class ReviewMetrics:
     elapsed_ms: int = 0
     batches: int = 0
     calls: int = 0
+    nightly_calls: int = 0
     citation_retries: int = 0
     citation_successes: int = 0
     over_budget: int = 0
@@ -64,8 +72,9 @@ class ReviewMetrics:
     cached_input_tokens: int = 0
     output_tokens: int = 0
 
-    def count_call(self, prompt):
+    def count_call(self, prompt, *, nightly=False):
         self.calls += 1
+        self.nightly_calls += int(nightly)
         self.prompt_bytes += len(prompt.encode())
 
     def count_usage(self, events):
@@ -83,10 +92,10 @@ class ReviewMetrics:
             for k in ("usage_calls", *_USAGE):
                 del values[k]
         # The final claim includes time spent waiting for quota and earlier read retries.
-        if (wait := _duration(created, claimed)) is not None:
+        if (wait := duration_ms(created, claimed)) is not None:
             values["queue_wait_ms"] = wait
         # Only a revision-checked verdict makes a finding actionable. Delivery may occur hours later.
-        if status == "changes_requested" and (lead := _duration(created, time.time())) is not None:
+        if status == "changes_requested" and (lead := duration_ms(created, time.time())) is not None:
             values["to_findings_ms"] = lead
         return json.dumps(values)
 
@@ -95,7 +104,7 @@ def parse_metrics(raw):
     if not isinstance(raw, str) or len(raw) > 2048:
         return None
     try:
-        values = json.loads(raw)
+        values = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return None
     if not _counts(values, _FIELDS):
@@ -103,10 +112,12 @@ def parse_metrics(raw):
     if not values["citation_successes"] <= values["citation_retries"] <= 1 or values["over_budget"] > 1:
         return None
     numbers = {key: values[key] for key in _FIELDS}
+    if type(values.get("nightly_calls")) is int and 0 <= values["nightly_calls"] <= values["calls"]:
+        numbers["nightly_calls"] = values["nightly_calls"]
     if (
         _valid_usage(values)
         and type(values.get("usage_calls")) is int
-        and 0 < values["usage_calls"] <= values["calls"]
+        and 0 < values["usage_calls"] <= values["calls"] - numbers.get("nightly_calls", 0)
     ):
         numbers.update({k: values[k] for k in ("usage_calls", *_USAGE)})
     for key, limit in (("prompt_bytes", _MAX_COUNT), ("to_findings_ms", _MAX_MS), ("queue_wait_ms", _MAX_MS)):
@@ -130,7 +141,9 @@ def attach_metrics(db, jobs):
 
 
 def recent_totals(db):
-    totals = dict.fromkeys((*_FIELDS, "usage_calls", *_USAGE, "queue_wait_ms", "timed_queue"), 0)
+    totals = dict.fromkeys(
+        (*_FIELDS, "nightly_calls", "usage_calls", *_USAGE, "queue_wait_ms", "timed_queue"), 0
+    )
     count = 0
     for (raw,) in db.execute(
         "SELECT substr(metrics,1,2049) FROM pr_reviews WHERE metrics IS NOT NULL "

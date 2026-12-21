@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 
-from .review_metrics import parse_metrics
+from .review_metrics import duration_ms, parse_metrics
 
 _FINISHED = {"passed", "partial", "changes_requested"}
 _LIMIT = 10000
@@ -46,6 +46,11 @@ def _review_rows(db, start, end):
         return []
     metrics = "substr(metrics,1,2049)" if "metrics" in columns else "NULL"
     delivery = "comment_status" if "comment_status" in columns else "NULL"
+    # Only the guarded outbox write sets posted and updated together. Observing
+    # a later merge changes pr_state and pr_observed_ns, leaving the receipt intact.
+    receipt = "NULL,NULL,NULL"
+    if {"updated", "started", "comment_attempts"} <= columns:
+        receipt = "started,updated,comment_attempts"
     limited = "NULL"
     if "review_progress" in columns:
         limited = (
@@ -54,7 +59,7 @@ def _review_rows(db, start, end):
             "json_extract(review_progress,'$.masked_lines')>0 END"
         )
     return db.execute(
-        f"SELECT status,{metrics},{delivery},{limited} FROM pr_reviews "
+        f"SELECT status,{metrics},{delivery},{limited},created,{receipt} FROM pr_reviews "
         "WHERE created>? AND created<=? ORDER BY id DESC LIMIT ?",
         (start, end, _LIMIT + 1),
     )
@@ -65,8 +70,11 @@ def _reviews(db, start, end):
     queue = []
     elapsed = []
     to_findings = []
+    to_receipt = []
+    tokens = []
+    now = time.time()
     truncated = False
-    for status, raw, delivery, limited in _review_rows(db, start, end):
+    for status, raw, delivery, limited, created, started, updated, attempts in _review_rows(db, start, end):
         if counts["total"] >= _LIMIT:
             truncated = True
             break
@@ -76,17 +84,33 @@ def _reviews(db, start, end):
         counts["limited"] += status in _FINISHED and (status == "partial" or bool(limited))
         counts["stopped"] += status in ("blocked", "interrupted")
         counts["failed_delivery"] += delivery == "failed"
+        if (
+            status in _FINISHED
+            and delivery == "posted"
+            and type(attempts) is int
+            and attempts >= 1
+            and duration_ms(created, started) is not None
+            and duration_ms(started, updated) is not None
+            and updated <= now
+            and (receipt := duration_ms(created, updated)) is not None
+        ):
+            to_receipt.append(receipt)
         if status in ("queued", "reviewing") or not (values := parse_metrics(raw)):
             continue
         counts["measured"] += 1
+        if "nightly_calls" in values:
+            counts["routed_calls"] += values["calls"]
         for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
             counts[key] += values[key]
-        for key in ("usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
+        for key in ("nightly_calls", "usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
             counts[key] += values.get(key, 0)
         if "queue_wait_ms" in values:
             queue.append(values["queue_wait_ms"])
         if status in _FINISHED:
             elapsed.append(values["elapsed_ms"])
+            # A partial set of receipts would systematically understate usage per review.
+            if values["calls"] and values.get("usage_calls") == values["calls"]:
+                tokens.append(values["input_tokens"] + values["output_tokens"])
         if "prompt_bytes" in values:
             counts["prompt_bytes"] += values["prompt_bytes"]
             counts["sized"] += 1
@@ -95,6 +119,8 @@ def _reviews(db, start, end):
     mid, p95 = _percentiles(elapsed)
     queue_mid, queue_p95 = _percentiles(queue)
     findings_mid, findings_p95 = _percentiles(to_findings)
+    receipt_mid, receipt_p95 = _percentiles(to_receipt)
+    tokens_mid, tokens_p95 = _percentiles(tokens)
     return {
         **{
             k: counts[k]
@@ -107,6 +133,8 @@ def _reviews(db, start, end):
                 "failed_delivery",
                 "measured",
                 "calls",
+                "nightly_calls",
+                "routed_calls",
                 "usage_calls",
                 "input_tokens",
                 "cached_input_tokens",
@@ -128,6 +156,12 @@ def _reviews(db, start, end):
         "timed_findings": len(to_findings),
         "median_to_findings_ms": findings_mid,
         "p95_to_findings_ms": findings_p95,
+        "timed_receipts": len(to_receipt),
+        "median_to_receipt_ms": receipt_mid,
+        "p95_to_receipt_ms": receipt_p95,
+        "reviews_with_full_usage": len(tokens),
+        "median_review_tokens": tokens_mid,
+        "p95_review_tokens": tokens_p95,
         "truncated": truncated,
     }
 
@@ -225,6 +259,9 @@ def outcomes_text(report):
     def duration(value):
         return "unmeasured" if value is None else f"{value / 1000:.2f}s"
 
+    def count(value):
+        return "unmeasured" if value is None else f"{value:,}"
+
     lines = ["Local outcomes · retained history"]
     for key, label in (("current", "Last"), ("previous", "Previous")):
         period = report[key]
@@ -247,8 +284,13 @@ def outcomes_text(report):
             f" · {reviews['timed']} timed completions",
             f"  Request to findings   median {duration(reviews['median_to_findings_ms'])}"
             f" · p95 {duration(reviews['p95_to_findings_ms'])} · {reviews['timed_findings']} timed reviews",
+            f"  Request to GitHub receipt   median {duration(reviews['median_to_receipt_ms'])}"
+            f" · p95 {duration(reviews['p95_to_receipt_ms'])} · {reviews['timed_receipts']} timed posts",
             f"  Prompt input   {reviews['prompt_bytes']:,} bytes across {reviews['sized']} measured jobs",
             f"  Tokens    {usage} · usage reported for {reviews['usage_calls']}/{reviews['calls']} calls",
+            f"  Tokens per review   median {count(reviews['median_review_tokens'])}"
+            f" · p95 {count(reviews['p95_review_tokens'])}"
+            f" · {reviews['reviews_with_full_usage']} fully measured",
             f"  Calls     {reviews['calls']} across {reviews['measured']} measured jobs"
             f" · {reviews['citation_successes']}/{reviews['citation_retries']} citations corrected"
             f" · {reviews['over_budget']} over budget",
@@ -258,6 +300,8 @@ def outcomes_text(report):
             f"  Changes   {repairs['merged']}/{repairs['total']} repairs merged"
             f" · {fixes['pushed']}/{fixes['total']} review fixes pushed",
         ]
+        if reviews["nightly_calls"]:
+            lines.append(f"  Nightly   {reviews['nightly_calls']} calls without per-call token receipts")
         if verification is not None:
             lines.append(
                 f"  Recovery  {verification['verified']} verified out of {repairs['merged']} merged"

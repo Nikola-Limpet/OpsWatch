@@ -1002,6 +1002,24 @@ async def test_global_verification_follows_external_writes_expiry_and_failed_ref
             assert refresh.call_count == 4
 
 
+def test_upgrade_can_index_merges_with_unreadable_legacy_rows(tmp_path):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir)) as store:
+        _create_merged_repair(cfg, store, now=time.time() - 120)
+        with store.db as db:
+            db.execute("DROP INDEX merged_repair_conditions")
+            db.execute(
+                "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+                "VALUES('OW-0002','web','merged',1,1,'bad JSON')"
+            )
+    with closing(Store(cfg.data_dir)) as reopened:
+        assert "merged_repair_conditions" in {
+            r["name"] for r in reopened.db.execute("PRAGMA index_list(repair_jobs)")
+        }
+        (valid,) = VerificationTracker(cfg, reopened).reconcile()
+        assert valid["repair_ref"] == "RF-0001"
+
+
 def test_tracker_construction_does_not_commit_its_callers_transaction(tmp_path):
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
@@ -2837,6 +2855,27 @@ def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_
     assert len(second) == len(decoded) == 10
     assert 501 in decoded and 1041 not in decoded
     assert store.db.total_changes == before_changes
+
+    # Both local and external writes invalidate the cached IDs. An unchanged
+    # refresh still reads evidence but never ranks the history again.
+    queries = []
+    store.db.set_trace_callback(queries.append)
+    try:
+        tracker.reconcile(now=now + 6)
+        assert not any("WITH scope AS" in sql for sql in queries)
+        for local, number, merged_at in ((False, 511, now - 5), (True, 521, now - 4)):
+            with closing(Store(cfg.data_dir)) as other:
+                with store.db if local else other.db as db:
+                    db.execute(
+                        "UPDATE repair_jobs SET payload=json_set(payload,'$.merged_at',?) WHERE id=?",
+                        (merged_at, number),
+                    )
+            decoded.clear()
+            tracker.reconcile(now=now + 7)
+            assert len(decoded) == 10
+            assert number in decoded and 501 not in decoded
+    finally:
+        store.db.set_trace_callback(None)
 
     # _recurrence_paused stays bounded and selects the latest matching environment merge.
     probe_inc = store.observe(

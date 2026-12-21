@@ -16,6 +16,18 @@ from .types import Observation
 QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
 
+# The ordering in the partial index must match the lookup used by the
+# verification tracker, including jobs that predate the merge timestamp.
+MERGED_ORDER = """CASE WHEN json_type(payload,'$.merged_at') IN ('real','integer')
+                 AND json_extract(payload,'$.merged_at')>0
+                 THEN json_extract(payload,'$.merged_at') ELSE updated END DESC, id DESC"""
+
+
+def index_merged_repairs(db):
+    db.execute(f"""CREATE INDEX IF NOT EXISTS merged_repair_conditions ON repair_jobs(
+        json_extract(payload,'$.evidence.target'),json_extract(payload,'$.evidence.key'),
+        {MERGED_ORDER},printf('RF-%04d',id)) WHERE status='merged' AND json_valid(payload)""")
+
 
 async def retry_write(operation, /, *args, max_attempts=None, threaded=False, **kwargs):
     """Retry only rolled-back SQLite transactions. Offload only operations opening their own connection."""
@@ -49,6 +61,7 @@ async def write_row(db, sql, parameters):
 
 class Store:
     def __init__(self, data_dir: str, *, timeout: float = 10):
+        self.verification_candidates: tuple[tuple, tuple[int, ...]] | None = None
         directory = Path(data_dir)
         self.directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -86,6 +99,8 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS repair_verifications_condition
                 ON repair_verifications(target, condition_key, updated DESC);
+            CREATE INDEX IF NOT EXISTS verification_environments
+                ON repair_verifications(target, condition_key, environment);
             CREATE TABLE IF NOT EXISTS known_working_revisions (
                 id INTEGER PRIMARY KEY,
                 target TEXT NOT NULL,
@@ -137,6 +152,10 @@ class Store:
             );
         """)
         os.chmod(directory / "opswatch.sqlite3", 0o600)
+        # On upgrade, monitoring may be the first (or only) worker started.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(repair_jobs)")}
+        if {"payload", "status", "updated", "id"} <= columns:
+            index_merged_repairs(self.db)
         self._initialize_incident_sequence()
 
     def _initialize_incident_sequence(self):

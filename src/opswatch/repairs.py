@@ -46,7 +46,7 @@ from .repair_feedback import (
 )
 from .reviewers import review_patch, review_preferences, review_status, skill
 from .selection import refresh_selection
-from .storage import Store, retry_write
+from .storage import Store, index_merged_repairs, retry_write
 
 LOCK_FOR_UPDATE = "BEGIN IMMEDIATE"
 RUNNING = {"preparing", "coding", "validating", "reviewing", "publishing", "cancel_requested"}
@@ -340,6 +340,7 @@ class Repairs:
             status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
             payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
         if self.TABLE == "repair_jobs":
+            index_merged_repairs(store.db)
             store.db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
                 job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
                 attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")

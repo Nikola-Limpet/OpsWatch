@@ -11,8 +11,8 @@ from typing import Any, NamedTuple
 
 from .config import Config, Target
 from .health import applicable, monitor_status, recent_sample
-from .redact import sanitize
-from .storage import QUIET_KINDS, Store
+from .redact import sanitize, sanitizing_batch
+from .storage import MERGED_ORDER, QUIET_KINDS, Store
 
 _COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _GITHUB_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
@@ -1700,35 +1700,63 @@ class _VerificationJob(NamedTuple):
         return int(self.job["id"][3:])
 
 
-def _reconciliation_jobs(store: Store, targets: dict[str, Target]) -> list[_VerificationJob]:
+def _candidate_ids(store, targets, version):
+    # Both counters are connection-local. A local write or a commit by *any*
+    # other connection invalidates the IDs. Never cache evidence or owner decisions.
+    db = store.db
+    key = (version, db.total_changes, tuple(targets))
+    cached = store.verification_candidates
+    if cached and cached[0] == key:
+        return cached[1]
+    # Only the newest saved repair can win a condition. Load unsaved merges
+    # too, because only their original evidence establishes their environment.
+    # Unary plus removes TEXT affinity for the JSON expression index.
+    rows = db.execute(
+        f"""
+        WITH scope AS (SELECT value FROM json_each(?)),
+        conditions AS (
+            SELECT DISTINCT target,condition_key,environment
+            FROM repair_verifications WHERE target IN scope
+        )
+            SELECT (
+                SELECT j.id FROM repair_jobs j WHERE j.status='merged' AND json_valid(j.payload)
+                AND json_extract(j.payload,'$.evidence.target')=+c.target
+                AND json_extract(j.payload,'$.evidence.key')=+c.condition_key
+                AND EXISTS (
+                    SELECT 1 FROM repair_verifications v
+                    WHERE v.repair_id=printf('RF-%04d',j.id) AND v.environment=c.environment
+                )
+                ORDER BY {MERGED_ORDER} LIMIT 1
+            ) FROM conditions c
+            UNION ALL
+            SELECT j.id FROM repair_jobs j WHERE j.status='merged' AND json_valid(j.payload)
+            AND json_extract(j.payload,'$.evidence.target') IN scope
+            AND NOT EXISTS (
+                SELECT 1 FROM repair_verifications v WHERE v.repair_id=printf('RF-%04d',j.id)
+            )
+        """,
+        (json.dumps(list(targets)),),
+    )
+    ids = tuple(row[0] for row in rows if row[0] is not None)
+    store.verification_candidates = (key, ids) if len(ids) <= 256 else None
+    return ids
+
+
+def _reconciliation_jobs(store: Store, targets: dict[str, Target], version: int) -> list[_VerificationJob]:
     db = store.db
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_jobs'").fetchone():
         return []
-    # A saved repair can only win its condition if it is the newest saved merge.
-    # Include every unsaved job too. Its original evidence determines the environment
-    # even when the service has since switched to a different one.
+    ids = _candidate_ids(store, targets, version)
+    if not ids:
+        return []
     rows = db.execute(
         """
-        WITH ranked AS (
-            SELECT j.id, v.repair_id,
-                   row_number() OVER (
-                       PARTITION BY v.target, v.environment, v.condition_key
-                       ORDER BY CASE
-                           WHEN json_type(j.payload,'$.merged_at') IN ('real','integer')
-                           AND json_extract(j.payload,'$.merged_at')>0
-                           THEN json_extract(j.payload,'$.merged_at') ELSE j.updated END DESC,
-                           j.id DESC
-                   ) AS position
-            FROM repair_jobs j LEFT JOIN repair_verifications v ON v.repair_id=printf('RF-%04d',j.id)
-            WHERE j.status='merged'
-            AND json_extract(j.payload,'$.evidence.target') IN (SELECT value FROM json_each(?))
-        )
         SELECT j.*, v.environment AS saved_environment, v.status AS saved_status, v.payload AS saved_payload
         FROM repair_jobs j LEFT JOIN repair_verifications v ON v.repair_id=printf('RF-%04d',j.id)
-        WHERE j.id IN (SELECT id FROM ranked WHERE repair_id IS NULL OR position=1)
+        WHERE j.id IN (SELECT value FROM json_each(?))
         ORDER BY j.id
     """,
-        (json.dumps(list(targets)),),
+        (json.dumps(ids),),
     )
     candidates = []
     latest = {}
@@ -2133,7 +2161,7 @@ class VerificationTracker:
         work: list[_VerificationJob] = []
         after = offset = 0
         while True:
-            with self.store.db as db:
+            with self.store.db as db, sanitizing_batch():
                 # A deferred read becomes a writer only when a change is necessary.
                 # SQLite rejects stale WAL snapshots on upgrade. Between committed
                 # batches, re-read the plan if a different process wrote a decision,
@@ -2141,7 +2169,7 @@ class VerificationTracker:
                 db.execute("BEGIN")
                 current = db.execute("PRAGMA data_version").fetchone()[0]
                 if version is None or current != version:
-                    work = _reconciliation_jobs(self.store, targets)
+                    work = _reconciliation_jobs(self.store, targets, current)
                     if upper is None:
                         upper = work[-1].number if work else 0
                     else:

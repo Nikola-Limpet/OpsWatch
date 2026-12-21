@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from typing import Any
 from urllib.parse import unquote_plus
 
@@ -182,9 +185,34 @@ def redact_diff(block: str, *, fields=True, test_fixture=False) -> str:
     return diff_redactor()(block, fields=fields, test_fixture=test_fixture)
 
 
+_sanitizer = ContextVar("opswatch_sanitizer", default=None)
+
+
+@contextmanager
+def sanitizing_batch():
+    """Reuse one secret snapshot inside a synchronous batch, never across jobs or awaits."""
+    private = _private_values()
+
+    @lru_cache(maxsize=256)
+    def clean(text: str):
+        return _sanitize(text, 0, private)
+
+    token = _sanitizer.set((private, clean))
+    try:
+        yield
+    finally:
+        _sanitizer.reset(token)
+        clean.cache_clear()
+
+
 def sanitize(value: Any, depth: int = 0) -> Any:
     if not isinstance(value, (str, list, dict)):
         return "[truncated]" if depth > 6 else value
+    if batch := _sanitizer.get():
+        private, clean = batch
+        if isinstance(value, str) and depth <= 6 and len(value) <= 512:
+            return clean(value)
+        return _sanitize(value, depth, private)
     return _sanitize(value, depth, _private_values())
 
 

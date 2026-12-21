@@ -252,6 +252,9 @@ async def test_failure_between_baseline_save_and_window_update_is_ignored(db):
     baseline = db.store.get("pg:db")
     assert db.query()["successes"] == 1
     db.store.save_query_baseline("db", baseline, db.now + 31, db.now + 30)
+    db.store.save_query_baseline("db", {}, db.now + 30, db.now + 30)
+    assert db.store.get("pg_sample:db") == db.now + 31
+    assert db.store.get("pg:db") == baseline
     db.store.observe_query_poll(target, [], db.config, db.now + 20)
     assert db.store.get("pg:db") == baseline
     assert db.store.get("pg_started:db") == db.now + 30

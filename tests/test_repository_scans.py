@@ -306,12 +306,14 @@ def test_new_scan_retains_previous_report_outside_recent_window(queue):
     with store.db as db:
         db.execute("UPDATE repository_scans SET status='partial',report=?", (json.dumps(REPORT),))
         db.executemany(
-            "INSERT INTO repository_scans(repository,github,base,status,updated) "
-            "VALUES(?,?,'main','failed',0)",
-            [(f"app{i}", f"owner/app{i}") for i in range(101)],
+            "INSERT INTO repository_scans(repository,github,base,account_since,status,updated) "
+            "SELECT repository,github,base,account_since,'failed',0 FROM repository_scans WHERE id=?",
+            [(1,)] * 101,
         )
     scans.enqueue("web")
-    assert [row["status"] for row in snapshot(config)["repository_scans"]] == ["queued", "partial"]
+    rows = snapshot(config)["repository_scans"]
+    assert [row["status"] for row in rows] == ["queued", *(["failed"] * 19), "partial"]
+    assert rows[-1]["id"] == "SC-0001"
 
 
 def test_empty_repository_does_not_fall_back_to_the_local_directory(monkeypatch):

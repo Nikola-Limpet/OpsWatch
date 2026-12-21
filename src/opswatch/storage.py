@@ -211,7 +211,7 @@ class Store:
     ):
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
-            if started < self.get(f"pg_started:{target}", 0) or started <= self.get(
+            if started <= self.get(f"pg_started:{target}", 0) or started <= self.get(
                 f"pg_window:{target}", {}
             ).get("through", 0):
                 return

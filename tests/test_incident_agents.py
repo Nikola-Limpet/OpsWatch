@@ -197,6 +197,7 @@ def test_followup_keeps_old_incident_evidence(workspace):
 def test_historical_missing_next_step_has_dashboard_guidance():
     from opswatch.formatting import next_step_text
 
+    assert next_step_text("(/fix) /fix/details /incident?x=1") == "(a code repair) /fix/details /incident?x=1"
     assert next_step_text(None) == "Review the recorded evidence."
 
 

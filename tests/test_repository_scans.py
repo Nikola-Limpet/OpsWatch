@@ -320,3 +320,26 @@ def test_empty_repository_does_not_fall_back_to_the_local_directory(monkeypatch)
     monkeypatch.setattr("sys.argv", ["opswatch", "scan-repo", "--repo", ""])
     with pytest.raises(SystemExit, match="nonempty repository"):
         main()
+
+
+def test_retention_only_protects_reports_from_the_current_account_generation(queue):
+    config, store, scans = queue
+    scope = {"account": "owner", "repositories": ["owner/web", "owner/busy"]}
+    store.set(ACCOUNT, scope)
+    web, busy = account_targets(scope)
+    for generation in range(1, 105):
+        store.set(AUTO_SINCE, generation)
+        scans.enqueue(web)
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='complete',report='{}' WHERE status='queued'")
+    for _ in range(101):
+        scans.enqueue(busy)
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='failed' WHERE status='queued'")
+    scans.enqueue(web)
+    assert [
+        r[0] for r in store.db.execute("SELECT account_since FROM repository_scans WHERE report IS NOT NULL")
+    ] == [104]
+    assert any(
+        r["repository"] == web and r["status"] == "complete" for r in snapshot(config)["repository_scans"]
+    )

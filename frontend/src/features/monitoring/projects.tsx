@@ -45,7 +45,7 @@ import {
   serviceHealth,
   timestamp,
 } from '../../components';
-import type { Project, Service, Snapshot } from '../../types';
+import type { Project, Service } from '../../types';
 
 type VisibleProject = Project & { visible: Service[] };
 type MonitoringChange = {
@@ -55,7 +55,6 @@ type MonitoringChange = {
 };
 /** What a project-wide change replaced, so Undo restores only those services. */
 type BulkUndo = {
-  project: string;
   name: string;
   services: string[];
   enabled: boolean;
@@ -174,7 +173,6 @@ export function ProjectsPage() {
         .filter((service) => (service.enabled !== false) !== change.enabled)
         .map((service) => service.id);
       return {
-        project: project.id,
         name: project.name,
         services,
         enabled: !change.enabled,
@@ -201,20 +199,15 @@ export function ProjectsPage() {
   });
   const restore = useMutation({
     mutationFn: async (change: BulkUndo) => {
-      const { project, services, enabled } = change;
+      const { services, enabled } = change;
       const remaining = new Set(services);
       for (const id of services) {
-        const latest = client.getQueryData<Snapshot>(['snapshot']);
-        const service = latest?.projects
-          .find((item) => item.id === project)
-          ?.services.find((item) => item.id === id);
-        // A refresh after a failed request can confirm a lost response.
-        if (service && (service.enabled !== false) !== enabled) {
-          await action(
-            '/api/services/' + encodeURIComponent(id) + '/monitoring',
-            { enabled },
-          );
-        }
+        // Cached state can predate the bulk change. Only a successful write
+        // confirms restoration. Keep unresolved IDs for the next attempt.
+        await action(
+          '/api/services/' + encodeURIComponent(id) + '/monitoring',
+          { enabled },
+        );
         remaining.delete(id);
         setUndo(
           remaining.size ? { ...change, services: [...remaining] } : null,

@@ -164,8 +164,10 @@ function PullRequests({
   readonly online: boolean;
   readonly fresh: boolean;
 }) {
-  const [filter, setFilter] = useState('all');
-  const [triage, setTriage] = useState(noFilters);
+  const [view, setView] = useState({ filter: 'all', triage: noFilters });
+  const { filter, triage } = view;
+  const setFilter = (filter: string) => setView(current => ({ ...current, filter }));
+  const setTriage = (triage: typeof noFilters) => setView(current => ({ ...current, triage }));
   const [setup, setSetup] = useState<ReviewSetup>({
     repository: initialRepository ?? '',
     number: String(initialNumber ?? ''),
@@ -252,9 +254,9 @@ function PullRequests({
         fresh={fresh}
         online={online}
         setup={setup}
-        onSubmitReview={() => {
-          setFilter('all');
-          setTriage(noFilters);
+        onQueued={() => {
+          // The per-request callback captures the view at submission.
+          setView(current => current === view ? { filter: 'all', triage: noFilters } : current);
         }}
       />
       <div

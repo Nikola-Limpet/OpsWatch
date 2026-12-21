@@ -226,3 +226,17 @@ async def test_late_failed_poll_cannot_erase_a_newer_baseline_or_recovery(db):
     db.store.save_query_baseline(target.id, {}, db.now + 1, db.now - 1)
     assert db.store.get(f"pg:{target.id}") == baseline
     assert db.query()["successes"] == 1
+
+
+async def test_failure_between_baseline_save_and_window_update_is_ignored(db):
+    await db.poll(calls=5, mean=10)
+    target = db.config.targets[0]
+    baseline = db.store.get("pg:db")
+    assert db.query()["successes"] == 1
+    db.store.save_query_baseline("db", baseline, db.now + 31, db.now + 30)
+    db.store.observe_query_poll(target, [], db.config, db.now + 20)
+    assert db.store.get("pg:db") == baseline
+    assert db.store.get("pg_started:db") == db.now + 30
+    assert db.query()["successes"] == 1
+    db.store.observe_query_poll(target, [], db.config, db.now + 30)
+    assert db.store.get("pg:db") is None

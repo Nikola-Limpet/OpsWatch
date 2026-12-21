@@ -302,10 +302,15 @@ class Collector:
             checkpoint={} if incomplete else {f"log-poll:{target.id}:{key}": collected},
         )
 
-    async def collect(self, target: Target) -> tuple[list[Observation], list[AccessEvent]]:
+    async def collect(
+        self, target: Target, *, poll_started: float | None = None
+    ) -> tuple[list[Observation], list[AccessEvent]]:
         method = getattr(self, target.kind)
         try:
-            observations, events = await method(target)
+            if target.kind == "postgres":
+                observations, events = await self.postgres(target, poll_started=poll_started)
+            else:
+                observations, events = await method(target)
         except Exception as error:
             observations, events = [_collection_failure(target, error)], []
             # Provider access may have changed. Never send private headers or
@@ -688,8 +693,9 @@ class Collector:
         )
         return observations, []
 
-    async def postgres(self, target: Target):
-        poll_started = time.time()
+    async def postgres(self, target: Target, *, poll_started: float | None = None):
+        if poll_started is None:
+            poll_started = time.time()
         if target.dsn_env:
             dsn = secret(target.dsn_env)
         else:

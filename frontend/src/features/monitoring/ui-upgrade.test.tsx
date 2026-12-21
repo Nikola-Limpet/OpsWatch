@@ -368,6 +368,41 @@ describe('project monitoring safety', () => {
     ]);
   });
 
+  it('sends Undo even when the cache still shows the original state', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    const server = structuredClone(data);
+    const calls = stubSaving(server);
+    const client = mount(<ProjectsPage />, data);
+    await user.click(screen.getByRole('button', { name: /Pause all 3 services in Store/ }));
+    const undo = await screen.findByRole('button', { name: /Undo monitoring change for Store/ });
+    client.setQueryData(['snapshot'], data);
+    await user.click(undo);
+    await screen.findByText(/Resumed monitoring again/);
+    expect(calls.slice(1).map(call => call.path)).toEqual([
+      '/api/services/api/monitoring',
+      '/api/services/web/monitoring',
+    ]);
+  });
+
+  it('keeps a missing service pending until the server confirms Undo', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    const calls = stubSaving(data, true);
+    mount(<ProjectsPage />, data);
+    await user.click(screen.getByRole('button', { name: /Pause all 3 services in Store/ }));
+    const undo = () => screen.findByRole('button', { name: /Undo monitoring change for Store/ });
+    const button = await undo();
+    const missing = data.projects[0].services.splice(1, 1)[0];
+    await user.click(button);
+    await screen.findByText(/Could not undo every change/);
+    expect(screen.queryByText(/Resumed monitoring again/)).toBeNull();
+    data.projects[0].services.push(missing);
+    await user.click(await undo());
+    await screen.findByText(/Resumed monitoring again/);
+    expect(calls.filter(call => call.path === '/api/services/web/monitoring')).toHaveLength(2);
+  });
+
   it('does not replay acknowledged writes on an Undo retry', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();

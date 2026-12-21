@@ -126,13 +126,13 @@ export type ReviewSetup = {
 export function ReviewForm({
   data,
   fresh,
-  onSubmitReview,
+  onQueued,
   online,
   setup,
 }: {
   readonly data: Snapshot;
   readonly fresh: boolean;
-  readonly onSubmitReview: () => void;
+  readonly onQueued: () => void;
   readonly online: boolean;
   readonly setup: ReviewSetup;
 }) {
@@ -261,8 +261,10 @@ export function ReviewForm({
           onSubmit={(event) => {
             event.preventDefault();
             if (ready) {
-              onSubmitReview();
-              queue.mutate({ repository: selected, number: Number(number) });
+              queue.mutate(
+                { repository: selected, number: Number(number) },
+                { onSuccess: onQueued },
+              );
             }
           }}
         >

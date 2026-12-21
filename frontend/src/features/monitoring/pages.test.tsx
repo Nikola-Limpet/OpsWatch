@@ -1505,11 +1505,17 @@ describe('Local code reviews', () => {
     }
     expect(fetch).not.toHaveBeenCalled();
     await user.clear(input);
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    const severity = screen.getByRole('combobox', { name: 'Finding severity' });
+    await user.type(search, 'private');
+    await choose(severity, 'High', user);
     await user.type(input, '225');
     await user.click(button);
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Daily PR review limit reached',
     );
+    expect(search).toHaveValue('private');
+    expect(severity).toHaveTextContent('High');
     expect(input).toHaveValue('225');
     expect(button).toBeEnabled();
     expect(fetch).toHaveBeenCalledTimes(1);

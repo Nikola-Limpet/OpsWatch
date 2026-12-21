@@ -118,9 +118,10 @@ class RepositoryScans:
                 f"DELETE FROM repository_scans WHERE status NOT IN {ACTIVE} "
                 "AND id NOT IN (SELECT id FROM repository_scans ORDER BY id DESC LIMIT 100) "
                 "AND id NOT IN (SELECT max(id) FROM repository_scans "
-                f"WHERE status NOT IN {ACTIVE} GROUP BY repository,github,base,account_since)"
-                " AND id NOT IN (SELECT max(id) FROM repository_scans WHERE report IS NOT NULL "
-                "GROUP BY repository,github,base,account_since)"
+                f"WHERE status NOT IN {ACTIVE} AND account_since IS ? GROUP BY repository,github,base) "
+                "AND id NOT IN (SELECT max(id) FROM repository_scans WHERE report IS NOT NULL "
+                "AND account_since IS ? GROUP BY repository,github,base)",
+                (identity[3], identity[3]),
             )
             return _public(row)
 

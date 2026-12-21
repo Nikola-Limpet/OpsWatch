@@ -224,7 +224,8 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             window = self.get(name, {})
             last = window.get("through", 0)
-            if last >= started:
+            # The collector may already have saved a newer sample before its window advances.
+            if last >= started or self.get(f"pg_started:{target.id}", 0) > started:
                 return
             healthy = all(key in checks and checks[key].healthy is True for key in required)
             epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")

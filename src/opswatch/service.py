@@ -102,7 +102,10 @@ class Service:
                 )
                 self._record_item(alert, allow_diagnosis=fresh)
             poll_started = time.time()
-            items, events = await self.collector.collect(target)
+            if target.kind == "postgres":
+                items, events = await self.collector.collect(target, poll_started=poll_started)
+            else:
+                items, events = await self.collector.collect(target)
             refresh_selection(self.config)
             if not target.enabled:
                 return

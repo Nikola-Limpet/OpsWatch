@@ -177,10 +177,11 @@ class NightlyReviews:
         run_id = result.get("runId")
         if not isinstance(run_id, str) or not run_id or run_id == previous_run:
             raise ValueError("Missing Nightly review receipt")
-        if any(other != role and thread == identity for other, thread in self.threads.items()):
+        # Reserve a new thread before yielding to the other reviewer. A completed
+        # receipt also pins the run to recheck before reuse if "show" times out.
+        if not previous and identity in self.last_runs:
             raise ValueError("Review roles require separate threads")
-        state = await self._verify(command, role, identity, model, run_id=run_id)
-        # A verified turn advances the desktop thread even when its JSON is invalid.
-        self.threads[role] = identity
         self.last_runs[identity] = run_id
+        state = await self._verify(command, role, identity, model, run_id=run_id)
+        self.threads[role] = identity
         return _final_report(state, run_id)

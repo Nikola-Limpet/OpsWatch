@@ -1,4 +1,5 @@
 import { ChevronsUpDown } from 'lucide-react';
+import { useRef } from 'react';
 import { age, Badge } from '../components';
 import type { Snapshot } from '../types';
 import { CopyableCode } from './copy-button';
@@ -93,6 +94,7 @@ export function SystemReadiness({
   const { label, ready, rows } = readiness(data, failed);
   const cycle = data?.monitor.last_cycle;
   const rail = state === 'collapsed' && !isMobile;
+  const panel = useRef<HTMLDivElement>(null);
   return (
     <Popover>
       <Hint label={rail ? label : undefined}>
@@ -116,6 +118,12 @@ export function SystemReadiness({
         </PopoverTrigger>
       </Hint>
       <PopoverContent
+        ref={panel}
+        onOpenAutoFocus={(event) => {
+          // Start at the status summary. Focusing Copy would open its tooltip and consume Escape.
+          event.preventDefault();
+          panel.current?.focus();
+        }}
         side={isMobile ? 'top' : 'right'}
         align="end"
         sideOffset={8}

@@ -67,8 +67,9 @@ reports. Normal text wraps at spaces. Only code, paths and IDs break anywhere. S
 a 4px grid. Every panel header, filter bar, form and table row starts on the `--panel-x`
 rail: 16px, or 12px below 760px.
 
-The content security policy blocks the style tags that Radix adds at runtime. Keep the
-scroll lock and select scrollbar rules in `styles.css`.
+Local and relay pages each receive a fresh style nonce for Radix scroll locks and select
+viewports. Pass it to any new component that creates a style element. Keep inline scripts
+blocked and verify the production policy with `npm run smoke --prefix frontend`.
 
 ## Monitoring and repair
 

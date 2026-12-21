@@ -171,7 +171,7 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
               <Button
                 variant="ghost"
                 type="button"
-                aria-label={`${item.label}: ${waiting} waiting. ${note}`}
+                aria-description={item.purpose}
                 aria-pressed={selected === item.id}
                 data-waiting={waiting > 0 || undefined}
                 onClick={() => {
@@ -184,8 +184,10 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
                     {index + 1}
                   </span>
                   {item.label}
-                </span>
-                <strong>{waiting}</strong>
+                </span>{" "}
+                <strong>
+                  {waiting} <span>waiting</span>
+                </strong>{" "}
                 <span className="workflow-stage-note">{note}</span>
               </Button>
               <ChevronRight aria-hidden="true" />

@@ -87,6 +87,7 @@ describe('system readiness', () => {
     const panel = await screen.findByRole('dialog', {
       name: 'System readiness',
     });
+    expect(panel).toHaveFocus();
     const rows = within(panel).getAllByRole('listitem');
     expect(rows.map((row) => row.querySelector('strong')?.textContent)).toEqual(
       ['Monitor', 'Repair worker', 'Review worker', 'Studio worker'],
@@ -101,5 +102,7 @@ describe('system readiness', () => {
       }),
     ).toBeVisible();
     expect(rows[1]).not.toHaveTextContent('opswatch repair-worker');
+    await user.keyboard('{Escape}');
+    expect(panel).not.toBeInTheDocument();
   });
 });

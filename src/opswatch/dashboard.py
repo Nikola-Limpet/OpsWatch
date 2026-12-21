@@ -49,7 +49,7 @@ from .selection import projects, refresh_selection, set_selection
 from .storage import Store, retry_write
 from .studio_api import read_studio_action
 from .verification import load_read_only_timelines, valid_sha
-from .web_assets import SPA_PATHS, frontend_asset, frontend_page
+from .web_assets import CSP, SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
 
@@ -812,14 +812,7 @@ def application(config: Config) -> FastAPI:
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            (
-                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                "connect-src 'self'; object-src 'none'; base-uri 'none'; "
-                "form-action 'none'; frame-ancestors 'none'"
-            ),
-        )
+        response.headers.setdefault("Content-Security-Policy", CSP)
         return response
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=headers)

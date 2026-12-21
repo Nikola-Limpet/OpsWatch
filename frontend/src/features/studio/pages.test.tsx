@@ -1364,15 +1364,15 @@ describe("workflow board", () => {
     api.snapshot.incidents = [incident];
     const user = userEvent.setup();
     mount(<WorkflowPage />);
-    const detect = await screen.findByRole("button", { name: /Detect: 1 waiting. Needs you/ });
+    const detect = await screen.findByRole("button", { name: /Detect 1 waiting Needs you/ });
     await user.click(detect);
     expect(detect).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("heading", { name: "Detect" })).toBeVisible();
     expect(screen.getByText(/Telegram skips warnings that clear in under 10 minutes/)).toBeVisible();
-    await user.click(screen.getByRole("button", { name: /Review: 0 waiting. Clear/ }));
+    await user.click(screen.getByRole("button", { name: /Review 0 waiting Clear/ }));
     expect(screen.getByText("Nothing waiting in Review")).toBeVisible();
     expect(screen.queryByText("Checkout failed")).toBeNull();
-    await user.click(screen.getByRole("button", { name: /Review: 0 waiting. Clear/ }));
+    await user.click(screen.getByRole("button", { name: /Review 0 waiting Clear/ }));
     expect(screen.getByRole("heading", { name: "Next up" })).toBeVisible();
     expect(screen.getByText("Checkout failed")).toBeVisible();
   });
@@ -1389,12 +1389,12 @@ describe("workflow board", () => {
     }];
     const user = userEvent.setup();
     mount(<WorkflowPage />);
-    await user.click(await screen.findByRole("button", { name: /Review: 1 waiting. Needs you/ }));
+    await user.click(await screen.findByRole("button", { name: /Review 1 waiting Needs you/ }));
     const board = within(screen.getByRole("region", { name: "Your work" }));
     expect(board.getByRole("link", { name: "Agent reviews" })).toHaveAttribute("href", "/reviews");
     expect(board.getByRole("link", { name: "Read findings: example/other #4" }))
       .toHaveAttribute("href", "/reviews");
-    await user.click(board.getByRole("button", { name: /Fix: 0 waiting. Clear/ }));
+    await user.click(board.getByRole("button", { name: /Fix 0 waiting Clear/ }));
     expect(board.getByRole("link", { name: "Agent work" })).toHaveAttribute("href", "/agents");
     expect(board.queryByText("example/other #4")).toBeNull();
   });
@@ -1402,7 +1402,7 @@ describe("workflow board", () => {
   it("accounts for delivery failures omitted from the review history", async () => {
     api.snapshot.review_failed_deliveries = 3;
     mount(<WorkflowPage />);
-    const reviews = await screen.findByRole("button", { name: /Review: 3 waiting. Needs you/ });
+    const reviews = await screen.findByRole("button", { name: /Review 3 waiting Needs you/ });
     await userEvent.click(reviews);
     expect(screen.getByText(/3 total · 3 outside the available history/)).toBeVisible();
     expect(screen.queryByText("Nothing waiting in Review")).toBeNull();
@@ -1419,7 +1419,7 @@ describe("workflow board", () => {
     };
     const user = userEvent.setup();
     mount(<WorkflowPage />);
-    const reviews = await screen.findByRole("button", { name: /Review: 0 waiting. Unverified/ });
+    const reviews = await screen.findByRole("button", { name: /Review 0 waiting Unverified/ });
     expect(screen.getByRole("link", { name: "Check Agent reviews" })).toHaveAttribute("href", "/reviews");
     await user.click(reviews);
     expect(screen.getByText(/account scan failed for @example/)).toBeVisible();
@@ -1430,7 +1430,7 @@ describe("workflow board", () => {
     api.snapshot.monitor = { status: "stale", last_cycle: 1 };
     const view = mount(<WorkflowPage />);
     expect(await screen.findByText(/The monitor is not confirmed online/)).toBeVisible();
-    expect(screen.getByRole("button", { name: /Detect: 0 waiting. Unverified/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Detect 0 waiting Unverified/ })).toBeVisible();
     view.unmount();
     api.snapshot.incidents = [incident];
     mount(<WorkflowPage />);

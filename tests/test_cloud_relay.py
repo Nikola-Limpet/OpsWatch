@@ -2,6 +2,7 @@ import base64
 import copy
 import gzip
 import json
+import re
 from uuid import uuid4
 
 import httpx
@@ -82,6 +83,21 @@ async def test_bridge_bearer_auth_is_separate_from_browser_csrf(client):
     page = await http.get("/")
     assert 'content="stable-secret"' in page.text
     assert "bridge-secret" not in page.text
+
+
+async def test_style_nonce_is_fresh_per_relay_page_and_does_not_enable_inline_scripts(client):
+    http, _ = client
+    seen = set()
+    for _ in range(2):
+        page = await http.get("/reviews")
+        nonce = re.search(r'property="csp-nonce" nonce="([A-Za-z0-9_-]{32})"', page.text)[1]
+        policy = page.headers["content-security-policy"]
+        assert nonce not in seen and "stable-secret" not in policy
+        seen.add(nonce)
+        assert f"style-src 'self' 'nonce-{nonce}';" in policy
+        assert "unsafe-inline" not in policy and "script-src 'self';" in policy
+        assert "no-store" in page.headers["cache-control"]
+    assert "nonce-" not in (await http.get("/api/snapshot")).headers["content-security-policy"]
 
 
 async def test_retained_repair_evidence_is_reachable_outside_recent_history(client):

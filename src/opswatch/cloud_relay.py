@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse, Response
 from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command, valid_scan_command
 from .favicons import image_type
 from .studio_api import read_studio_action
-from .web_assets import SPA_PATHS, frontend_asset, frontend_page
+from .web_assets import CSP, SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
 LIMIT = 4 * 1024 * 1024
@@ -29,10 +29,6 @@ IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\Z")
 INCIDENT = re.compile(r"OW-[0-9]{1,17}\Z")
 REVIEW = re.compile(r"PR-[0-9]{4,17}\Z")
 ASSET_NAMES = {"app.css", "app.js", "geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
-CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-)
 
 
 def uuid_value(value):

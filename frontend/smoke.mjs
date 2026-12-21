@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import axe from 'axe-core';
 import { chromium } from 'playwright-core';
 
 const fixture = JSON.parse(execFileSync('../.venv/bin/python', ['../scripts/browser-fixture.py']));
@@ -16,7 +17,59 @@ const routes = [
   ['/workflow', 'Workflow', 'Look for recurring problems', 'Look for recurring problems'],
 ];
 
-async function checkReview(page, offline) {
+const issues = new Map();
+let audits = 0;
+
+async function audit(page, stage) {
+  const results = await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    // Check the rendered state after finite transitions, including the sheet and popover fades.
+    await Promise.allSettled(document.getAnimations()
+      .filter(animation => animation.playState === 'running' && animation.effect?.getComputedTiming().endTime <= 1000)
+      .map(animation => animation.finished));
+    const { violations } = await window.axe.run(document);
+    return violations.flatMap(({ id, impact, nodes }) => nodes.map(node => ({
+      id, impact, target: node.target.join(' '), reason: node.failureSummary,
+    })));
+  });
+  audits++;
+  for (const { id, impact, target, reason } of results) {
+    const key = JSON.stringify([id, target, reason]);
+    if (issues.has(key)) continue;
+    const issue = { id, impact, stage, target, reason };
+    issues.set(key, issue);
+    console.warn('Accessibility', JSON.stringify(issue));
+  }
+}
+
+async function checkNavigation(page, mobile, offline, inspect) {
+  const menu = page.getByRole('button', { name: 'Open menu' });
+  const navigation = page.getByRole('navigation', { name: 'Main navigation' });
+  if (mobile) {
+    await menu.press('Enter');
+    await navigation.waitFor();
+    await page.waitForFunction(() => document.activeElement?.matches('nav [aria-current="page"]'));
+    await inspect('phone navigation');
+  }
+  assert.equal(await navigation.getByRole('link').count(), routes.length);
+  await page.getByRole('button', { name: /System readiness/ }).press('Enter');
+  const panel = page.getByRole('dialog', { name: 'System readiness' });
+  await panel.waitFor();
+  assert(await panel.evaluate(element => element === document.activeElement));
+  assert.equal(await panel.getByRole('listitem').count(), 4);
+  if (offline) await panel.getByText('Heartbeat stale', { exact: true }).first().waitFor();
+  await inspect('worker readiness');
+  await page.keyboard.press('Escape');
+  await panel.waitFor({ state: 'hidden' });
+  if (mobile) {
+    await page.keyboard.press('Escape');
+    await navigation.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Open menu');
+  }
+}
+
+async function checkReview(page, offline, inspect) {
   if (!offline) {
     await page.getByText(`opswatch scan-repo . --commit ${'a'.repeat(40)}`, { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Copy scan command' }).waitFor();
@@ -34,6 +87,7 @@ async function checkReview(page, offline) {
     await page.getByRole('button', { name: 'Compare local outcomes' }).click();
     await page.getByRole('row', { name: 'Confirmed findings 1 of 1 Unrated' }).waitFor();
     await page.getByRole('row', { name: 'Queue wait · median 10.0 s Unmeasured' }).waitFor();
+    await inspect('review outcomes');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   }
   await page.getByRole('tab', { name: /Repository security/ }).click();
@@ -43,6 +97,19 @@ async function checkReview(page, offline) {
     return;
   }
   await page.getByText('opswatch scan-db', { exact: true }).waitFor();
+  const category = page.getByRole('combobox', { name: 'Security category' });
+  await category.press('Enter');
+  await page.getByRole('option', { name: 'Image or font' }).waitFor();
+  assert(await page.evaluate(() => {
+    const background = document.getElementById('root');
+    background.querySelector('button')?.focus();
+    return background.inert && !!document.activeElement?.closest('[role="listbox"]');
+  }));
+  await inspect('security category');
+  await page.keyboard.press('Escape');
+  await page.getByRole('listbox').waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Security category');
+  assert(await page.evaluate(() => !document.getElementById('root').inert));
   const input = page.getByRole('searchbox', { name: 'Search security findings' });
   const finding = page.getByRole('list', { name: 'Repository findings' }).getByText(/ADVISORY-FIXTURE/);
   await input.fill('no-match');
@@ -53,7 +120,7 @@ async function checkReview(page, offline) {
   await page.getByText('app/uv.lock', { exact: true }).last().waitFor();
 }
 
-async function checkDetail(page, path, offline) {
+async function checkDetail(page, path, offline, inspect) {
   switch (path) {
     case '/projects':
       await page.getByRole('button', { name: 'Configure Cart' }).click();
@@ -72,8 +139,15 @@ async function checkDetail(page, path, offline) {
         'https://github.com/owner/cart/pull/4');
       break;
     case '/queries': {
+      if (offline) {
+        assert.equal(await page.getByText('View SQL', { exact: true }).count(), 0);
+        await page.getByRole('button', { name: /View 1 stale query/ }).click();
+      }
       await page.getByRole('button', { name: /View SQL/ }).click();
       const query = page.getByRole('complementary', { name: 'Query details' });
+      const sql = query.getByRole('region', { name: 'SQL text' });
+      await sql.focus();
+      assert(await sql.evaluate(element => element === document.activeElement));
       const trend = query.getByRole('img', { name: /15-minute averages, peak 190/ });
       await trend.waitFor();
       assert.equal(await trend.locator('circle').count(), 4);
@@ -81,7 +155,7 @@ async function checkDetail(page, path, offline) {
       break;
     }
     case '/reviews':
-      await checkReview(page, offline);
+      await checkReview(page, offline, inspect);
       break;
     case '/studio':
       await page.getByRole('button', { name: /Cart investigation/ }).click();
@@ -92,6 +166,10 @@ async function checkDetail(page, path, offline) {
       await page.getByRole('button', { name: /Cart operations/ }).click();
       await page.getByRole('heading', { name: 'Cart operations' }).waitFor();
       await page.getByText('503', { exact: true }).first().waitFor();
+      break;
+    case '/workflow':
+      await page.getByRole('button', { name: /Review 2 waiting Needs you/ }).waitFor();
+      if (offline) await page.getByText(/The monitor is not confirmed online/).waitFor();
       break;
   }
 }
@@ -109,6 +187,7 @@ async function launch() {
 function intercept(page, path, populated, offline, errors, seen) {
   let rated = false;
   const data = fixture.review;
+  const stale = worker => ({ ...worker, status: 'stale', last_cycle: data.before.generated_at - 3600 });
   return page.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -139,14 +218,19 @@ function intercept(page, path, populated, offline, errors, seen) {
       if (name === '/api/snapshot' || name === '/api/studio') {
         seen.add(name);
         if (!populated) return route.fulfill({ json: fixture[name.slice(5)] });
-        if (name === '/api/studio') return route.fulfill({ json: data.studio });
+        if (name === '/api/studio') return route.fulfill({
+          json: offline ? { ...data.studio, worker: stale(data.studio.worker) } : data.studio,
+        });
         const snapshot = rated ? data.after : data.before;
         if (!offline) return route.fulfill({ json: snapshot });
         // A stale relay can serve an old "current" receipt from before disconnection.
         return route.fulfill({ json: {
           ...snapshot,
+          monitor: stale(snapshot.monitor),
+          repair_worker: stale(snapshot.repair_worker),
+          studio_worker: stale(snapshot.studio_worker),
           review_worker: {
-            status: 'stale', last_cycle: snapshot.generated_at - 3600,
+            ...stale(snapshot.review_worker),
             advisories: { status: 'current', updated_at: snapshot.generated_at - 3600 },
           },
         } });
@@ -174,6 +258,8 @@ async function checkPage(browser, viewport, theme, state, [path, heading, empty,
   });
   try {
     await page.clock.setFixedTime(new Date(1000 * fixture.review.before.generated_at));
+    // Inject the test dependency in this isolated page only. Keep the production CSP intact.
+    await page.addInitScript({ content: axe.source });
     await page.addInitScript(theme => {
       localStorage.setItem('opswatch-theme', theme);
       window.violations = [];
@@ -183,8 +269,15 @@ async function checkPage(browser, viewport, theme, state, [path, heading, empty,
     await intercept(page, path, populated, state === 'offline', errors, seen);
     await page.goto(origin + path);
     await page.getByRole('heading', { level: 1, name: heading, exact: true }).waitFor();
-    await page.getByText(populated ? content : empty, { exact: true }).first().waitFor();
-    if (populated) await checkDetail(page, path, state === 'offline');
+    const expected = state === 'offline' && path === '/queries' ? 'No recent query samples' : content;
+    await page.getByText(populated ? expected : empty, { exact: true }).first().waitFor();
+    const inspect = stage => audit(page, [viewport.width, theme, state, path, stage].join(' '));
+    await inspect('initial');
+    if (path === '/') await checkNavigation(page, viewport.width < 768, state === 'offline', inspect);
+    if (populated) {
+      await checkDetail(page, path, state === 'offline', inspect);
+      if (!['/', '/agents', '/workflow'].includes(path)) await inspect('details');
+    }
     assert(seen.has('/api/snapshot'));
     if (['/studio', '/reports', '/workflow'].includes(path)) assert(seen.has('/api/studio'));
     const { overflow, violations, dark, contrast } = await page.evaluate(async () => {
@@ -230,7 +323,6 @@ try {
     for (const theme of ['light', 'dark']) {
       for (const state of ['populated', 'empty', 'offline']) {
         for (const route of routes) {
-          if (state === 'offline' && route[0] !== '/reviews') continue;
           await checkPage(browser, viewport, theme, state, route);
         }
       }
@@ -239,3 +331,6 @@ try {
 } finally {
   await browser.close();
 }
+const serious = [...issues.values()].filter(issue => ['serious', 'critical'].includes(issue.impact));
+console.log('axe-core', axe.version, 'audits', audits, 'distinct issues', issues.size, 'serious or critical', serious.length);
+assert.equal(serious.length, 0, 'Fix serious and critical accessibility violations');

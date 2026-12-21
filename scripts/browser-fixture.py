@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from opswatch.cloud_relay import ASSETS, CSP
+from opswatch.cloud_relay import ASSETS
 from opswatch.config import Config
 from opswatch.dashboard import snapshot
 from opswatch.outcomes import outcomes
@@ -203,14 +203,15 @@ def populated_fixture(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     config = Config(data_dir=directory)
+    page = frontend_page(ASSETS, "smoke")
     print(
         json.dumps(
             {
                 "snapshot": snapshot(config),
                 "studio": studio_snapshot(config),
                 "review": populated_fixture(directory),
-                "html": frontend_page(ASSETS, "smoke").body.decode(),
-                "policy": CSP,
+                "html": page.body.decode(),
+                "policy": page.headers["content-security-policy"],
                 "assets": {
                     "/assets/" + path.name: str(path)
                     for path in [*(ASSETS / name for name in FONT_NAMES), *(ASSETS / "web/assets").iterdir()]

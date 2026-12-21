@@ -28,7 +28,8 @@ def frontend(tmp_path, monkeypatch):
     assets = tmp_path / "assets"
     (assets / "web" / "assets" / "chunks").mkdir(parents=True)
     (assets / "web" / "index.html").write_text(
-        '<html><head><meta name="opswatch-csrf" content="__OPSWATCH_CSRF__"></head>'
+        '<html><head><meta name="opswatch-csrf" content="__OPSWATCH_CSRF__">'
+        '<meta property="csp-nonce" nonce="__OPSWATCH_STYLE_NONCE__"></head>'
         '<body><div id="root">OpsWatch React</div><script src="/assets/app.js"></script></body></html>'
     )
     (assets / "web" / "assets" / "app.js").write_text("/* compiled react entry */")
@@ -46,6 +47,7 @@ async def test_react_routes_and_assets_preserve_csrf_and_reject_arbitrary_files(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=application(frontend)), base_url="http://localhost"
     ) as client:
+        nonces = set()
         for route in [
             "/",
             "/projects",
@@ -61,6 +63,14 @@ async def test_react_routes_and_assets_preserve_csrf_and_reject_arbitrary_files(
             assert "OpsWatch React" in page.text
             assert "__OPSWATCH_CSRF__" not in page.text
             assert re.search(r'name="opswatch-csrf" content="[A-Za-z0-9_-]+"', page.text)
+            nonce = re.search(r'nonce="([A-Za-z0-9_-]{32})"', page.text)[1]
+            assert nonce not in nonces
+            nonces.add(nonce)
+            policy = page.headers["content-security-policy"]
+            assert f"style-src 'self' 'nonce-{nonce}';" in policy
+            assert "script-src 'self';" in policy and "unsafe-inline" not in policy
+            assert page.headers["cache-control"] == "no-store"
+        assert "nonce-" not in (await client.get("/api/csrf")).headers["content-security-policy"]
         assert (await client.get("/assets/app.js")).text == "/* compiled react entry */"
         assert (await client.get("/assets/chunks/chat-a1b2.js")).status_code == 200
         assert (await client.get("/assets/geist-sans.woff2")).status_code == 200

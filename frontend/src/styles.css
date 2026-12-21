@@ -241,8 +241,7 @@ pre {
   background: var(--selection);
   color: var(--link);
 }
-/* Radix adds these two rules in a <style> tag, which the dashboard's
-   Content-Security-Policy blocks. Keep them here instead of relaxing the policy. */
+/* Keep the scrollbar gutter steady while a Radix dialog or list is open. */
 html {
   scrollbar-gutter: stable;
 }

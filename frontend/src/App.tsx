@@ -194,6 +194,7 @@ function Shell() {
               <Button
                 variant="outline"
                 size="lg"
+                className="transition-colors disabled:opacity-75"
                 disabled={query.isFetching}
                 onClick={refresh}
                 aria-label={studio ? 'Refresh workspace' : 'Refresh'}

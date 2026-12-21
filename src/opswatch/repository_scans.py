@@ -114,14 +114,23 @@ class RepositoryScans:
                 "VALUES(?,?,?,?,'queued',?) RETURNING *",
                 (*identity, time.time()),
             ).fetchone()
+            # Keep history bounded when a mapping changes branch or repository.
             db.execute(
-                f"DELETE FROM repository_scans WHERE status NOT IN {ACTIVE} "
-                "AND id NOT IN (SELECT id FROM repository_scans ORDER BY id DESC LIMIT 100) "
-                "AND id NOT IN (SELECT max(id) FROM repository_scans "
-                f"WHERE status NOT IN {ACTIVE} AND account_since IS ? GROUP BY repository,github,base) "
-                "AND id NOT IN (SELECT max(id) FROM repository_scans WHERE report IS NOT NULL "
-                "AND account_since IS ? GROUP BY repository,github,base)",
-                (identity[3], identity[3]),
+                f"""WITH scope AS (
+                    SELECT json_extract(value,'$[0]') AS repository, json_extract(value,'$[1]') AS github,
+                           json_extract(value,'$[2]') AS base FROM json_each(?)
+                ), current_scans AS (
+                    SELECT id, repository, github, base, report IS NOT NULL AS has_report
+                    FROM repository_scans JOIN scope USING(repository,github,base)
+                    WHERE account_since IS ? AND status NOT IN {ACTIVE}
+                )
+                DELETE FROM repository_scans WHERE status NOT IN {ACTIVE}
+                AND id NOT IN (SELECT id FROM repository_scans ORDER BY id DESC LIMIT 100)
+                AND id NOT IN (SELECT max(id) FROM current_scans GROUP BY repository,github,base)
+                AND id NOT IN (SELECT max(id) FROM current_scans WHERE has_report
+                               GROUP BY repository,github,base)
+                """,
+                (json.dumps(list(self.requests.current_mappings())), identity[3]),
             )
             return _public(row)
 

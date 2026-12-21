@@ -211,6 +211,8 @@ def test_historical_missing_next_step_has_dashboard_guidance():
         "a code repair,an agent investigation;incident evidence."
     )
     assert next_step_text("/fix OW-123,/diagnose/details") == "/fix OW-123,/diagnose/details"
+    assert next_step_text('"/fix","/diagnose"') == '"a code repair","an agent investigation"'
+    assert next_step_text('"/fix/details","/incident?x=1"') == '"/fix/details","/incident?x=1"'
     assert next_step_text("/fix,/diagnose") == "a code repair,an agent investigation"
     assert (
         next_step_text("/fix/details,/diagnose /fix,/incident?x=1")

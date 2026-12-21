@@ -197,7 +197,7 @@ class Store:
             )
             self._interrupt_quiet(target, through)
 
-    def _interrupt_quiet(self, target: str, through: float):
+    def _interrupt_quiet(self, target: str, through: float, *, clock: int | None = None):
         self.db.execute(
             """UPDATE checks SET successes=0 WHERE target=? AND successes>0
             AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
@@ -210,7 +210,10 @@ class Store:
         )
         self.db.execute(
             "INSERT OR REPLACE INTO state VALUES (?,?)",
-            (f"pg_window:{target}", json.dumps({"through": through})),
+            (
+                f"pg_window:{target}",
+                json.dumps({"through": through} if clock is None else {"through": through, "clock": clock}),
+            ),
         )
 
     def begin_query_poll(self, target: str) -> tuple[float, int]:
@@ -361,13 +364,16 @@ class Store:
             last = window.get("through", 0)
             # The collector may already have saved a newer sample before its window advances.
             saved_start = self.get(f"pg_started:{target.id}", 0)
-            if last >= started or saved_start > started:
+            if last > started or saved_start > started:
                 return
             healthy = all(key in checks and checks[key].healthy is True for key in required)
             epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
             if not epoch:
-                if clock == self.get(f"pg_clock:{target.id}", 0):
-                    self._interrupt_quiet(target.id, started)
+                newer = started > last or clock > window.get("clock", 0)
+                if newer and clock == self.get(f"pg_clock:{target.id}", 0):
+                    self._interrupt_quiet(target.id, started, clock=clock)
+                return
+            if last == started:
                 return
             # The accepted sample owns this window, even if another registration
             # at the same time could not establish a replacement baseline.
@@ -435,7 +441,7 @@ class Store:
                 self._finish_sample(quiet, config, result, now)
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
-                (name, json.dumps({"epoch": epoch, "through": started})),
+                (name, json.dumps({"epoch": epoch, "through": started, "clock": clock})),
             )
 
     def checks(self) -> list[dict]:

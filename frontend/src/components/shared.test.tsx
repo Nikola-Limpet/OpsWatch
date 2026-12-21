@@ -187,6 +187,8 @@ it('keeps URL paths intact when translating bare commands', () => {
     'a code repair,an agent investigation;incident evidence.',
   );
   expect(nextStepText('/fix OW-123,/diagnose/details')).toBe('/fix OW-123,/diagnose/details');
+  expect(nextStepText('"/fix","/diagnose"')).toBe('"a code repair","an agent investigation"');
+  expect(nextStepText('"/fix/details","/incident?x=1"')).toBe('"/fix/details","/incident?x=1"');
   expect(nextStepText('/fix,/diagnose')).toBe('a code repair,an agent investigation');
   expect(nextStepText('/fix/details,/diagnose /fix,/incident?x=1')).toBe(
     '/fix/details,/diagnose /fix,/incident?x=1',

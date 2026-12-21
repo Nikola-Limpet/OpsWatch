@@ -259,6 +259,17 @@ async def test_equal_start_after_first_save_advances_recovery_once(db, reverse, 
     assert db.query()["evidence"]["no_sample_polls"] == 1
 
 
+async def test_newer_tied_failure_interrupts_an_already_observed_success(db):
+    await db.poll(calls=5, mean=10)
+    assert db.query()["successes"] == 1
+    started, clock = db.store.begin_query_poll("db")
+    assert started == db.store.get("pg_window:db")["through"]
+    db.store.observe_query_poll(db.config.targets[0], [], db.config, started, clock=clock)
+    assert db.query()["successes"] == 0
+    assert db.store.get("pg:db") is None
+    assert "epoch" not in db.store.get("pg_window:db")
+
+
 async def test_same_time_late_failure_cannot_erase_newer_success(db):
     await db.poll(calls=5, mean=10)
     target = db.config.targets[0]

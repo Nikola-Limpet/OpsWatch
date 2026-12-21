@@ -104,7 +104,8 @@ def next_step_text(value: str | None) -> str:
 
     return re.sub(
         r"""(?<!\S)([(\["'\x60“‘]*+)(?:(Use|Run|Send)\s++)?/(diagnose|fix|incident)"""
-        r"""(?:\s++OW-[0-9]++)?+((?:[,;]/(?:diagnose|fix|incident)(?:\s++OW-[0-9]++)?+)*+)"""
+        r"""(?:\s++OW-[0-9]++)?+((?:[)\]"'\x60”’]*+[,;][(\["'\x60“‘]*+"""
+        r"""/(?:diagnose|fix|incident)(?:\s++OW-[0-9]++)?+)*+)"""
         r"""([.,;:!?)\]"'\x60”’]*+)(?!\S)""",
         translate,
         value or "Review the recorded evidence.",

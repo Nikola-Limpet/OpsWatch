@@ -1536,13 +1536,11 @@ describe('Local code reviews', () => {
     const search = screen.getByRole('searchbox', { name: 'Search findings' });
     await user.type(search, 'orders');
     await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    const pending = () => client.isMutating({ mutationKey: ['pr-review'] });
+    expect(pending()).toBe(1);
     navigate(29);
     finish(success ? Response.json(request) : Response.json({ error: 'PR 27 failed' }, { status: 409 }));
-    await waitFor(() =>
-      expect(
-        screen.getByRole('button', { name: 'Queue review' }),
-      ).toBeEnabled(),
-    );
+    await waitFor(() => expect(pending()).toBe(0));
     expect(input).toHaveValue('29');
     expect(search).toHaveValue('orders');
     expect(screen.queryByText('PR 27 failed')).toBeNull();

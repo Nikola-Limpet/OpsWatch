@@ -324,6 +324,23 @@ def test_empty_repository_does_not_fall_back_to_the_local_directory(monkeypatch)
         main()
 
 
+def test_scan_retention_drops_old_branches_but_keeps_current_report(queue):
+    config, store, scans = queue
+    repo = config.repair.repositories[0]
+    for index in range(105):
+        repo.base = f"release-{index}"
+        scans.enqueue("web")
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='complete',report='{}' WHERE status='queued'")
+    assert store.db.execute("SELECT count(*) FROM repository_scans").fetchone()[0] == 100
+    for _ in range(101):
+        scans.enqueue("web")
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='failed' WHERE status='queued'")
+    reports = store.db.execute("SELECT base FROM repository_scans WHERE report IS NOT NULL")
+    assert [row[0] for row in reports] == [repo.base]
+
+
 def test_retention_only_protects_reports_from_the_current_account_generation(queue):
     config, store, scans = queue
     scope = {"account": "owner", "repositories": ["owner/web", "owner/busy"]}

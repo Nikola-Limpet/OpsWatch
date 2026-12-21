@@ -696,3 +696,24 @@ async def test_refresh_rotates_past_dashboard_delivery_limit(flow, monkeypatch, 
         assert len(checked) - previous == 4
     assert sorted(checked) == list(range(10, 50))
     assert snapshot(flow.config)["review_failed_deliveries"] == 59
+
+
+async def test_inventory_cancellation_between_committed_batches(flow):
+    from opswatch.reviews import STATE_BATCH_SIZE
+
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    numbers = range(10, 10 + STATE_BATCH_SIZE * 3)
+    for number in numbers[1:]:
+        flow.save_review("web", number)
+    with flow.store.db as db:
+        db.execute("UPDATE pr_reviews SET pr_state='closed'")
+    keys = {("owner/web", number): time.time_ns() for number in numbers}
+    task = asyncio.create_task(requests.refresh_states(keys, 123))
+    await asyncio.sleep(0)
+    assert not db.in_transaction
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    states = [row[0] for row in db.execute("SELECT pr_state FROM pr_reviews ORDER BY number")]
+    assert states == [None] * STATE_BATCH_SIZE + ["closed"] * (2 * STATE_BATCH_SIZE)

@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from itertools import batched
 
 import yaml
 
@@ -33,6 +34,7 @@ from .storage import Store, write_row
 
 SCAN_INTERVAL = 120
 STATE_LOOKUPS_PER_SCAN = 4
+STATE_BATCH_SIZE = 16
 MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
 
 
@@ -238,19 +240,22 @@ class PullRequests:
                 ).fetchone()
             ):
                 return
-            previous, timestamp = self._last_observation(github, number)
-            if previous == "merged":
-                # Repair mixed histories written by earlier workers without reopening the PR.
-                value, observed_ns = previous, timestamp
-            elif timestamp is not None and timestamp >= observed_ns:
-                return previous or "open"
-            db.execute(
-                "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
-                "WHERE github=? COLLATE NOCASE AND number=?",
-                (value, observed_ns, github, number),
-            )
+            return self._record_locked(github, number, value, observed_ns)
 
-            return value or "open"
+    def _record_locked(self, github, number, value, observed_ns):
+        """Apply a single observation under the caller's write lock."""
+        previous, timestamp = self._last_observation(github, number)
+        if previous == "merged":
+            # Repair mixed histories written by earlier workers without reopening the PR.
+            value, observed_ns = previous, timestamp
+        elif timestamp is not None and timestamp >= observed_ns:
+            return previous or "open"
+        self.db.execute(
+            "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? WHERE github=? COLLATE NOCASE AND number=?",
+            (value, observed_ns, github, number),
+        )
+
+        return value or "open"
 
     def _refresh_targets(self, open_keys):
         """Process inventory matches immediately and rotate the bounded direct lookup budget."""
@@ -280,22 +285,27 @@ class PullRequests:
         for github, number, repository in rows:
             key = (github, number)
             if key in open_keys:
-                matches.append((key, repository))
+                matches.append(key)
             elif len(direct) < STATE_LOOKUPS_PER_SCAN:
                 direct.append((key, repository))
-        yield from matches
-        for key, repository in direct:
-            self._state_cursor = key
-            yield key, repository
+        return matches, direct
 
-    async def _refresh_one(self, repository, key, open_keys, since, env):
+    async def _apply_inventory(self, matches, open_keys, since):
+        for batch in batched(matches, STATE_BATCH_SIZE):
+            with self.db as db:
+                db.execute(BEGIN_IMMEDIATE)
+                if read_state(db, AUTO_SINCE) != since:
+                    return
+                for key in batch:
+                    self._record_locked(*key, None, open_keys[key])
+            # Let cancellation and heartbeats run only after releasing the write lock.
+            await asyncio.sleep(0)
+
+    async def _refresh_one(self, repository, key, since, env):
         github, number = key
         repo, _ = self.destination(repository)
         if repo.github.casefold() != github:
             raise ValueError("Repository mapping changed")
-        if key in open_keys:
-            self.record_state(github, number, "OPEN", open_keys[key], since=since)
-            return
         lookup_ns = time.time_ns()
         raw = await run(
             ["gh", "pr", "view", str(number), "--repo", repo.github, "--json", "url,state"],
@@ -314,11 +324,14 @@ class PullRequests:
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
         failures = 0
-        for key, repository in self._refresh_targets(open_keys):
+        matches, direct = self._refresh_targets(open_keys)
+        await self._apply_inventory(matches, open_keys, since)
+        for key, repository in direct:
             if self.store.get(AUTO_SINCE) != since:
                 break
             try:
-                await self._refresh_one(repository, key, open_keys, since, env)
+                self._state_cursor = key
+                await self._refresh_one(repository, key, since, env)
             except (ValueError, OSError, RuntimeError):
                 failures += 1
         if failures:

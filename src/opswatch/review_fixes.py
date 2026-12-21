@@ -226,8 +226,10 @@ class ReviewFixWorker(RepairWorker):
         expected = f"https://github.com/{repo.github}/pull/{job['number']}"
         if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
             raise ValueError(f"Could not verify the pull request. {self.UNPUBLISHED}")
-        self.jobs.requests.record_state(repo.github, job["number"], info.get("state"), observed_ns)
-        if info.get("state") != "OPEN":
+        effective = self.jobs.requests.record_state(
+            repo.github, job["number"], info.get("state"), observed_ns
+        )
+        if info.get("state") != "OPEN" or effective != "open":
             raise ValueError(f"The pull request is no longer open. {self.UNPUBLISHED}")
         if info.get("isCrossRepository") is not False:
             raise ValueError(f"The pull request comes from a fork. Fix it locally. {self.UNPUBLISHED}")

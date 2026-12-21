@@ -136,7 +136,8 @@ export function fixInProgress(job: PullRequestReview) {
 
 export function reviewInProgress(job: PullRequestReview) {
   return (
-    (!job.pr_state && (workActive(job) || job.comment_status === 'pending')) ||
+    workActive(job) ||
+    (!job.pr_state && job.comment_status === 'pending') ||
     fixInProgress(job)
   );
 }
@@ -217,7 +218,7 @@ export function reviewWork(data: Snapshot) {
       current,
       settled,
       linked,
-      active: pending || fixInProgress(job) || (open && workActive(job)),
+      active: pending || fixInProgress(job) || (current && workActive(job)),
       attention: failed || (open && needsReview),
       deliveryOnly: (pending || failed) && (!open || job.status === 'passed'),
     };

@@ -542,3 +542,38 @@ def test_new_revision_inherits_merge_and_cannot_reopen(flow):
     assert len(reviews) == 3
     assert all(r["pr_state"] == "merged" for r in reviews)
     assert not any((r.get("fix") or {}).get("available") for r in reviews)
+
+
+async def test_stale_open_response_cannot_authorize_a_fix(flow, monkeypatch):
+    async def delayed(argv, **options):
+        response = await flow.run(argv, **options)
+        if argv[:3] == ["gh", "pr", "view"]:
+            flow.jobs.requests.record_state("owner/web", 10, "CLOSED", time.time_ns())
+        return response
+
+    monkeypatch.setattr(repairs, "run", delayed)
+    result = await flow.execute()
+    assert result["status"] == "blocked"
+    assert "no longer open" in result["error"]
+    assert not flow.prompts
+    assert not flow.pushed()
+
+
+async def test_closed_pr_lookups_rotate_within_scan_budget(flow, monkeypatch):
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    for number in range(10, 18):
+        if number != 10:
+            flow.save_review("web", number)
+        requests.record_state("owner/web", number, "CLOSED", 1)
+    checked = []
+
+    async def view(args, **kwargs):
+        checked.append(int(args[3]))
+        return json.dumps({"url": f"https://github.com/owner/web/pull/{args[3]}", "state": "CLOSED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await requests.refresh_states(set(), 123, 10)
+    assert len(checked) == 4
+    await requests.refresh_states(set(), 123, 20)
+    assert sorted(checked) == list(range(10, 18))

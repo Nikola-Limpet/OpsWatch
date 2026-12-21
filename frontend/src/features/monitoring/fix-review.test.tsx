@@ -207,3 +207,10 @@ it('searches structured findings while keeping older reports readable', async ()
   expect(screen.getByText('src/app.py:12–17')).toBeVisible();
   expect(screen.queryByText('Handle timeout.')).toBeNull();
 });
+
+it('polls queued and running reviews while rechecking a previously closed PR', () => {
+  const job = { ...review, pr_state: 'closed' as const };
+  expect(reviewInProgress({ ...job, status: 'queued' })).toBe(true);
+  expect(reviewInProgress({ ...job, status: 'reviewing' })).toBe(true);
+  expect(reviewInProgress({ ...job, status: 'blocked', comment_status: 'pending' })).toBe(false);
+});

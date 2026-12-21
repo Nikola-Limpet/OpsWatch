@@ -30,6 +30,7 @@ from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store, write_row
 
 SCAN_INTERVAL = 120
+STATE_LOOKUPS_PER_SCAN = 4
 MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
 
 
@@ -155,6 +156,7 @@ def review_snapshot(config, db):
 class PullRequests:
     def __init__(self, config: Config, store: Store):
         self.config, self.store, self.db = config, store, store.db
+        self._state_cursor = None
         with self.db:
             self.db.execute(BEGIN_IMMEDIATE)
             self.db.execute("""CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -210,12 +212,36 @@ class PullRequests:
                 # Repair mixed histories written by earlier workers without reopening the PR.
                 value, observed_ns = previous, timestamp
             elif timestamp is not None and timestamp >= observed_ns:
-                return
+                return previous or "open"
             db.execute(
                 "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
                 "WHERE github=? COLLATE NOCASE AND number=?",
                 (value, observed_ns, github, number),
             )
+
+            return value or "open"
+
+    def _refresh_targets(self, open_keys):
+        """Process inventory matches immediately and rotate the bounded direct lookup budget."""
+        candidates = {}
+        account = self.store.get(ACCOUNT)
+        for item in review_snapshot(self.config, self.db)["pr_reviews"]:
+            github = "/".join(item["pr_url"].split("/")[3:5])
+            key = (github.casefold(), item["number"])
+            if item["pr_state"] != "merged":
+                candidates.setdefault(key, item)
+        direct = {}
+        for key, item in candidates.items():
+            if key in open_keys:
+                yield key, item
+            elif not account or item["pr_state"] != "closed":
+                direct[key] = item
+        cursor = self._state_cursor
+        for key in sorted(direct, key=lambda k: (cursor is not None and k <= cursor, k))[
+            :STATE_LOOKUPS_PER_SCAN
+        ]:
+            self._state_cursor = key
+            yield key, direct[key]
 
     async def _refresh_one(self, item, key, open_keys, since, observed_ns, env):
         github, number = key
@@ -224,8 +250,6 @@ class PullRequests:
             raise ValueError("Repository mapping changed")
         if key in open_keys:
             self.record_state(github, number, "OPEN", observed_ns, since=since)
-            return
-        if item["pr_state"] == "closed" and self.store.get(ACCOUNT):
             return
         lookup_ns = time.time_ns()
         raw = await run(
@@ -243,16 +267,10 @@ class PullRequests:
     async def refresh_states(self, open_keys, since, observed_ns):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
-        seen = set()
         failures = 0
-        for item in review_snapshot(self.config, self.db)["pr_reviews"]:
+        for key, item in self._refresh_targets(open_keys):
             if self.store.get(AUTO_SINCE) != since:
                 break
-            github = "/".join(item["pr_url"].split("/")[3:5])
-            key = (github.casefold(), item["number"])
-            if key in seen or item["pr_state"] == "merged":
-                continue
-            seen.add(key)
             try:
                 await self._refresh_one(item, key, open_keys, since, observed_ns, env)
             except (ValueError, OSError, RuntimeError):
@@ -469,9 +487,11 @@ class PullRequests:
         info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
         if isinstance(info, dict) and str(info.get("url")).casefold() == expected.casefold():
-            self.record_state(
+            effective = self.record_state(
                 job["github"], job["number"], info.get("state"), observed_ns, since=job.get("auto_since")
             )
+            if info.get("state") == "OPEN" and effective != "open":
+                raise ValueError("The pull request is no longer available for review.")
         if (
             not isinstance(info, dict)
             or info.get("state") != "OPEN"

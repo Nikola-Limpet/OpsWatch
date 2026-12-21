@@ -24,7 +24,7 @@ async def scan(requests: PullRequests):
         return await scan_account(requests, scope, since)
     checked = failed = 0
     candidates = []
-    open_keys = set()
+    open_keys = {}
     for repo in requests.destinations():
         if requests.store.get(AUTO_SINCE) != since:
             return
@@ -36,9 +36,9 @@ async def scan(requests: PullRequests):
             failed += 1
             continue
         checked += 1
-        open_keys.update((repo.github.casefold(), number) for _, number in pulls)
+        open_keys.update({(repo.github.casefold(), number): observed_ns for _, number, observed_ns in pulls})
         seen = requests.reviewed_numbers(repo.github)
-        candidates.extend((created, repo.id, number) for created, number in pulls if number not in seen)
+        candidates.extend((created, repo.id, number) for created, number, _ in pulls if number not in seen)
 
     # Never move the cutoff on a scan. Open drafts, missed polls and budget
     # overflow remain discoverable, even after restarting the worker.
@@ -80,10 +80,9 @@ async def _watch(requests: PullRequests):
             if since is None:
                 await asyncio.sleep(5)
                 continue
-            observed_ns = time.time_ns()
             open_keys = await scan(requests)
             if open_keys is not None:
-                await requests.refresh_states(open_keys, since, observed_ns)
+                await requests.refresh_states(open_keys, since)
         except (sqlite3.Error, ValueError, LookupError, AttributeError, TypeError, RecursionError) as exc:
             log.warning("Automatic PR scan postponed (%s)", type(exc).__name__)
         await asyncio.sleep(SCAN_INTERVAL)

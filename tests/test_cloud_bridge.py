@@ -84,7 +84,7 @@ async def test_automatic_scan_and_job_are_visible_after_bridge_sync(workspace, m
     requests.configure_automatic("on")
 
     async def ready(repo, since):
-        return [(since + 1, 17)]
+        return [(since + 1, 17, 1)]
 
     monkeypatch.setattr("opswatch.auto_reviews.open_pulls", ready)
     await scan(requests)

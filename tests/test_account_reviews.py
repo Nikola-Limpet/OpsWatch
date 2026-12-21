@@ -708,3 +708,21 @@ async def test_failed_delivery_details_are_bounded_without_losing_the_total(acco
     assert data["review_failed_deliveries"] == 60
     assert [row["number"] for row in data["pr_reviews"]] == list(range(70, 50, -1))
     assert jobs.db.execute("SELECT count(*) FROM pr_reviews").fetchone()[0] == 60
+
+
+async def test_withdrawn_manual_lookup_cannot_update_pr_state(account, monkeypatch):
+    jobs, _, _ = account
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+    job = jobs.claim()
+
+    async def withdraw(*args, **kwargs):
+        jobs.configure_automatic("off")
+        await enable_account(jobs, "owner", True)
+        return json.dumps({"url": PR, "state": "MERGED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", withdraw)
+    await jobs.execute(job)
+    row = jobs.db.execute("SELECT status,pr_state FROM pr_reviews").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["pr_state"] is None

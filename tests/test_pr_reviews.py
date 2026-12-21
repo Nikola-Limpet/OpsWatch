@@ -429,7 +429,7 @@ async def test_scans_are_opt_in_and_keep_the_offline_cutoff_on_restart(workspace
     assert status["last_scan"]["failed"] == 1
     assert "private" not in str(status)
     discover.side_effect = None
-    discover.return_value = [(since + 30, 17)]
+    discover.return_value = [(since + 30, 17, 1)]
     with closing(Store(config.data_dir)) as reopened:
         restarted = PullRequests(config, reopened)
         assert restarted.configure_automatic("on")["enabled_since"] == since
@@ -450,7 +450,7 @@ async def test_automatic_review_uses_both_reviewers_once_but_allows_manual_rerun
 ):
     config, store, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     commands.metadata["isDraft"] = False
     await scan(jobs)
     assert jobs.enqueue("web", 17)["automatic"] is True
@@ -471,7 +471,7 @@ async def test_completed_manual_review_counts_across_aliases(workspace, commands
     since = jobs.configure_automatic("on")["enabled_since"]
     await run_review(workspace)
     config.repair.repositories[0].github = "Owner/WEB"
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     await scan(jobs)
     assert jobs.claim() is None
 
@@ -480,7 +480,7 @@ async def test_budget_overflow_is_rediscovered_oldest_first(workspace, discover)
     config, store, jobs = workspace
     config.repair.max_reviews_per_day = 1
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 2, 19), (since + 1, 18)]
+    discover.return_value = [(since + 2, 19, 1), (since + 1, 18, 1)]
     await scan(jobs)
     assert jobs.claim()["number"] == 18
     assert jobs.configure_automatic("status")["last_scan"]["limit_reached"] is True
@@ -497,7 +497,7 @@ async def test_repository_failure_does_not_block_other_mappings(workspace, disco
     config, _, jobs = workspace
     config.targets[1].enabled = True
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.side_effect = [RuntimeError("private command output"), [(since + 1, 23)]]
+    discover.side_effect = [RuntimeError("private command output"), [(since + 1, 23, 1)]]
     await scan(jobs)
     assert jobs.claim()["repository"] == "disabled"
     status = jobs.configure_automatic("status")["last_scan"]
@@ -516,7 +516,7 @@ async def test_disable_during_discovery_prevents_queueing(workspace, discover, d
             config.targets[0].enabled = False
         else:
             jobs.configure_automatic("off")
-        return [(since + 10, 17)]
+        return [(since + 10, 17, 1)]
 
     discover.side_effect = delayed_response
     await scan(jobs)
@@ -526,7 +526,7 @@ async def test_disable_during_discovery_prevents_queueing(workspace, discover, d
 async def test_disabling_discovery_preserves_explicit_requests(workspace, discover):
     _, _, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 18)]
+    discover.return_value = [(since + 1, 18, 1)]
     await scan(jobs)
     jobs.enqueue("web", 17)
     status = jobs.configure_automatic("off")
@@ -539,7 +539,7 @@ async def test_disabling_discovery_preserves_explicit_requests(workspace, discov
 async def test_recheck_draft_status_before_inference(workspace, commands, discover):
     config, store, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 2, 17)]
+    discover.return_value = [(since + 2, 17, 1)]
     commands.metadata["isDraft"] = True
     await scan(jobs)
     await jobs.execute(jobs.claim())
@@ -555,7 +555,7 @@ async def test_recheck_draft_status_before_inference(workspace, commands, discov
 async def test_crash_recovery_only_requeues_before_reviewers_start(workspace, discover):
     config, store, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     await scan(jobs)
     job = jobs.claim()
     restarted = PullRequests(config, store)
@@ -572,7 +572,7 @@ async def test_crash_recovery_only_requeues_before_reviewers_start(workspace, di
 async def test_shutdown_during_diff_fetch_preserves_automatic_request(workspace, discover, monkeypatch):
     _, _, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     await scan(jobs)
     job = jobs.claim()
     monkeypatch.setattr("opswatch.reviews.run", AsyncMock(side_effect=asyncio.CancelledError))
@@ -586,7 +586,7 @@ async def test_failed_final_verification_does_not_repeat_inference(
 ):
     config, store, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     commands.metadata["isDraft"] = False
 
     async def lose_connection(argv, **kwargs):
@@ -610,7 +610,7 @@ async def test_network_failure_before_inference_retries_without_another_budget_s
 ):
     config, store, jobs = workspace
     since = jobs.configure_automatic("on")["enabled_since"]
-    discover.return_value = [(since + 1, 17)]
+    discover.return_value = [(since + 1, 17, 1)]
     await scan(jobs)
     with monkeypatch.context() as patch:
         patch.setattr("opswatch.reviews.run", AsyncMock(side_effect=TimeoutError("private")))

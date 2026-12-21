@@ -222,7 +222,7 @@ class PullRequests:
         ).fetchone()
         return tuple(row) if row else (None, None)
 
-    def record_state(self, github, number, state, observed_ns, *, since=None):
+    def record_state(self, github, number, state, observed_ns, *, since=None, review_id=None):
         """Order observations by request start, including unchanged state and older revisions."""
         if state not in ("OPEN", "MERGED", "CLOSED"):
             return
@@ -230,6 +230,13 @@ class PullRequests:
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
             if since is not None and read_state(db, AUTO_SINCE) != since:
+                return
+            if (
+                review_id is not None
+                and not db.execute(
+                    "SELECT 1 FROM pr_reviews WHERE id=? AND status='reviewing'", (review_id,)
+                ).fetchone()
+            ):
                 return
             previous, timestamp = self._last_observation(github, number)
             if previous == "merged":
@@ -267,13 +274,13 @@ class PullRequests:
             self._state_cursor = key
             yield key, direct[key]
 
-    async def _refresh_one(self, item, key, open_keys, since, observed_ns, env):
+    async def _refresh_one(self, item, key, open_keys, since, env):
         github, number = key
         repo, _ = self.destination(item["repository"])
         if repo.github.casefold() != github:
             raise ValueError("Repository mapping changed")
         if key in open_keys:
-            self.record_state(github, number, "OPEN", observed_ns, since=since)
+            self.record_state(github, number, "OPEN", open_keys[key], since=since)
             return
         lookup_ns = time.time_ns()
         raw = await run(
@@ -288,7 +295,7 @@ class PullRequests:
             raise ValueError("Unexpected PR state")
         self.record_state(github, number, info["state"], lookup_ns, since=since)
 
-    async def refresh_states(self, open_keys, since, observed_ns):
+    async def refresh_states(self, open_keys, since):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
         failures = 0
@@ -296,7 +303,7 @@ class PullRequests:
             if self.store.get(AUTO_SINCE) != since:
                 break
             try:
-                await self._refresh_one(item, key, open_keys, since, observed_ns, env)
+                await self._refresh_one(item, key, open_keys, since, env)
             except (ValueError, OSError, RuntimeError):
                 failures += 1
         if failures:
@@ -512,7 +519,12 @@ class PullRequests:
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
         if isinstance(info, dict) and str(info.get("url")).casefold() == expected.casefold():
             effective = self.record_state(
-                job["github"], job["number"], info.get("state"), observed_ns, since=job.get("auto_since")
+                job["github"],
+                job["number"],
+                info.get("state"),
+                observed_ns,
+                since=job.get("auto_since"),
+                review_id=int(job["id"][3:]),
             )
             if info.get("state") == "OPEN" and effective != "open":
                 raise ValueError("The pull request is no longer available for review.")

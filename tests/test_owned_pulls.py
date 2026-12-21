@@ -94,7 +94,8 @@ async def test_batches_all_owned_repos_and_preserves_drafts_and_base_names(githu
     assert call.kwargs["env"]["GH_HOST"] == "github.com"
 
 
-async def test_follows_repository_and_pull_cursors_independently(github):
+async def test_follows_repository_and_pull_cursors_independently(github, monkeypatch):
+    monkeypatch.setattr("opswatch.owned_pulls.time_ns", iter([10, 20, 30]).__next__)
     first = repo(pullRequests=page(pull(), count=2, cursor="pull-page"))
     github.side_effect = [
         response(page(first, count=2, cursor="repo-page")),
@@ -105,6 +106,7 @@ async def test_follows_repository_and_pull_cursors_independently(github):
     assert login == OWNER
     assert set(repos) == {SHOP, "Example/Mobile"}
     assert [item.number for item in repos[SHOP]] == [1, 2]
+    assert [item.observed_ns for item in repos[SHOP]] == [10, 30]
     assert github.await_count == 3
     assert github.await_args_list[1].args[0][-2:] == ["-f", "after=repo-page"]
     assert github.await_args_list[2].args[0][-4:] == ["-f", f"id=id-{SHOP}", "-f", "pullAfter=pull-page"]

@@ -438,3 +438,26 @@ incidents. Each earlier PR in the retry chain must still be closed and unmerged 
 you request a retry, before push and before PR creation. If a push may already
 have taken place, inspect the remote branch directly. The worker never merges or deploys
 the repair.
+
+## Verify a deployed repair and recurring failures
+
+After a repair PR merges, OpsWatch tracks a single incident timeline per repair using only
+recorded identifiers and sanitized evidence: target, environment, incident reference, repair
+reference, reviewed commit, merge commit, and provider deployment revision.
+
+- **Awaiting deployment:** Shown until the provider confirms an active deployment matching
+  the merged repair commit in that environment. Unrelated rollouts stay awaiting deployment.
+  If the provider cannot supply a reliable commit link, verification is marked **Deployment
+  link unknown**.
+- **Fresh probes and source coverage:** After a matching deployment is confirmed, OpsWatch
+  requires a running monitor, fresh post-deployment probes, and complete post-deployment
+  source coverage from that environment. A rollback, stopped monitor, failed or challenged
+  probe, or delayed or partial log coverage never produces a verified state.
+- **Manual verification:** For event- and log-based failures, fresh probes and quiet logs
+  alone cannot confirm that the failing operation works. OpsWatch marks these as **Needs
+  manual verification** rather than verified recovery.
+- **Recurring failures:** If the same failure returns after a merged repair or verified
+  recovery, OpsWatch links the new incident to the earlier repair attempt, sends one
+  recurrence alert, shows the last known working revision when available, and pauses
+  duplicate automatic repair attempts while you review it. Deployment, rollback, firewall,
+  and merge permissions remain outside this feature.

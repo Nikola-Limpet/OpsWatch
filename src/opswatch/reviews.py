@@ -232,7 +232,7 @@ class PullRequests:
         return tuple(row) if row else (None, None)
 
     async def observe_pull(self, github, number, fetch, **guards):
-        """Retry a stale closure once. Only fresh, verified metadata can authorize work."""
+        """Retry stale metadata once before authorizing work on an open PR."""
         expected = f"https://github.com/{github}/pull/{number}"
         for attempt in range(2):
             observed_ns = time.time_ns()
@@ -241,7 +241,7 @@ class PullRequests:
                 return {}, None
             state = info.get("state")
             effective = self.record_state(github, number, state, observed_ns, **guards)
-            if state != "CLOSED" or effective != "open":
+            if effective != "stale_open":
                 return info, effective
             if attempt:
                 raise ValueError("Conflicting pull request states. Retry after GitHub refreshes.")
@@ -274,8 +274,10 @@ class PullRequests:
         if previous == "merged":
             # Repair mixed histories written by earlier workers without reopening the PR.
             value, observed_ns = previous, timestamp
-        elif timestamp is not None and timestamp >= observed_ns:
-            return previous or "open"
+        elif value != "merged" and timestamp is not None and timestamp >= observed_ns:
+            # A newer OPEN may follow a close and reopen on a different head.
+            # Never authorize work with the earlier response's metadata.
+            return previous or "stale_open"
         self.db.execute(
             "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? WHERE github=? COLLATE NOCASE AND number=?",
             (value, observed_ns, github, number),

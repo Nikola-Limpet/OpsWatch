@@ -784,3 +784,37 @@ async def test_fix_reloads_metadata_after_stale_closure(flow, monkeypatch):
     result = await flow.execute()
     assert result["status"] == "pushed", result
     assert not stale
+
+
+def test_verified_merge_is_terminal_even_when_lookup_started_earlier(flow):
+    requests = flow.jobs.requests
+    flow.save_review("web")
+    requests.record_state("owner/web", 10, "OPEN", 20)
+    requests.record_state("owner/web", 10, "MERGED", 10)
+    reviews = snapshot(flow.config)["pr_reviews"]
+    assert len(reviews) == 2
+    assert all(review["pr_state"] == "merged" for review in reviews)
+    assert not any(review["fix"]["available"] for review in reviews)
+
+
+async def test_fix_rechecks_head_when_open_response_predates_reopening(flow, monkeypatch):
+    lookups = []
+
+    async def delayed(argv, **options):
+        if argv[:3] != ["gh", "pr", "view"]:
+            return await flow.run(argv, **options)
+        lookups.append(argv)
+        if len(lookups) == 1:
+            requests = flow.jobs.requests
+            requests.record_state("owner/web", 10, "CLOSED", time.time_ns())
+            requests.record_state("owner/web", 10, "OPEN", time.time_ns())
+            return json.dumps(flow.pull)
+        return json.dumps({**flow.pull, "headRefOid": "b" * 40})
+
+    monkeypatch.setattr(repairs, "run", delayed)
+    result = await flow.execute()
+    assert result["status"] == "blocked"
+    assert "newer commits" in result["error"]
+    assert len(lookups) == 2
+    assert not flow.prompts
+    assert not flow.pushed()

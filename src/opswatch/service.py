@@ -80,6 +80,9 @@ class Service:
         self.delivery_lock = asyncio.Lock()
         self.daemon = False
         self.next_check = {}
+        self.verification_deferred: set[str] = set()
+        self._verified_version: int | None = None
+        self._next_verification = 0.0
         self.enabled_targets = {t.id for t in config.targets if t.enabled}
         self.background: set[asyncio.Task] = set()
 
@@ -123,7 +126,17 @@ class Service:
             # Collection and observation have committed. Contention during verification must
             # never cause another provider call, even if the monitor stops during a retry.
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
-            await retry_write(self._verify, target.id, max_attempts=6)
+            try:
+                await retry_write(self._verify, target.id, max_attempts=6)
+            except sqlite3.OperationalError as error:
+                if not _database_busy(error):
+                    raise
+                # An outstanding writer also prevents recording the deferral in
+                # SQLite. Keep it in memory and log it for one-shot callers.
+                self.verification_deferred.add(target.id)
+                log.warning("verification_deferred: %s checks saved, verification database busy", target.id)
+            else:
+                self.verification_deferred.discard(target.id)
         if self.telegram and not self.daemon:
             async with self.delivery_lock:
                 await self.telegram.deliver()
@@ -140,6 +153,24 @@ class Service:
             VerificationTracker(self.config, self.store).reconcile(target_id=target_id)
         finally:
             db.execute(f"PRAGMA busy_timeout={timeout}")
+
+    async def _verify_changes(self):
+        # Target polls already verify their own observations. React to commits by
+        # other connections (e.g. a newly merged PR) and periodically re-evaluate
+        # time-based evidence and same-connection events even on an idle database.
+        version = self.store.db.execute("PRAGMA data_version").fetchone()[0]
+        now = time.monotonic()
+        if (
+            not self.verification_deferred
+            and self._verified_version == version
+            and now < self._next_verification
+        ):
+            return
+        await retry_write(self._verify, max_attempts=6)
+        # Keep the pre-read version so a concurrent commit still triggers another pass.
+        self._verified_version = version
+        self._next_verification = now + 30
+        self.verification_deferred.clear()
 
     def _record_item(self, item: Observation, *, allow_diagnosis: bool = True):
         diagnose = allow_diagnosis and self.config.agent.auto_diagnose and self.telegram is not None
@@ -381,7 +412,7 @@ class Service:
                         self.store.set("monitor_restart_required", needs_restart)
                     # A one-shot check also collects observations but cannot establish loop liveness.
                     self.store.set("heartbeat", time.time())
-                    await retry_write(self._verify, max_attempts=6)
+                    await self._verify_changes()
                     await self.external_heartbeat()
                     if self.store.get("last_prune", 0) < time.time() - 3600:
                         self.store.prune(self.config.retention_days, targets=self.config.targets)

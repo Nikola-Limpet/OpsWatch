@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from contextlib import closing
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -938,6 +940,66 @@ async def test_target_poll_retries_only_verification_and_never_initializes_schem
     assert tracker.reconcile(target_id="removed") == []
     assert not store.db.in_transaction
     store.close()
+
+
+async def test_busy_verification_after_collection_does_not_create_a_false_incident(
+    tmp_path, monkeypatch, caplog
+):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir, timeout=0)) as store, closing(Store(cfg.data_dir)) as writer:
+        now = time.time()
+        _create_merged_repair(cfg, store, now=now - 120)
+        store.set("heartbeat", now)
+        _observe_probes_and_coverage(store, cfg, now)
+        _observe_deployment(
+            store, cfg, deployment_id="current", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+        )
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            collect = AsyncMock(return_value=([], []))
+            monkeypatch.setattr(service.collector, "collect", collect)
+            service.telegram = Mock(deliver=AsyncMock())
+            original = service._confirm_quiet
+
+            def lock_after_collection(*args):
+                original(*args)
+                writer.db.execute("BEGIN IMMEDIATE")
+
+            monkeypatch.setattr(service, "_confirm_quiet", lock_after_collection)
+            await service.cycle(all_targets=True)
+            assert service.verification_deferred == {"web"}
+            assert "verification_deferred" in caplog.text
+            assert service.telegram.deliver.await_count >= 1
+            assert not any(i["kind"] == "monitoring" for i in store.incidents(status="open"))
+            assert not store.db.in_transaction
+            writer.db.rollback()
+            await service._verify_changes()
+            assert not service.verification_deferred
+            assert VerificationTracker(cfg, store).get("RF-0001")["status"] == "verified"
+            collect.assert_awaited_once()
+
+
+async def test_global_verification_follows_external_writes_expiry_and_failed_refresh(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir)) as store, closing(Store(cfg.data_dir)) as writer:
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            refresh = Mock()
+            monkeypatch.setattr(service, "_verify", refresh)
+            await service._verify_changes()
+            store.set("heartbeat", time.time())
+            await service._verify_changes()
+            refresh.assert_called_once_with()
+            writer.set("external", 1)
+            refresh.side_effect = sqlite3.OperationalError("unexpected error")
+            with pytest.raises(sqlite3.OperationalError, match="unexpected error"):
+                await service._verify_changes()
+            refresh.side_effect = None
+            await service._verify_changes()
+            assert refresh.call_count == 3
+            service._next_verification = 0
+            await service._verify_changes()
+            assert refresh.call_count == 4
 
 
 def test_tracker_construction_does_not_commit_its_callers_transaction(tmp_path):

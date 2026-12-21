@@ -1,0 +1,242 @@
+"""Operator feedback never changes review conclusions or leaves the local dashboard."""
+
+import asyncio
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from opswatch import cli
+from opswatch.cloud_bridge import relay_snapshot
+from opswatch.config import Config
+from opswatch.dashboard import application, snapshot
+from opswatch.outcomes import outcomes, outcomes_text
+from opswatch.reviews import PullRequests
+from opswatch.storage import Store
+
+DAY = 86400
+NOW = 100 * DAY
+RATE = "/api/reviews/feedback"
+
+
+@pytest.fixture
+def config(tmp_path):
+    return Config(
+        data_dir=str(tmp_path),
+        repair={
+            "enabled": True,
+            "repositories": [{"id": "cart", "github": "owner/cart", "checks": [["true"]]}],
+        },
+        targets=[
+            {
+                "id": "cart",
+                "kind": "http",
+                "name": "Cart",
+                "url": "https://example.org",
+                "repair_repo": "cart",
+            }
+        ],
+    )
+
+
+def test_outcomes_cli_does_not_create_storage(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "local.yaml"
+    path.write_text("data_dir: missing\n")
+    monkeypatch.setattr(
+        sys, "argv", ["opswatch", "--config", str(path), "outcomes", "--days", "30", "--json"]
+    )
+    cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["days"] == 30
+    assert result["previous"]["through"] == result["current"]["from"]
+    assert result["current"]["reviews"]["median_ms"] is None
+    assert "unmeasured" in outcomes_text(result)
+    assert not (tmp_path / "missing").exists()
+
+
+def metrics(elapsed_ms, **changes):
+    data = {
+        "calls": 2,
+        "batches": 1,
+        "elapsed_ms": elapsed_ms,
+        "citation_retries": 0,
+        "citation_successes": 0,
+        "over_budget": 0,
+    }
+    return json.dumps({**data, **changes})
+
+
+def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute("CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT, created REAL, reviews TEXT)")
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,reviews) VALUES ('passed', ?, 'private contents')",
+            [(NOW - days * DAY,) for days in (0, 7, 14, -1)],
+        )
+        db.commit()
+        old = outcomes(config)
+        for period in (old["previous"], old["current"]):
+            assert period["reviews"]["finished"] == 1
+            assert period["reviews"]["measured"] == 0
+            assert period["reviews"]["p95_ms"] is None
+        db.execute("ALTER TABLE pr_reviews ADD COLUMN metrics TEXT")
+        db.execute("ALTER TABLE pr_reviews ADD COLUMN review_progress TEXT")
+        db.execute("ALTER TABLE pr_reviews ADD COLUMN comment_status TEXT")
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,metrics,review_progress,comment_status) VALUES(?,?,?,?,?)",
+            [
+                ("changes_requested", NOW, metrics(250), '{"masked_lines":1}', "failed"),
+                ("partial", NOW, metrics(500, calls=3, citation_retries=1, citation_successes=1), None, None),
+                ("blocked", NOW, metrics(5, over_budget=1, calls=0, batches=0), None, None),
+                ("reviewing", NOW, metrics(0), None, None),
+                ("interrupted", NOW, "not json", "{", None),
+                ("passed", NOW, metrics(True), None, None),
+                ("passed", NOW, metrics(-100), None, None),
+                ("passed", NOW, metrics(5, calls=2**63), None, None),
+                ("passed", NOW, metrics(5, citation_successes=1), None, None),
+            ],
+        )
+        for table, date, statuses in (
+            ("repository_scans", "updated", ["complete", "partial", "failed", "interrupted", "scanning"]),
+            ("repair_jobs", "created", ["merged", "closed", "pr_open"]),
+            ("review_fixes", "created", ["pushed", "blocked"]),
+        ):
+            db.execute(f"CREATE TABLE {table}(status TEXT,{date} REAL)")
+            db.executemany(f"INSERT INTO {table} VALUES (?, ?)", [(value, NOW) for value in statuses])
+    total = outcomes(config)
+    assert "private contents" not in json.dumps(total)
+    current = total["current"]
+    assert current["scans"] == {"complete": 1, "partial": 1, "stopped": 2}
+    assert current["repairs"] == {"merged": 1, "total": 3}
+    assert current["fixes"] == {"pushed": 1, "total": 2}
+    assert current["reviews"] == {
+        "total": 10,
+        "finished": 7,
+        "with_findings": 1,
+        "limited": 2,
+        "stopped": 2,
+        "failed_delivery": 1,
+        "measured": 3,
+        "calls": 5,
+        "batches": 2,
+        "citation_retries": 1,
+        "citation_successes": 1,
+        "over_budget": 1,
+        "timed": 2,
+        "median_ms": 375,
+        "p95_ms": 500,
+        "truncated": False,
+    }
+    monkeypatch.setattr("opswatch.outcomes._LIMIT", 1)
+    limited = outcomes(config)
+    assert limited["current"]["reviews"]["total"] == 1
+    assert not limited["previous"]["reviews"]["truncated"]
+    assert "latest 1 requests" in outcomes_text(limited)
+
+
+def seed(config, store):
+    queue = PullRequests(config, store)
+    queue.enqueue("cart", 4)
+    reports = [
+        {
+            "role": role,
+            "verdict": "changes_requested",
+            "summary": "Private observation",
+            "findings": [f"[{level}][Testing] cart.py:5 — Missing check", "cart.py:9 — [redacted]"],
+            "assessments": [{"id": "forged", "decision": "confirmed"}],
+        }
+        for role, level in (("bugs", "High"), ("quality", "Low"))
+    ]
+    with store.db as db:
+        db.execute(
+            "UPDATE pr_reviews SET status='changes_requested',head_sha=?,base_sha=?,reviews=?",
+            ("a" * 40, "b" * 40, json.dumps(reports)),
+        )
+    return queue
+
+
+@pytest.fixture
+async def client(config):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application(config)), base_url="http://localhost"
+    ) as client:
+        yield client
+
+
+async def local_reports(client):
+    data = (await client.get("/api/snapshot")).json()
+    assert data["local_outcomes"] is True
+    return data["pr_reviews"][0]["reviews"]
+
+
+async def authorize(client):
+    token = (await client.get("/api/csrf")).json()["token"]
+    client.headers.update({"X-OpsWatch-CSRF": token, "Origin": "http://localhost"})
+
+
+async def test_local_ratings_hide_from_relay_and_protect_verdict(config, client):
+    with closing(Store(config.data_dir)) as store:
+        seed(config, store)
+        before = tuple(store.db.execute("SELECT * FROM pr_reviews").fetchone())
+        bugs, quality = await local_reports(client)
+        first, second = bugs["assessments"]
+        assert first == quality["assessments"][0]
+        assert first["decision"] is None and len(first["id"]) == 64
+        assert second["id"] != quality["assessments"][1]["id"]
+        body = {"id": first["id"], "previous": None, "decision": "confirmed"}
+        assert (await client.post(RATE, json=body)).status_code == 403
+        await authorize(client)
+        unsafe = await client.post(RATE, headers={"Origin": "https://other.invalid"}, json=body)
+        assert unsafe.status_code == 403
+        for bad in ({"decision": "pass"}, {"previous": []}, {"id": "forged"}, {"extra": "ignored"}):
+            assert (await client.post(RATE, json={**body, **bad})).status_code == 400
+        assert (await client.post(RATE, content=" " * 257)).status_code == 413
+        assert (await client.get("/api/outcomes?days=365")).status_code == 400
+        assert (await client.post(RATE, json={**body, "id": "f" * 64})).status_code == 409
+        for _ in range(2):
+            assert (await client.post(RATE, json=body)).json() == {"decision": "confirmed"}
+        for report in await local_reports(client):
+            assert report["assessments"][0]["decision"] == "confirmed"
+        for public in (snapshot(config), relay_snapshot(config)):
+            assert "local_outcomes" not in public
+            assert "assessments" not in json.dumps(public)
+            assert first["id"] not in json.dumps(public)
+        current = (await client.get("/api/outcomes")).json()["current"]
+        assert current["ratings"] == {"confirmed": 1, "false_positive": 0}
+        assert "cart" not in json.dumps(current)
+        changed = {**body, "decision": "false_positive"}
+        assert (await client.post(RATE, json=changed)).status_code == 409
+        assert (await client.post(RATE, json={**changed, "previous": "confirmed"})).status_code == 200
+        assert outcomes(config)["current"]["ratings"] == {"confirmed": 0, "false_positive": 1}
+        clear = {**body, "previous": "false_positive", "decision": None}
+        assert (await client.post(RATE, json=clear)).status_code == 200
+        assert not store.db.execute("SELECT * FROM finding_feedback").fetchall()
+        assert tuple(store.db.execute("SELECT * FROM pr_reviews").fetchone()) == before
+
+
+async def test_racing_decisions_stale_revisions_and_retention(config, client):
+    with closing(Store(config.data_dir)) as store:
+        queue = seed(config, store)
+        await authorize(client)
+        item = (await local_reports(client))[0]["assessments"][0]
+        body = {"id": item["id"], "previous": None, "decision": "confirmed"}
+        responses = await asyncio.gather(
+            client.post(RATE, json=body),
+            client.post(RATE, json={**body, "decision": "false_positive"}),
+        )
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        with store.db as db:
+            db.execute("UPDATE finding_feedback SET updated=1")
+        store.prune(30)
+        assert not store.db.execute("SELECT * FROM finding_feedback").fetchall()
+        with store.db as db:
+            db.execute("UPDATE pr_reviews SET head_sha=?", ("d" * 40,))
+        assert (await client.post(RATE, json=body)).status_code == 409
+        current = (await local_reports(client))[0]["assessments"][0]
+        queue.enqueue("cart", 4)
+        assert (await client.post(RATE, json={**body, "id": current["id"]})).status_code == 409

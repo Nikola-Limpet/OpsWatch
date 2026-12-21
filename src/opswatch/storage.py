@@ -568,6 +568,8 @@ class Store:
     def prune(self, retention_days: int):
         cutoff = time.time() - retention_days * 86400
         with self.db:
+            if self.db.execute("PRAGMA table_info(finding_feedback)").fetchone():
+                self.db.execute("DELETE FROM finding_feedback WHERE updated<?", (cutoff,))
             self.db.execute("DELETE FROM events WHERE seen<?", (cutoff,))
             self.db.execute("DELETE FROM pending_security_alerts WHERE created<?", (cutoff,))
             self.db.execute(

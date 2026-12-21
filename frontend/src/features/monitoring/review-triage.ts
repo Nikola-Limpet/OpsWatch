@@ -1,4 +1,8 @@
-import type { CodeReview, PullRequestReview } from '../../types';
+import type {
+  CodeReview,
+  FindingAssessment,
+  PullRequestReview,
+} from '../../types';
 
 export const severities = ['High', 'Medium', 'Low', 'Unrated'];
 export const categories = [
@@ -30,6 +34,7 @@ export function parseFinding(raw: string) {
 }
 
 type RankedFinding = ReturnType<typeof parseFinding> & {
+  assessment?: FindingAssessment;
   roles: Set<CodeReview['role']>;
   originals: string[];
 };
@@ -40,17 +45,18 @@ export function rankedFindings(reviews: readonly CodeReview[] = []) {
   const items: RankedFinding[] = [];
   const seen = new Map<string, RankedFinding>();
   for (const review of reviews) {
-    for (const raw of review.findings) {
+    for (const [index, raw] of review.findings.entries()) {
       const parsed = parseFinding(raw);
       const previous = seen.get(parsed.detail);
       if (!previous) {
         const item = {
           ...parsed,
+          assessment: review.assessments?.[index],
           roles: new Set([review.role]),
           originals: [raw],
         };
         items.push(item);
-        if (!parsed.detail.includes('[redacted]'))
+        if (!/\[(?:redacted|omitted)\]/.test(parsed.detail))
           seen.set(parsed.detail, item);
         continue;
       }
@@ -96,6 +102,9 @@ export function filterReview(
   const reviews = job.reviews?.map((review) => ({
     ...review,
     findings: review.findings.filter((raw) => matches.has(raw)),
+    assessments: review.assessments?.filter((_, index) =>
+      matches.has(review.findings[index]),
+    ),
   }));
   const securityWarning =
     category === 'Security' &&

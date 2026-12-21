@@ -62,6 +62,9 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("number", type=int, help="Pull request number")
     review.add_argument("--repo", required=True, help="Configured repository ID")
     commands.add_parser("reviews", help="List recent PR reviews and findings")
+    outcomes = commands.add_parser("outcomes", help="Compare local review, repair and scan outcomes")
+    outcomes.add_argument("--days", type=int, choices=(7, 30), default=7)
+    outcomes.add_argument("--json", action="store_true", help="Print aggregate measurements as JSON")
     scan = commands.add_parser("scan-repo", help="Scan committed files and dependencies for security issues")
     source = scan.add_mutually_exclusive_group()
     source.add_argument(
@@ -516,6 +519,12 @@ def main():
     store = None
     try:
         config = load_config(args.config)
+        if args.command == "outcomes":
+            from .outcomes import outcomes, outcomes_text
+
+            report = outcomes(config, args.days)
+            print(json.dumps(report, indent=2) if args.json else outcomes_text(report))
+            return
         if args.command == "dashboard":
             import uvicorn
 

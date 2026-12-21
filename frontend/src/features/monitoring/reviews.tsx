@@ -18,6 +18,7 @@ import {
   type ReviewSetup,
 } from './pull-request-review';
 import { RepositorySecurity } from './repository-security';
+import { ReviewOutcomes } from './review-outcomes';
 import {
   reviewDeliveryFailures,
   reviewWork,
@@ -247,6 +248,7 @@ function PullRequests({
           options={filters}
         />
       </div>
+      {data.local_outcomes ? <ReviewOutcomes /> : null}
       <ReviewForm
         data={data}
         fresh={fresh}

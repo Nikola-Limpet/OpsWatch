@@ -93,7 +93,9 @@ def _public(row):
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": [{k: v for k, v in report.items() if k != "anchors"} for report in reports],
+            "reviews": [
+                {k: v for k, v in report.items() if k not in {"anchors", "assessments"}} for report in reports
+            ],
             "review_progress": progress,
             "coverage_limited": any(r.get("coverage_limited") for r in reports)
             or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),

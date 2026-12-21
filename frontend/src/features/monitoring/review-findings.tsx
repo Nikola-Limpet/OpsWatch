@@ -1,7 +1,11 @@
 import { Disclosure } from '@/components/disclosure';
+import { Button } from '@/components/ui/button';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Check } from 'lucide-react';
+import { request } from '../../api';
 import { Badge } from '../../components';
 import { keyed, severityTone } from '../../severity';
-import type { CodeReview } from '../../types';
+import type { CodeReview, FindingAssessment } from '../../types';
 import { ReviewSecurity } from './review-security';
 import { rankedFindings } from './review-triage';
 
@@ -17,10 +21,68 @@ const visibleOnly = {
 
 type RankedFinding = ReturnType<typeof rankedFindings>[number];
 
+function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
+  const client = useQueryClient();
+  const save = useMutation({
+    mutationFn: (next: FindingAssessment['decision']) =>
+      request('/api/reviews/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, previous: decision, decision: next }),
+      }),
+    retry: false,
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ['snapshot'] }),
+        client.invalidateQueries({ queryKey: ['outcomes'] }),
+      ]),
+  });
+  const choices = [
+    ['confirmed', 'Confirmed'],
+    ['false_positive', 'False positive'],
+  ] as const;
+  return (
+    <div
+      className="mt-3 flex flex-wrap items-center gap-1 text-xs text-muted-foreground"
+      role="group"
+      aria-label="Local rating"
+    >
+      <span className="mr-1">{save.isPending ? 'Saving…' : 'Local only'}</span>
+      {choices.map(([value, label]) => (
+        <Button
+          type="button"
+          key={value}
+          variant={decision === value ? 'secondary' : 'ghost'}
+          aria-pressed={decision === value}
+          disabled={save.isPending}
+          onClick={() => save.mutate(decision === value ? null : value)}
+        >
+          {decision === value ? <Check aria-hidden="true" /> : null}
+          {label}
+        </Button>
+      ))}
+      {save.error ? (
+        <p role="alert" className="callout warning">
+          {save.error.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function Finding({ finding }: { readonly finding: RankedFinding }) {
   const { raw, severity, category, detail, roles } = finding;
+  const rating = finding.assessment ? (
+    <LocalRating key={finding.assessment.id} {...finding.assessment} />
+  ) : null;
   // Older reports have no structure to lay out. Show exactly what was recorded.
-  if (severity === 'Unrated') return <li>{raw}</li>;
+  if (severity === 'Unrated')
+    return (
+      <li>
+        {raw}
+        {rating}
+      </li>
+    );
   const location =
     /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9]\d*)?) (?:— |(?=\[redacted\]))/.exec(
       detail,
@@ -55,6 +117,7 @@ function Finding({ finding }: { readonly finding: RankedFinding }) {
           </div>
         </dl>
       ) : null}
+      {rating}
     </li>
   );
 }

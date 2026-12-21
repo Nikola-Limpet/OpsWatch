@@ -68,7 +68,13 @@ export interface Investigation {
   service?: string;
 }
 type SecurityCheck = 'unaffected' | 'reviewed' | 'finding' | 'incomplete';
+export interface FindingAssessment {
+  id: string;
+  decision: 'confirmed' | 'false_positive' | null;
+}
+
 export interface CodeReview {
+  assessments?: FindingAssessment[];
   security?: Record<'access' | 'privacy' | 'delivery', SecurityCheck>;
   role: 'bugs' | 'quality';
   round: number;
@@ -209,6 +215,7 @@ export interface QuerySample extends Check {
   target?: string;
 }
 export interface Snapshot {
+  local_outcomes?: boolean;
   /** Null until a relay receives its first snapshot from the local monitor. */
   generated_at: number | null;
   timezone: string;

@@ -35,10 +35,12 @@ from .health import (
     recent_sample,
 )
 from .nightly_links import attach_threads
+from .outcomes import outcomes
 from .redact import sanitize
 from .repair_feedback import check_label
 from .repairs import Repairs, missing_failure_evidence, requires_local_review, reviewable_outcome
 from .repository_scans import RepositoryScans
+from .review_feedback import attach_assessments, save_assessment, valid_assessment
 from .review_fixes import REVIEW_REF, ReviewFixes, fix_snapshot
 from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
@@ -381,7 +383,7 @@ def _project_groups(config, services):
     return groups
 
 
-def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
+def snapshot(config: Config, *, include_nightly: bool = False, include_feedback: bool = False) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
     trends = {}
@@ -430,6 +432,8 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
             investigations = _recent_investigations(db, targets)
             if include_nightly:
                 attach_threads(db, repairs, review_data["pr_reviews"])
+            if include_feedback:
+                attach_assessments(db, review_data["pr_reviews"])
     else:
         review_data = review_snapshot(config, None)
     now = time.time()
@@ -526,11 +530,41 @@ def application(config: Config) -> FastAPI:
 
     async def state(request: Request):
         try:
-            return JSONResponse(snapshot(config, include_nightly=True))
+            data = snapshot(config, include_nightly=True, include_feedback=True)
+            return JSONResponse({**data, "local_outcomes": True})
         except sqlite3.Error:
             return JSONResponse(
                 {"error": "Monitor data is temporarily unavailable. Try refreshing."}, status_code=503
             )
+
+    async def outcome_report(request: Request):
+        days = request.query_params.get("days", "7")
+        if days not in {"7", "30"}:
+            return JSONResponse({"error": "Choose a 7 or 30 day window."}, status_code=400)
+        try:
+            return JSONResponse(await asyncio.to_thread(outcomes, config, int(days)))
+        except (OSError, sqlite3.Error):
+            return JSONResponse({"error": "Local outcomes are temporarily unavailable."}, status_code=503)
+
+    async def assess_finding(request: Request):
+        if not authorized(request):
+            return JSONResponse(
+                {"error": "Reload the local dashboard before rating a finding."}, status_code=403
+            )
+        try:
+            body = await read_json(request, 256)
+            if not valid_assessment(body):
+                return JSONResponse({"error": "Choose a valid finding and rating."}, status_code=400)
+            refresh_selection(config)
+            if not await asyncio.to_thread(save_assessment, config, body):
+                return JSONResponse(
+                    {"error": "This review or rating changed. Refresh before rating it."}, status_code=409
+                )
+            return JSONResponse({"decision": body["decision"]})
+        except RelayError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        except (sqlite3.Error, OSError, ValueError):
+            return JSONResponse({"error": "Could not save this rating locally."}, status_code=503)
 
     async def evidence(request: Request):
         refresh_selection(config)
@@ -727,6 +761,8 @@ def application(config: Config) -> FastAPI:
         ("/assets/{name:path}", asset, ["GET"]),
         ("/favicons/{target_id}", favicon, ["GET"]),
         ("/api/snapshot", state, ["GET"]),
+        ("/api/outcomes", outcome_report, ["GET"]),
+        ("/api/reviews/feedback", assess_finding, ["POST"]),
         ("/api/csrf", csrf, ["GET"]),
         ("/api/incidents/{ref}", evidence, ["GET"]),
         ("/api/incidents/{ref}/fix", start_fix, ["POST"]),

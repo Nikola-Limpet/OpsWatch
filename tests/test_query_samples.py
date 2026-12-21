@@ -252,10 +252,28 @@ async def test_clock_rollback_restarts_measurement_and_rejects_old_poll_results(
     assert db.incident()["occurrences"] == 2
 
 
-async def test_delayed_pre_reset_read_cannot_replace_an_empty_new_epoch(db, monkeypatch):
+async def test_rollback_during_inflight_poll_fences_late_failure(db):
+    target = db.config.targets[0]
+    last_sample = db.now
+    db.now += 100
+    old_start, old_clock = db.store.begin_query_poll("db")
+    # The clock is still ahead of the last successful sample.
+    await db.poll(seconds=-50, calls=5, mean=10)
+    assert last_sample < db.now < old_start
+    baseline = db.store.query_baseline("db")
+    window = db.store.get("pg_window:db")
+    assert baseline[2] == db.now
+    db.store.observe_query_poll(target, [], db.config, old_start, clock=old_clock)
+    assert db.store.query_baseline("db") == baseline
+    assert db.store.get("pg_window:db") == window
+    await db.poll(calls=5, mean=600)
+    assert db.query()["evidence"]["interval_calls"] == 5
+
+
+@pytest.mark.parametrize("newer_reset", ["2026-12-21T06:00:00Z", "2026-12-21T06:01:00Z"])
+async def test_delayed_populated_read_cannot_replace_empty_baseline(db, monkeypatch, newer_reset):
     target = db.config.targets[0]
     db.reset = "2026-12-21T06:00:00Z"
-    newer_reset = "2026-12-21T06:01:00Z"
     db.now += 30
     started = db.now
     save = db.store.save_query_baseline

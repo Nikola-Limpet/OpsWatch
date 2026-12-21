@@ -997,9 +997,9 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        # A missing row has no counters to compare. Only a newer reset
-        # proves that a reduced result set supersedes an overlapping read.
-        if overlap and epoch(reset) <= epoch(saved_reset) and previous.keys() - current.keys():
+        # A statement may have appeared or been evicted. Without a newer
+        # reset, neither snapshot proves which set of statements is current.
+        if overlap and epoch(reset) <= epoch(saved_reset) and previous.keys() != current.keys():
             return None
         return current, query_samples, low_volume
 

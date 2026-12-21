@@ -218,8 +218,10 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
             clock_key = f"pg_clock:{target}"
+            latest_start = f"pg_latest_start:{target}"
             clock = self.get(clock_key, 0)
             if now < max(
+                self.get(latest_start, 0),
                 self.get(f"pg_started:{target}", 0),
                 self.get(f"pg_sample:{target}", 0),
                 self.get(f"pg_window:{target}", {}).get("through", 0),
@@ -227,6 +229,9 @@ class Store:
                 self._interrupt_quiet(target, 0)
                 clock += 1
                 db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (clock_key, json.dumps(clock)))
+            # Record starts separately from accepted samples so a rollback
+            # during I/O invalidates the outstanding poll even if it fails.
+            db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (latest_start, json.dumps(now)))
             return now, clock
 
     def query_baseline(self, target: str):

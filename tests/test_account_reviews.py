@@ -740,3 +740,21 @@ async def test_scan_receipt_failure_rolls_back_heads_and_queue(account, monkeypa
         await scan(jobs)
     assert jobs.store.get("review_heads")[FIRST + "#10"][0] == OLD
     assert jobs.claim() is None
+
+
+async def test_withdrawn_manual_lookup_cannot_update_pr_state(account, monkeypatch):
+    jobs, _, _ = account
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+    job = jobs.claim()
+
+    async def withdraw(*args, **kwargs):
+        jobs.configure_automatic("off")
+        await enable_account(jobs, "owner", True)
+        return json.dumps({"url": PR, "state": "MERGED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", withdraw)
+    await jobs.execute(job)
+    row = jobs.db.execute("SELECT status,pr_state FROM pr_reviews").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["pr_state"] is None

@@ -70,7 +70,13 @@ function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
   );
 }
 
-function Finding({ finding }: { readonly finding: RankedFinding }) {
+function Finding({
+  finding,
+  expanded,
+}: {
+  readonly finding: RankedFinding;
+  readonly expanded: boolean;
+}) {
   const { raw, severity, category, detail, roles } = finding;
   const rating = finding.assessment ? (
     <LocalRating key={finding.assessment.id} {...finding.assessment} />
@@ -84,7 +90,7 @@ function Finding({ finding }: { readonly finding: RankedFinding }) {
       </li>
     );
   const location =
-    /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9]\d*)?) (?:— |(?=\[redacted\]))/.exec(
+    /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9][\d,–-]*)?) (?:— |(?=\[redacted\]))/.exec(
       detail,
     );
   const text = detail.slice(location?.[0].length ?? 0);
@@ -106,16 +112,18 @@ function Finding({ finding }: { readonly finding: RankedFinding }) {
       </div>
       <p className="finding-problem">{parts ? parts[1] : text}</p>
       {parts ? (
-        <dl className="finding-steps">
-          <div>
-            <dt>Fix</dt>
-            <dd>{parts[2]}</dd>
-          </div>
-          <div>
-            <dt>Verify</dt>
-            <dd>{parts[3]}</dd>
-          </div>
-        </dl>
+        <Disclosure label="Fix and verification" defaultOpen={expanded}>
+          <dl className="finding-steps">
+            <div>
+              <dt>Fix</dt>
+              <dd>{parts[2]}</dd>
+            </div>
+            <div>
+              <dt>Verify</dt>
+              <dd>{parts[3]}</dd>
+            </div>
+          </dl>
+        </Disclosure>
       ) : null}
       {rating}
     </li>
@@ -150,8 +158,8 @@ function Findings({
       ))}
       {items.length ? (
         <ul>
-          {items.map(({ key, item }) => (
-            <Finding key={key} finding={item} />
+          {items.map(({ key, item }, index) => (
+            <Finding key={key} finding={item} expanded={index === 0} />
           ))}
         </ul>
       ) : null}

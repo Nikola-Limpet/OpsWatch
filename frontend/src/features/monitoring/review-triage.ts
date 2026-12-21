@@ -17,6 +17,14 @@ export const categories = [
 export const noFilters = { severity: 'all', category: 'all', search: '' };
 
 export function parseFinding(raw: string) {
+  const legacy = /^(High|Medium|Low) — (.+?:\d[\d,–-]* — .+)$/.exec(raw);
+  if (legacy)
+    return {
+      raw,
+      severity: legacy[1],
+      category: 'Uncategorized',
+      detail: legacy[2],
+    };
   const tags = /^\[([A-Za-z]+)\]\[([A-Za-z]+)\]\s+/.exec(raw);
   if (
     !tags ||

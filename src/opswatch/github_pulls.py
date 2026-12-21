@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from time import time_ns
 from typing import Literal
 
 from pydantic import AliasPath, AwareDatetime, BaseModel, Field, ValidationError
@@ -57,7 +58,7 @@ def _parse_page(raw: str, repo: RepairRepository) -> _Page:
     return response.page
 
 
-async def open_pulls(repo: RepairRepository, since: float) -> list[tuple[float, int]]:
+async def open_pulls(repo: RepairRepository, since: float) -> list[tuple[float, int, int]]:
     """List ready PRs newest first, including PRs created exactly at the cutoff."""
     owner, name = repo.github.split("/")
     args = [
@@ -78,6 +79,7 @@ async def open_pulls(repo: RepairRepository, since: float) -> list[tuple[float, 
     found = {}
     after = []
     while True:
+        observed_ns = time_ns()
         raw = await run([*args, *after], env=env, timeout=30)
         page = _parse_page(raw, repo)
         for pull in page.nodes:
@@ -85,7 +87,7 @@ async def open_pulls(repo: RepairRepository, since: float) -> list[tuple[float, 
             if created < since:
                 return list(found.values())
             if not pull.draft:
-                found[pull.number] = (created, pull.number)
+                found[pull.number] = (created, pull.number, observed_ns)
         if not page.has_next:
             return list(found.values())
         if not page.nodes or not page.cursor or page.cursor in cursors:

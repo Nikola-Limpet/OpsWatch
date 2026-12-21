@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import time_ns
 from typing import Literal
 
 from pydantic import AliasPath, AwareDatetime, BaseModel, Field, ValidationError
@@ -55,9 +56,11 @@ class Pull:
     draft: bool
     head: str
     base: str
+    observed_ns: int = field(default=0, compare=False)
 
 
 class _Head(BaseModel):
+    observed_ns: int = 0
     number: int = Field(ge=1, le=999_999_999)
     created: AwareDatetime = Field(alias="createdAt")
     draft: bool = Field(alias="isDraft")
@@ -95,6 +98,7 @@ async def _query(query, login, **variables):
     for key, value in variables.items():
         args.extend(["-f", f"{key}={value}"])
     try:
+        observed_ns = time_ns()
         raw = await run(args, env=_github_environment(repair_environment()), timeout=30)
         response = _Response.model_validate_json(raw, strict=True)
     except (ValidationError, OSError, RuntimeError):
@@ -102,6 +106,11 @@ async def _query(query, login, **variables):
         raise ValueError("Could not read GitHub account inventory") from None
     if response.errors or (login is not None and response.login.casefold() != login.casefold()):
         raise ValueError("Could not verify GitHub account inventory")
+    repos = response.repos.nodes if response.repos else []
+    for repo in [*repos, response.repo]:
+        if repo:
+            for head in repo.pulls.nodes:
+                head.observed_ns = observed_ns
     return response
 
 
@@ -134,7 +143,9 @@ async def _pulls(repo, login):
     heads = await _collect(repo.pulls, more)
     if len({pr.number for pr in heads}) != len(heads):
         raise ValueError("Duplicate GitHub pull request in inventory")
-    return [Pull(pr.number, pr.created.timestamp(), pr.draft, pr.head, pr.base) for pr in heads]
+    return [
+        Pull(pr.number, pr.created.timestamp(), pr.draft, pr.head, pr.base, pr.observed_ns) for pr in heads
+    ]
 
 
 async def inventory(expected_login: str | None = None) -> tuple[str, dict[str, list[Pull]]]:

@@ -136,7 +136,9 @@ export function fixInProgress(job: PullRequestReview) {
 
 export function reviewInProgress(job: PullRequestReview) {
   return (
-    workActive(job) || job.comment_status === 'pending' || fixInProgress(job)
+    workActive(job) ||
+    (!job.pr_state && job.comment_status === 'pending') ||
+    fixInProgress(job)
   );
 }
 
@@ -152,7 +154,10 @@ export function scanWork(data: Snapshot) {
       latest.set(job.repository, job);
   }
   return [...latest.values()].filter(
-    (job) => job.status !== 'complete' || job.by_severity?.critical || job.by_severity?.high,
+    (job) =>
+      job.status !== 'complete' ||
+      job.by_severity?.critical ||
+      job.by_severity?.high,
   );
 }
 
@@ -179,6 +184,14 @@ function withCoverage(job: PullRequestReview): PullRequestReview {
   };
 }
 
+function reviewSettlement(job: PullRequestReview, linked?: Repair): PullRequestReview['pr_state'] {
+  if (linked?.status === 'merged') return 'merged';
+  if (job.pr_state) return job.pr_state;
+  if (linked?.status !== 'closed') return null;
+  // A repair can still say closed after GitHub confirms a reopen.
+  return (job.open_observed_at ?? 0) > linked.updated ? null : 'closed';
+}
+
 export function reviewWork(data: Snapshot) {
   const reviews = (data.pr_reviews ?? []).map(withCoverage);
   const linkedRepairs = linkedPullRequests(data);
@@ -194,11 +207,12 @@ export function reviewWork(data: Snapshot) {
     const linked = key ? linkedRepairs.get(key) : undefined;
     // A retained delivery can outlive the newer verdict in a limited snapshot.
     const current = !!key && latest.get(key) === job;
-    // A newer verdict supersedes findings, but each GitHub delivery has
-    // its own lifecycle, even after the PR is closed or merged.
-    const open = current && (!linked || linked.status === 'pr_open');
-    const pending = job.comment_status === 'pending';
-    const failed = job.comment_status === 'failed';
+    // A newer verdict supersedes findings. Delivery stays independent until
+    // the review worker confirms the PR has closed or merged.
+    const settled = reviewSettlement(job, linked);
+    const open = current && !settled;
+    const pending = !job.pr_state && job.comment_status === 'pending';
+    const failed = !job.pr_state && job.comment_status === 'failed';
     const needsReview = [
       'partial',
       'changes_requested',
@@ -208,8 +222,9 @@ export function reviewWork(data: Snapshot) {
     return {
       job,
       current,
+      settled: workActive(job) ? null : settled,
       linked,
-      active: pending || fixInProgress(job) || (open && workActive(job)),
+      active: pending || fixInProgress(job) || (current && workActive(job)),
       attention: failed || (open && needsReview),
       deliveryOnly: (pending || failed) && (!open || job.status === 'passed'),
     };
@@ -220,8 +235,9 @@ export function reviewWork(data: Snapshot) {
 // one item to the queue, even when that review also has findings.
 export function reviewDeliveryFailures(data: Snapshot) {
   const visible =
-    data.pr_reviews?.filter((job) => job.comment_status === 'failed').length ??
-    0;
+    data.pr_reviews?.filter(
+      (job) => !job.pr_state && job.comment_status === 'failed',
+    ).length ?? 0;
   const total = data.review_failed_deliveries ?? visible;
   const omitted = Math.max(0, total - visible);
   const notice = omitted

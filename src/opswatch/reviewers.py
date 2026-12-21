@@ -12,7 +12,7 @@ from typing import ClassVar
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from .codex_runtime import check_codex_access, codex_environment
-from .nightly_reviews import DESKTOP_WARNING, NightlyReviews
+from .nightly_reviews import DESKTOP_WARNING, NightlyReviews, ReviewRejected
 from .redact import sanitize
 from .review_metrics import ReviewMetrics
 from .review_report import (
@@ -212,6 +212,16 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
         return record
     except ValidationError as exc:
         return _blocked(role, _invalid_response(exc), execution_failed=True)
+    except ReviewRejected:
+        return {
+            "verdict": "blocked",
+            "summary": (
+                f"The provider rejected the {role} review. No report was accepted or retried. "
+                "Open the Nightly thread for details."
+            ),
+            "findings": [],
+            "execution_failed": True,
+        }
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
         if isinstance(runner, NightlyReviews):

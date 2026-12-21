@@ -196,7 +196,7 @@ function PullRequests({
   const hiddenResults =
     !filtering && omitted > 0 && ['all', 'attention'].includes(filter);
   const jobs = reviews
-    .filter(({ job, active, attention, current }) => {
+    .filter(({ job, active, attention, current, settled }) => {
       switch (filter) {
         case 'active':
           return active;
@@ -205,7 +205,7 @@ function PullRequests({
         case 'passed':
           return job.status === 'passed';
         case 'history':
-          return !current;
+          return !!settled || !current;
         default:
           return true;
       }
@@ -221,7 +221,7 @@ function PullRequests({
       (a, b) =>
         Number(b.active) - Number(a.active) ||
         Number(b.attention) - Number(a.attention) ||
-        Number(b.current) - Number(a.current) ||
+        Number(!!a.settled || !a.current) - Number(!!b.settled || !b.current) ||
         b.job.updated - a.job.updated,
     );
   return (
@@ -304,12 +304,14 @@ function PullRequests({
           </>
         ) : null}
       </div>
-      {jobs.map(({ job, current, linked, deliveryOnly }) => (
+      {jobs.map(({ job, current, settled, linked, deliveryOnly }) => (
         <PullRequestReviewRow
           key={job.id}
           data={data}
           job={job}
           current={current}
+          settled={settled}
+          history={filter === 'history' || filtering}
           deliveryOnly={
             deliveryOnly && (filter === 'active' || filter === 'attention')
           }

@@ -117,14 +117,18 @@ async def test_rapid_review_completion_records_verified_thread_even_without_disc
         runner = nightly_reviews.review_runner(
             None, "owner/cart PR #1 · PR-0001", ThreadLinks(store, "PR-0001")
         )
+        (tmp_path / "schema.json").write_text("{}")
         cli = AsyncMock(
             side_effect=[
                 "v1-nightly",
                 "[]",
+                json.dumps({"threadId": ROW["threadId"], "status": "completed", "runId": "run-1"}),
                 json.dumps(
-                    {"threadId": ROW["threadId"], "status": "completed", "output": {"verdict": "pass"}}
+                    {
+                        "thread": {**ROW, "status": "completed", "latestRunId": "run-1"},
+                        "messages": [{"role": "assistant", "runId": "run-1", "text": '{"verdict":"pass"}'}],
+                    }
                 ),
-                json.dumps({"thread": {**ROW, "status": "completed"}}),
             ]
         )
         monkeypatch.setattr(nightly_reviews, "run", cli)

@@ -22,10 +22,10 @@ async def scan(requests: PullRequests):
     if since is None:
         return
     if scope := requests.store.get(ACCOUNT):
-        await scan_account(requests, scope, since)
-        return
+        return await scan_account(requests, scope, since)
     checked = failed = 0
     candidates = []
+    open_keys = {}
     for repo in requests.destinations():
         if requests.store.get(AUTO_SINCE) != since:
             return
@@ -37,15 +37,16 @@ async def scan(requests: PullRequests):
             failed += 1
             continue
         checked += 1
+        open_keys.update({(repo.github.casefold(), number): observed_ns for _, number, observed_ns in pulls})
         seen = requests.reviewed_numbers(repo.github)
-        candidates.extend((created, repo.id, number) for created, number in pulls if number not in seen)
+        candidates.extend((created, repo.id, number) for created, number, _ in pulls if number not in seen)
 
     # Never move the cutoff on a scan. Open drafts, missed polls and budget
     # overflow remain discoverable, even after restarting the worker.
-    await retry_write(_save_scan, requests, candidates, since, checked, failed)
+    return await retry_write(_save_scan, requests, candidates, since, checked, failed, open_keys)
 
 
-def _save_scan(requests, candidates, since, checked, failed):
+def _save_scan(requests, candidates, since, checked, failed, open_keys):
     with requests.db as db:
         db.execute(BEGIN_IMMEDIATE)
         if requests.store.get(AUTO_SINCE) != since or requests.store.get(ACCOUNT):
@@ -63,6 +64,7 @@ def _save_scan(requests, candidates, since, checked, failed):
                 "limit_reached": limited,
             },
         )
+        return open_keys
 
 
 def _queue_oldest(requests, candidates, since):
@@ -83,10 +85,13 @@ async def _watch(requests: PullRequests):
     """Keep network waits out of the worker heartbeat and repair cancellation loop."""
     while True:
         try:
-            if requests.store.get(AUTO_SINCE) is None:
+            since = requests.store.get(AUTO_SINCE)
+            if since is None:
                 await asyncio.sleep(5)
                 continue
-            await scan(requests)
+            open_keys = await scan(requests)
+            if open_keys is not None:
+                await requests.refresh_states(open_keys, since)
         except (sqlite3.Error, ValueError, LookupError, AttributeError, TypeError, RecursionError) as exc:
             log.warning("Automatic PR scan postponed (%s)", type(exc).__name__)
         await asyncio.sleep(SCAN_INTERVAL)

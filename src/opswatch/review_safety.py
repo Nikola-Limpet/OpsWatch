@@ -324,18 +324,20 @@ def _closed_source_line(content, *, python, js):
     return isinstance(statement, (ast.Assign, ast.Expr, ast.Return))
 
 
-_ENV_CONTEXT = re.compile(
+_JS_ENV_CONTEXT = re.compile(
     r" [ \t]*const[ \t]+[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*process\.env\.[A-Z_][A-Z0-9_]*"
     r"""(?:[ \t]*(?:\|\||\?\?)[ \t]*(?:""|''))?;[ \t]*\n?"""
 )
+_DSN_ENV = r"[A-Za-z_][A-Za-z0-9_]*\.dsn_env"
+_PY_ENV_CONTEXT = re.compile(rf" [ \t]*(?:if[ \t]+{_DSN_ENV}:|dsn[ \t]*=[ \t]*secret\({_DSN_ENV}\))[ \t]*\n?")
 
 
-def _env_context(line, clean, redact_diff):
-    # Only unchanged, complete declarations without a value. Keep independent
+def _env_context(line, clean, pattern, redact_diff):
+    # Only unchanged references without a literal value. Keep independent
     # redactions, including configured secrets and whole-file matches, in force.
     return (
         len(line) <= 512
-        and _ENV_CONTEXT.fullmatch(line)
+        and pattern.fullmatch(line)
         and redact_diff(line, fields=False) == line
         and redact_diff(line) == clean
     )
@@ -352,10 +354,11 @@ def _safe_file(block, redact_diff):
         return "", 0
     lines = StringIO()
     yaml_file = _YAML.search(block.partition("\n")[0])
+    python_file = all(path.endswith((".py", ".pyi")) for path in paths)
     js_file = all(
         path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
     )
-    python_file = all(path.endswith((".py", ".pyi")) for path in paths)
+    context = _PY_ENV_CONTEXT if python_file else _JS_ENV_CONTEXT if js_file else None
     reference = _REFERENCE if python_file else _JS_REFERENCE if js_file else None
     hidden = 0
     pending_literal = set()
@@ -367,7 +370,7 @@ def _safe_file(block, redact_diff):
             # verified comparison ending in a colon. Screen the following line again.
             clean = redact_diff(line)
         previous_reference = False
-        if js_file and _env_context(line, clean, redact_diff):
+        if context and _env_context(line, clean, context, redact_diff):
             lines.write(line)
             continue
         content = line.removesuffix("\n")

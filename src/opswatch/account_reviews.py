@@ -206,13 +206,14 @@ def _reserve(requests, candidates, since, scope):
 async def scan_account(requests, scope, since):
     now = time.time()
     try:
+        observed_ns = time.time_ns()
         _, repos = await inventory(scope["account"])
     except ValueError:
         repos = None
-    await retry_write(_save_scan, requests, scope, since, now, repos)
+    return await retry_write(_save_scan, requests, scope, since, now, repos, observed_ns)
 
 
-def _save_scan(requests, scope, since, now, repos):
+def _save_scan(requests, scope, since, now, repos, observed_ns):
     with requests.db as db:
         db.execute(BEGIN_IMMEDIATE)
         if requests.store.get(AUTO_SINCE) != since or requests.store.get(ACCOUNT) != scope:
@@ -238,3 +239,10 @@ def _save_scan(requests, scope, since, now, repos):
                 "finished_at": time.time(),
             },
         )
+        if repos is None:
+            return
+        return {
+            (name.casefold(), pull.number): pull.observed_ns or observed_ns
+            for name, pulls in repos.items()
+            for pull in pulls
+        }

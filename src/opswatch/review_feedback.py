@@ -85,7 +85,7 @@ def save_assessment(config, body):
     if not valid_assessment(body):
         raise ValueError("Invalid assessment")
     database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
-    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as db, db:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0.1)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         # Validate the finding, active revision and current repository scope under the same write lock.

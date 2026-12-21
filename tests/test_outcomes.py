@@ -253,6 +253,30 @@ async def test_local_ratings_hide_from_relay_and_protect_verdict(config, client)
         assert tuple(store.db.execute("SELECT * FROM pr_reviews").fetchone()) == before
 
 
+async def test_rating_rechecks_under_lock_after_a_transient_writer(
+    config, client, monkeypatch, transient_writer
+):
+    from opswatch import dashboard
+
+    with closing(Store(config.data_dir)) as store:
+        seed(config, store)
+        await authorize(client)
+        item = (await local_reports(client))[0]["assessments"][0]
+        body = {"id": item["id"], "previous": None, "decision": "confirmed"}
+        attempts = []
+        save = dashboard.save_assessment
+
+        def attempt(*args):
+            attempts.append(True)
+            return save(*args)
+
+        monkeypatch.setattr(dashboard, "save_assessment", attempt)
+        transient_writer(store)
+        assert (await client.post(RATE, json=body)).status_code == 200
+        assert 1 < len(attempts) <= 6
+        assert store.db.execute("SELECT count(*) FROM finding_feedback").fetchone()[0] == 1
+
+
 async def test_racing_decisions_stale_revisions_and_retention(config, client):
     with closing(Store(config.data_dir)) as store:
         queue = seed(config, store)

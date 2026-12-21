@@ -17,11 +17,15 @@ QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
 
 
-async def retry_write(operation, /, *args, **kwargs):
-    """Retry only a rolled-back SQLite transaction, never agent, GitHub or scanner work."""
+async def retry_write(operation, /, *args, max_attempts=None, threaded=False, **kwargs):
+    """Retry only rolled-back SQLite transactions. Offload only operations opening their own connection."""
     delay = 0.05
+    attempts = 0
     while True:
+        attempts += 1
         try:
+            if threaded:
+                return await asyncio.to_thread(operation, *args, **kwargs)
             return operation(*args, **kwargs)
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
@@ -29,6 +33,8 @@ async def retry_write(operation, /, *args, **kwargs):
             if asyncio.current_task().cancelling():
                 # The next worker recovers jobs that could not be settled at shutdown.
                 raise asyncio.CancelledError from None
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
         await asyncio.sleep(delay)
         delay = min(delay * 2, 1)
 
@@ -67,6 +73,34 @@ class Store:
                 title TEXT, evidence TEXT, checked REAL,
                 PRIMARY KEY(target, key)
             );
+            CREATE TABLE IF NOT EXISTS repair_verifications (
+                repair_id TEXT PRIMARY KEY,
+                incident_ref TEXT NOT NULL,
+                target TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                condition_key TEXT NOT NULL,
+                incident_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated REAL NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS repair_verifications_condition
+                ON repair_verifications(target, condition_key, updated DESC);
+            CREATE TABLE IF NOT EXISTS known_working_revisions (
+                id INTEGER PRIMARY KEY,
+                target TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                deployment_id TEXT NOT NULL,
+                commit_sha TEXT,
+                repository TEXT,
+                source TEXT NOT NULL,
+                repair_ref TEXT,
+                incident_ref TEXT,
+                observed_at REAL NOT NULL,
+                UNIQUE(target, environment, deployment_id)
+            );
+            CREATE INDEX IF NOT EXISTS known_working_lookup
+                ON known_working_revisions(target, environment, observed_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS query_history (
                 bucket INTEGER, target TEXT, key TEXT, calls INTEGER, total_ms REAL,
                 PRIMARY KEY(bucket, target, key)

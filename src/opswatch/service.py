@@ -17,7 +17,7 @@ from .health import MONITOR_TIMEOUT, recent
 from .redact import redact_text
 from .security import Security
 from .selection import refresh_selection
-from .storage import QUIET_KINDS, QUIET_SECONDS, Store
+from .storage import QUIET_KINDS, QUIET_SECONDS, Store, retry_write
 from .telegram import Telegram
 from .types import Observation
 
@@ -116,13 +116,26 @@ class Service:
             if not self._observe_items(target, items):
                 return
             self._confirm_quiet(target, items, poll_started)
-            from .verification import VerificationTracker
-
-            VerificationTracker(self.config, self.store).reconcile(target_id=target.id)
+            # Collection and observation have committed. Contention during verification must
+            # never cause another provider call, even if the monitor stops during a retry.
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
+            await retry_write(self._verify, target.id, max_attempts=6)
         if self.telegram and not self.daemon:
             async with self.delivery_lock:
                 await self.telegram.deliver()
+
+    def _verify(self, target_id: str | None = None):
+        from .verification import VerificationTracker
+
+        # The monitor's connection belongs to the event loop. Return it before sleeping so
+        # other collectors can progress and cancellation never changes their lock timeout.
+        db = self.store.db
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute("PRAGMA busy_timeout=0")
+            VerificationTracker(self.config, self.store).reconcile(target_id=target_id)
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
 
     def _record_item(self, item: Observation, *, allow_diagnosis: bool = True):
         diagnose = allow_diagnosis and self.config.agent.auto_diagnose and self.telegram is not None
@@ -364,9 +377,7 @@ class Service:
                         self.store.set("monitor_restart_required", needs_restart)
                     # A one-shot check also collects observations but cannot establish loop liveness.
                     self.store.set("heartbeat", time.time())
-                    from .verification import VerificationTracker
-
-                    VerificationTracker(self.config, self.store).reconcile()
+                    await retry_write(self._verify, max_attempts=6)
                     await self.external_heartbeat()
                     if self.store.get("last_prune", 0) < time.time() - 3600:
                         self.store.prune(self.config.retention_days)

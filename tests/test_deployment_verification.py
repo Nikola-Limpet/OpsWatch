@@ -889,6 +889,64 @@ def test_recurring_application_error_pauses_automatic_repairs_while_allowing_man
     store.close()
 
 
+async def test_target_poll_retries_only_verification_and_never_initializes_schema(
+    tmp_path, monkeypatch, transient_writer
+):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    _create_merged_repair(cfg, store, now=now - 120)
+    store.set("heartbeat", now)
+    _observe_probes_and_coverage(store, cfg, now)
+    _observe_deployment(
+        store, cfg, deployment_id="candidate", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+    )
+    # Scope must be applied in SQL, before decoding unrelated JSON.
+    with store.db as db:
+        db.execute("INSERT INTO checks(target,key,evidence) VALUES('other','http','malformed')")
+        db.execute("INSERT INTO state VALUES('log-poll:other:http-logs','malformed')")
+    calls, statements = [], []
+
+    async def collect(target):
+        calls.append(target.id)
+        return [], []
+
+    async with httpx.AsyncClient() as client:
+        service = Service(cfg, store, client)
+        monkeypatch.setattr(service.collector, "collect", collect)
+        original = service._confirm_quiet
+
+        def contend(*args):
+            original(*args)
+            transient_writer(store)
+
+        monkeypatch.setattr(service, "_confirm_quiet", contend)
+        store.db.set_trace_callback(statements.append)
+        await service.cycle()
+        await service.cycle()
+        assert calls == ["web"]
+        assert service.next_check["web"] > time.monotonic()
+    assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 75
+    assert not any("CREATE " in sql.upper() for sql in statements)
+    reads = [sql for sql in statements if sql.startswith("SELECT * FROM checks")]
+    assert len(reads) > 1 and all("WHERE target='web'" in sql for sql in reads)
+    tracker = VerificationTracker(cfg, store)
+    assert tracker.get("RF-0001")["status"] == "verified"
+    assert tracker.reconcile(target_id="removed") == []
+    assert not store.db.in_transaction
+    store.close()
+
+
+def test_tracker_construction_does_not_commit_its_callers_transaction(tmp_path):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    store.db.execute("INSERT INTO state VALUES('temporary', '1')")
+    assert VerificationTracker(cfg, store).list() == []
+    store.db.rollback()
+    assert store.get("temporary") is None
+    store.close()
+
+
 async def test_service_check_target_reconciles_verification_end_to_end(tmp_path, monkeypatch):
     """Running a monitor cycle updates deployment verification automatically."""
     cfg = _config(tmp_path, kind="railway", logs=True)

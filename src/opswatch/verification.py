@@ -1616,40 +1616,6 @@ class VerificationTracker:
 
     def __init__(self, config: Config, store: Store):
         self.config, self.store = config, store
-        self._ensure_tables()
-
-    def _ensure_tables(self):
-        with self.store.db:
-            self.store.db.executescript("""
-                CREATE TABLE IF NOT EXISTS repair_verifications (
-                    repair_id TEXT PRIMARY KEY,
-                    incident_ref TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    environment TEXT NOT NULL,
-                    condition_key TEXT NOT NULL,
-                    incident_kind TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    updated REAL NOT NULL,
-                    payload TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS repair_verifications_condition
-                    ON repair_verifications(target, condition_key, updated DESC);
-                CREATE TABLE IF NOT EXISTS known_working_revisions (
-                    id INTEGER PRIMARY KEY,
-                    target TEXT NOT NULL,
-                    environment TEXT NOT NULL,
-                    deployment_id TEXT NOT NULL,
-                    commit_sha TEXT,
-                    repository TEXT,
-                    source TEXT NOT NULL,
-                    repair_ref TEXT,
-                    incident_ref TEXT,
-                    observed_at REAL NOT NULL,
-                    UNIQUE(target, environment, deployment_id)
-                );
-                CREATE INDEX IF NOT EXISTS known_working_lookup
-                    ON known_working_revisions(target, environment, observed_at DESC, id DESC);
-            """)
 
     def get(self, repair_id: str) -> dict | None:
         row = self.store.db.execute(
@@ -1839,20 +1805,38 @@ class VerificationTracker:
         """Update working revisions, merged repair verifications, and one-time recurrence alerts."""
         now = time.time() if now is None else now
         targets = {t.id: t for t in self.config.targets if t.enabled}
-        scope = [targets[target_id]] if target_id and target_id in targets else list(targets.values())
+        scope = [t for t in targets.values() if target_id is None or t.id == target_id]
+        if not scope:
+            return []
+        scope_ids = {t.id for t in scope}
+        state_keys = ["heartbeat"]
+        for target in scope:
+            state_keys.extend(
+                (
+                    f"log-poll:{target.id}:runtime-logs",
+                    f"log-poll:{target.id}:http-logs",
+                    f"deploy-first-seen:{target.id}:{target_environment_id(target)}",
+                )
+            )
+        if target_id is None:
+            predicate, params = "target IN (SELECT value FROM json_each(?))", (json.dumps(sorted(scope_ids)),)
+        else:
+            predicate, params = "target=?", (target_id,)
         updated_records = []
 
         with self.store.db as db:
-            db.execute("BEGIN IMMEDIATE")
+            # A deferred transaction keeps all observations consistent without reserving
+            # the writer during reads. A concurrent WAL change retries the entire snapshot.
+            db.execute("BEGIN")
             state = {
                 row["name"]: json.loads(row["value"])
                 for row in db.execute(
-                    "SELECT name, value FROM state WHERE name='heartbeat' "
-                    "OR name LIKE 'log-poll:%' OR name LIKE 'deploy-first-seen:%'"
+                    "SELECT name, value FROM state WHERE name IN (SELECT value FROM json_each(?))",
+                    (json.dumps(state_keys),),
                 )
             }
             checks_by_target: dict[str, dict[str, dict]] = {}
-            for row in db.execute("SELECT * FROM checks"):
+            for row in db.execute(f"SELECT * FROM checks WHERE {predicate}", params):
                 item = dict(row)
                 item["evidence"] = json.loads(item["evidence"])
                 checks_by_target.setdefault(item["target"], {})[item["key"]] = item
@@ -1860,7 +1844,8 @@ class VerificationTracker:
             open_counts: dict[str, int] = {}
             for row in db.execute(
                 "SELECT target, count(*) AS total FROM incidents "
-                "WHERE status='open' AND kind!='monitoring' GROUP BY target"
+                f"WHERE {predicate} AND status='open' AND kind!='monitoring' GROUP BY target",
+                params,
             ):
                 open_counts[row["target"]] = row["total"]
 
@@ -1915,11 +1900,7 @@ class VerificationTracker:
         ).fetchone():
             return updated_records
 
-        scope_ids = {t.id for t in scope}
-        if not scope_ids:
-            return updated_records
-
-        if target_id:
+        if target_id is not None:
             rows = self.store.db.execute(
                 "SELECT * FROM repair_jobs WHERE status='merged' "
                 "AND json_extract(payload,'$.evidence.target')=? ORDER BY id ASC",

@@ -45,7 +45,7 @@ from .review_feedback import attach_assessments, save_assessment, valid_assessme
 from .review_fixes import REVIEW_REF, ReviewFixes, fix_snapshot
 from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
-from .storage import Store
+from .storage import Store, retry_write
 from .studio_api import read_studio_action
 from .verification import load_read_only_timelines, valid_sha
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
@@ -579,7 +579,7 @@ def application(config: Config) -> FastAPI:
             if not valid_assessment(body):
                 return JSONResponse({"error": "Choose a valid finding and rating."}, status_code=400)
             refresh_selection(config)
-            if not await asyncio.to_thread(save_assessment, config, body):
+            if not await retry_write(save_assessment, config, body, max_attempts=6, threaded=True):
                 return JSONResponse(
                     {"error": "This review or rating changed. Refresh before rating it."}, status_code=409
                 )

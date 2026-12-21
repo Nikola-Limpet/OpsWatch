@@ -883,6 +883,21 @@ class Collector:
                         )
                     )
                     return observations, []
+        sampled_at = time.time()
+        if sampled_at < poll_started:
+            # Handle rollback before comparing against the previous sample. The
+            # wall clock might catch up again before the next poll starts.
+            self.store.invalidate_query_clock(target.id, clock, sampled_at)
+            observations.append(
+                Observation(
+                    target.id,
+                    "query-statistics",
+                    "monitoring",
+                    None,
+                    "Clock moved backward during collection. Waiting for a new baseline.",
+                )
+            )
+            return observations, []
         reset = str(reset)
         complete = all(row["queryid"] is not None and row["query"] for row in rows)
         observations.append(
@@ -895,7 +910,6 @@ class Collector:
                 {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
             )
         )
-        sampled_at = time.time()
         # Retry only local arithmetic, never the database query. If another
         # writer wins again, its baseline remains available to the next poll.
         for _ in range(2):

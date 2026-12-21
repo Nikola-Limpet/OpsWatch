@@ -282,6 +282,32 @@ async def test_global_reset_during_read_rejects_larger_counters_without_statemen
     assert db.store.get("pg_started:db") < db.now
 
 
+@pytest.mark.parametrize("rewind", [10, 600])
+async def test_rollback_during_collection_breaks_recovery_even_if_clock_catches_up(db, monkeypatch, rewind):
+    await db.poll(calls=5, mean=10)
+    assert db.query()["successes"] == 1
+    fetch = db.fetchall
+    clock = db.store.get("pg_clock:db", 0)
+
+    async def rewind_during_read():
+        db.now -= rewind
+        return await fetch()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "fetchall", rewind_during_read)
+        await db.poll(calls=5, mean=10)
+    assert db.store.get("pg:db") is None
+    assert db.store.get("pg_clock:db") > clock
+    assert db.query()["successes"] == 0
+    db.now += rewind
+    await db.poll(calls=5, mean=10)
+    assert db.store.get("pg:db")
+    assert db.query()["successes"] == 0
+    assert db.incident()["status"] == "open"
+    await db.poll(calls=5, mean=10)
+    assert db.query()["successes"] == 1
+
+
 async def test_clock_rollback_restarts_measurement_and_rejects_old_poll_results(db):
     target = db.config.targets[0]
     old_start, old_clock = db.store.begin_query_poll("db")

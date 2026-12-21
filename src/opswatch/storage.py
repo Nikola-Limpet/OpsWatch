@@ -240,6 +240,21 @@ class Store:
             db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (latest_start, json.dumps(now)))
             return now, clock
 
+    def invalidate_query_clock(self, target: str, clock: int, sampled_at: float):
+        """Retire in-flight polls from the old clock before another sample can use their counters."""
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            if clock != self.get(f"pg_clock:{target}", 0):
+                return
+            self._interrupt_quiet(target, 0)
+            db.executemany(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                [
+                    (f"pg_clock:{target}", json.dumps(clock + 1)),
+                    (f"pg_latest_start:{target}", json.dumps(sampled_at)),
+                ],
+            )
+
     def query_baseline(self, target: str):
         # One SQLite snapshot keeps counters, sample time and poll generation together.
         counters, sampled, generation = f"pg:{target}", f"pg_sample:{target}", f"pg_started:{target}"
@@ -272,9 +287,12 @@ class Store:
         clock: int = 0,
     ) -> bool | None:
         """True accepts deltas, False discards them, None requests recalculation."""
+        if sampled_at < started:
+            self.invalidate_query_clock(target, clock, sampled_at)
+            return False
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
-            if clock != self.get(f"pg_clock:{target}", 0) or sampled_at < started:
+            if clock != self.get(f"pg_clock:{target}", 0):
                 return False
             previous_start = self.get(f"pg_started:{target}", 0)
             if started <= previous_start or started <= self.get(f"pg_window:{target}", {}).get("through", 0):

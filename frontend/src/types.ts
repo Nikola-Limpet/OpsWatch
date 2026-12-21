@@ -67,7 +67,9 @@ export interface Investigation {
   title?: string;
   service?: string;
 }
+type SecurityCheck = 'unaffected' | 'reviewed' | 'finding' | 'incomplete';
 export interface CodeReview {
+  security?: Record<'access' | 'privacy' | 'delivery', SecurityCheck>;
   role: 'bugs' | 'quality';
   round: number;
   verdict: 'pass' | 'changes_requested' | 'blocked';
@@ -109,6 +111,10 @@ export interface PullRequestReview {
     files: number;
     omitted_files: number;
     masked_lines: number;
+    flagged_files?: number;
+    lock_files?: number;
+    generated_files?: number;
+    corrections?: number;
   } | null;
   comment_status?: 'pending' | 'posted' | 'failed' | 'skipped' | null;
   comment_url?: string | null;
@@ -127,6 +133,43 @@ export interface PullRequestReview {
   head_sha?: string | null;
   updated: number;
   error?: string | null;
+}
+export interface ScanFinding {
+  kind: 'dependency' | 'configuration' | 'credential' | 'workflow';
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'unknown';
+  rule: string;
+  path: string;
+  line?: number | null;
+  title?: string;
+  package?: string;
+  installed?: string;
+  fixed?: string | null;
+}
+export interface RepositoryScan {
+  id: string;
+  repository: string;
+  base: string;
+  updated: number;
+  status: 'queued' | 'preparing' | 'scanning' | 'interrupted' | 'failed' | 'partial' | 'complete';
+  head_sha?: string | null;
+  error?: string | null;
+  warnings?: string[];
+  summary_only?: boolean;
+  files?: number;
+  omitted_files?: number;
+  binary_files?: number;
+  configs?: number;
+  database_updated?: number | null;
+  manifests?: number;
+  checked_manifests?: number;
+  packages?: number;
+  unresolved?: number;
+  unresolved_paths?: string[];
+  inventory?: { path: string; packages: number }[];
+  finding_count?: number;
+  by_severity?: Partial<Record<ScanFinding['severity'], number>>;
+  by_kind?: Partial<Record<ScanFinding['kind'], number>>;
+  findings?: ScanFinding[];
 }
 export interface Repair {
   id: string;
@@ -158,11 +201,13 @@ export interface QuerySample extends Check {
   target?: string;
 }
 export interface Snapshot {
-  generated_at: number;
+  /** Null until a relay receives its first snapshot from the local monitor. */
+  generated_at: number | null;
   timezone: string;
   monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
   review_worker?: { status: string; last_cycle?: number | null };
   repair_worker?: { status: string; last_cycle?: number | null };
+  studio_worker?: { status: string; last_cycle?: number | null };
   summary: {
     total: number;
     healthy: number;
@@ -180,6 +225,7 @@ export interface Snapshot {
   repairs: Repair[];
   review_repositories?: { id: string; github: string }[];
   pr_reviews?: PullRequestReview[];
+  repository_scans?: RepositoryScan[];
   review_failed_deliveries?: number;
   auto_reviews?: {
     account?: string | null;

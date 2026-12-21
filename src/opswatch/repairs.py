@@ -21,6 +21,7 @@ import httpx
 import yaml
 
 from .agent import Agent
+from .codex_runtime import check_codex_access, codex_environment, codex_model
 from .config import Config
 from .formatting import repair_markup, text_message
 from .process import run
@@ -333,6 +334,10 @@ class Repairs:
             id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
             status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
             payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
+        if self.TABLE == "repair_jobs":
+            store.db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
+                job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
+                attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")
         store.db.commit()
 
     @classmethod
@@ -552,13 +557,43 @@ class Repairs:
                     return feedback
         return None
 
-    def pending_notifications(self):
+    def pending_notifications(self, limit=-1):
         return [
             self.decode(r)
             for r in self.store.db.execute(
-                "SELECT * FROM repair_jobs WHERE updated>notified ORDER BY updated,id"
+                """SELECT j.* FROM repair_jobs j
+                LEFT JOIN repair_notification_retries r ON r.job_id=j.id AND r.updated=j.updated
+                WHERE j.updated>j.notified AND (r.retry_at IS NULL OR r.retry_at<=?)
+                ORDER BY coalesce(r.retry_at,j.updated),j.id LIMIT ?""",
+                (time.time(), limit),
             )
         ]
+
+    def notification_result(self, job: dict, *, sent: bool, retry_after: float = 0):
+        number, version = int(job["id"][3:]), job["updated"]
+        with self.store.db as db:
+            db.execute(LOCK_FOR_UPDATE)
+            if sent:
+                db.execute(
+                    "UPDATE repair_jobs SET notified=? WHERE id=? AND updated=?", (version, number, version)
+                )
+                db.execute(
+                    "DELETE FROM repair_notification_retries WHERE job_id=? AND updated<=?", (number, version)
+                )
+                return
+            # A newer status has its own delivery, even if it arrived while send() was in flight.
+            row = db.execute(
+                """SELECT coalesce(r.attempts,0) FROM repair_jobs j
+                LEFT JOIN repair_notification_retries r ON r.job_id=j.id AND r.updated=j.updated
+                WHERE j.id=? AND j.updated=? AND j.updated>j.notified""",
+                (number, version),
+            ).fetchone()
+            if row:
+                delay = max(retry_after, min(3600, 15 * 2 ** min(row[0], 8)))
+                db.execute(
+                    "INSERT OR REPLACE INTO repair_notification_retries VALUES (?,?,?,?)",
+                    (number, version, row[0] + 1, time.time() + delay),
+                )
 
     @contextmanager
     def _locked_job(self, ref):
@@ -1031,7 +1066,12 @@ class RepairWorker:
         return self.jobs._retry_reviewed(ref, await self._verify_closed(job, reviewing=True))
 
     async def notify_pending(self, bot):
-        for job in self.jobs.pending_notifications()[:20]:
+        if self.store.get("telegram_retry_at", 0) > time.time():
+            return
+        for job in self.jobs.pending_notifications(limit=20):
+            current = self.jobs.get(job["id"])
+            if not current or current["updated"] != job["updated"] or current["notified"] >= job["updated"]:
+                continue
             try:
                 important = self.config.telegram.notifications == "important"
                 terminal = job["status"] in {
@@ -1044,13 +1084,18 @@ class RepairWorker:
                 }
                 if not important or job.get("requested_by") != "automatic" or terminal:
                     await bot.send(text_message(repair_message(job)), repair_markup(job, self.config))
-                with self.store.db:
-                    self.store.db.execute(
-                        "UPDATE repair_jobs SET notified=? WHERE id=?",
-                        (job["updated"], int(job["id"][3:])),
-                    )
-            except Exception:
-                break  # Retry durably, without losing the job result.
+            except Exception as error:
+                delay = getattr(error, "retry_after", 0)
+                self.jobs.notification_result(job, sent=False, retry_after=delay)
+                logging.getLogger(__name__).warning(
+                    "Repair notification delayed for %s (%s)", job["id"], type(error).__name__
+                )
+                if delay > 0:
+                    # An explicit bot-wide rate limit also applies to other messages.
+                    self.store.set("telegram_retry_at", time.time() + delay)
+                    return
+            else:
+                self.jobs.notification_result(job, sent=True)
 
     async def execute(self, job: dict):
         ref = job["id"]
@@ -1082,6 +1127,12 @@ class RepairWorker:
 
     async def build(self, job: dict):
         repo = self._repository(job)
+        # Pin both correction passes to this selection, even if /model changes mid-job.
+        job["model"] = codex_model(self.config, self.store)
+        codex_env = codex_environment(self.config)
+        await check_codex_access(codex_env)
+        if not self.jobs.checkpoint(job):
+            return
         root = Path(self.config.data_dir) / "repairs" / job["id"]
         root.mkdir(parents=True, mode=0o700)
         tree = root / "worktree"
@@ -1096,10 +1147,11 @@ class RepairWorker:
         base = await self._checkout(job, repo, command, tree, github_env, remote)
         if not base:
             return
-        if patch := await self._validated_patch(job, repo, command, tree, base, task_env):
+        credentials = {k: codex_env[k] for k in ("CODEX_HOME", "CODEX_API_KEY") if k in codex_env}
+        if patch := await self._validated_patch(job, repo, command, tree, base, task_env, credentials):
             await self._publish(job, repo, command, tree, base, patch, github_env, remote)
 
-    async def _validated_patch(self, job, repo, command, tree, base, task_env):
+    async def _validated_patch(self, job, repo, command, tree, base, task_env, credentials):
         """Return changed paths and their tree only after every check and both reviews pass."""
 
         async def run_steps(commands, label):
@@ -1147,7 +1199,9 @@ class RepairWorker:
                 # Cancellation can arrive during the cleanup. Check it before another paid run.
                 if not self.jobs.checkpoint(job):
                     return
-            if not await self._generate_patch(job, repo, tree, task_env, preferences, reviews, failure):
+            if not await self._generate_patch(
+                job, repo, tree, {**task_env, **credentials}, preferences, reviews, failure
+            ):
                 return
             paths, staged = await _stage_patch(command, tree, base, job["branch"])
             if not paths:
@@ -1386,7 +1440,7 @@ class RepairWorker:
             # Show which check this pass is correcting. Cleared once every check passes.
             failed_check=failure.check if failure else None,
         )
-        model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
+        model = job["model"]
         await run(
             [
                 "codex",
@@ -1401,6 +1455,12 @@ class RepairWorker:
                 'approval_policy="never"',
                 "-c",
                 "sandbox_workspace_write.network_access=false",
+                "-c",
+                'shell_environment_policy.inherit="core"',
+                "-c",
+                'shell_environment_policy.filters={CODEX_API_KEY="exclude", CODEX_HOME="exclude"}',
+                "-c",
+                "shell_environment_policy.ignore_default_excludes=false",
                 "--model",
                 model,
                 "-c",
@@ -1411,7 +1471,7 @@ class RepairWorker:
                 str(report),
                 "-",
             ],
-            env={**task_env, "CODEX_HOME": os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))},
+            env=task_env,
             timeout=self.config.repair.timeout_seconds,
             cwd=str(tree),
             stdin=prompt,
@@ -1436,7 +1496,7 @@ class RepairWorker:
         if not self.config.repair.enabled:
             raise ValueError("Repairs are disabled")
         lock = (Path(self.config.data_dir) / "repair.lock").open("w")
-        task = pr_task = None
+        task = pr_task = notification_task = None
         active = owner = None
         stopped = asyncio.Event()
         next_automatic = next_pr_check = 0
@@ -1482,14 +1542,21 @@ class RepairWorker:
                         if not pr_task and loop.time() >= next_pr_check:
                             next_pr_check = loop.time() + 60
                             pr_task = asyncio.create_task(self.reconcile_pr())
-                        if bot:
-                            await self.notify_pending(bot)
+                        if notification_task and notification_task.done():
+                            completed, notification_task = notification_task, None
+                            await completed
+                        if bot and not notification_task:
+                            # A slow Telegram request must not stall cancellation or worker heartbeats.
+                            notification_task = asyncio.create_task(self.notify_pending(bot))
                     try:
                         await asyncio.wait_for(stopped.wait(), 3)
                     except TimeoutError:
                         pass
         finally:
             try:
+                if notification_task:
+                    notification_task.cancel()
+                    await asyncio.gather(notification_task, return_exceptions=True)
                 if pr_task:
                     pr_task.cancel()
                     await asyncio.gather(pr_task, return_exceptions=True)

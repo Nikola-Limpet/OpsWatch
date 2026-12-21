@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .config import Config
 from .health import applicable, monitor_status, periodic, recent_sample
+from .notifications import quiet_resolution
 from .redact import redact_text
 
 
@@ -163,13 +164,16 @@ def incident_markup(item: dict, config: Config) -> dict | None:
 
 def incident_message(item: dict, config: Config) -> str:
     resolved = item.get("event") == "resolved" or item["status"] == "resolved"
-    quiet = resolved and item["kind"] in {"application error", "security"}
+    quiet = resolved and quiet_resolution(item)
+    quiet_query = quiet and item["kind"] == "query performance"
     badge = "QUIET" if quiet else "RECOVERED" if resolved else item["severity"].upper()
     icon = "⚪" if quiet else "🟢" if resolved else "🔴" if item["severity"] == "critical" else "🟡"
     names = {t.id: t.name for t in config.targets}
     name = names.get(item["target"], item["target"])
     title = (
-        "No matching events in the quiet period"
+        "No recent sample for this query"
+        if quiet_query
+        else "No matching events in the quiet period"
         if quiet
         else "Check passed again"
         if resolved
@@ -177,12 +181,18 @@ def incident_message(item: dict, config: Config) -> str:
     )
     evidence = evidence_text(item["evidence"])
     action = (
-        "Observation stopped. This does not confirm a code fix."
+        "The sample contains no qualifying interval. Query speed is unverified."
+        if quiet_query
+        else "Observation stopped. This does not confirm a code fix."
         if quiet
         else "Recovery confirmed by repeated checks"
         if resolved
         else item["action"]
     )
+    if quiet_query:
+        measured_at = item["evidence"]["recovery"].get("last_slow_at")
+        if isinstance(measured_at, (int, float)):
+            evidence = f"Last slow sample · {stamp(measured_at, config.timezone)}\n{evidence}"
     target = next((t for t in config.targets if t.id == item["target"]), None)
     environment = (target.environment_name or target.environment) if target else ""
     if len(environment) > 30:
@@ -214,6 +224,8 @@ def _target_status(rows: list[dict], now: float, interval: int, live: bool) -> s
         r["healthy"] == 0 and r["kind"] in {"application error", "security"} for r in rows
     ):
         return "ATTENTION"
+    if any(r["kind"] == "query performance" and r.get("evidence", {}).get("quiet") is False for r in rows):
+        return "ATTENTION"
     scheduled = [r for r in rows if periodic(r)]
     if not scheduled or any(not recent_sample(r["checked"], now, interval) for r in scheduled):
         return "STALE"
@@ -230,7 +242,7 @@ def status_message(
         groups.setdefault(check["target"], []).append(check)
     now = time.time()
     monitor = monitor_status(heartbeat, now)
-    lines = ["<b>Opswatch status</b>", html.escape(stamp(now, config.timezone))]
+    lines = ["<b>OpsWatch status</b>", html.escape(stamp(now, config.timezone))]
     lines.append("One-time check" if one_shot else f"Monitor · {monitor.replace('_', ' ')}")
     enabled = [t for t in config.targets if t.enabled]
     for target in enabled:
@@ -242,7 +254,7 @@ def status_message(
     if heartbeat:
         lines.append(f"\nLast monitor cycle {html.escape(stamp(heartbeat, config.timezone))}")
     lines.append(
-        "\nAsk Hermes for Opswatch status, incident evidence, or slow queries."
+        "\nAsk Hermes for OpsWatch status, incident evidence, or slow queries."
         if config.telegram.mode == "hermes"
         else "\n/incident OW-0001 · /incidents · /queries · /model"
     )

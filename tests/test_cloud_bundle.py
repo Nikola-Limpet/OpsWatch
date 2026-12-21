@@ -2,7 +2,11 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from opswatch.web_assets import frontend_asset, frontend_page
 
@@ -24,6 +28,7 @@ def test_cloud_bundle_contains_only_public_sources_and_assets(tmp_path):
     spec = importlib.util.spec_from_file_location("cloud_bundle", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    (tmp_path / "requirements.txt").write_text("fastapi==1.2.3\n")
     source = tmp_path / "src" / "opswatch"
     source.mkdir(parents=True)
     for name in (
@@ -58,6 +63,7 @@ def test_cloud_bundle_contains_only_public_sources_and_assets(tmp_path):
     for path in (tmp_path / ".env", tmp_path / "config.local.yaml", source / "private_credentials.json"):
         path.write_text("PRIVATE-CREDENTIAL-MUST-NOT-UPLOAD")
     stage = module.build(tmp_path)
+    assert (stage / "requirements.txt").read_text() == "fastapi==1.2.3\n"
     assert stage.parent == tmp_path / "data"
     assert (stage / "api" / "index.py").exists()
     assert (stage / "opswatch" / "cloud_relay.py").exists()
@@ -74,6 +80,33 @@ def test_cloud_bundle_contains_only_public_sources_and_assets(tmp_path):
     assert not (stage / ".env").exists() and not (stage / "config.local.yaml").exists()
 
 
+def test_relay_requirements_are_the_exact_locked_runtime_dependencies():
+    if sys.platform != "linux" or sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython":
+        pytest.skip("The relay runs on CPython 3.12 on Linux")
+    root = Path(__file__).resolve().parents[1]
+    expected = subprocess.check_output([sys.executable, root / "scripts/relay-requirements.py"])
+    assert (root / "requirements.txt").read_bytes() == expected
+    assert b"psycopg-binary==" in expected and b"pytest==" not in expected
+
+
+@pytest.mark.parametrize("contents", ["fastapi>=1\n", "--extra-index-url https://example.invalid\n", ""])
+def test_bundle_rejects_unpinned_or_private_requirements(tmp_path, contents):
+    import runpy
+
+    build = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/build-cloud-dashboard.py"))[
+        "build"
+    ]
+    (tmp_path / "requirements.txt").write_text(contents)
+    with pytest.raises(ValueError, match="exact package pins"):
+        build(tmp_path)
+    (tmp_path / "outside").write_text("fastapi==1.0\n")
+    (tmp_path / "requirements.txt").unlink()
+    (tmp_path / "requirements.txt").symlink_to(tmp_path / "outside")
+    with pytest.raises(ValueError, match="regular"):
+        build(tmp_path)
+    assert not (tmp_path / "data").exists()
+
+
 def test_production_bundle_serves_themes_fonts_and_brand_with_injected_csrf():
     root = Path(__file__).resolve().parents[1]
     script = root / "scripts" / "build-cloud-dashboard.py"
@@ -82,6 +115,7 @@ def test_production_bundle_serves_themes_fonts_and_brand_with_injected_csrf():
     spec.loader.exec_module(module)
     stage = module.build(root)
     try:
+        assert (stage / "requirements.txt").read_bytes() == (root / "requirements.txt").read_bytes()
         assets = stage / "opswatch" / "dashboard_assets"
         web = assets / "web" / "assets"
         html = frontend_page(assets, "test-csrf").body.decode()

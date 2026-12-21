@@ -47,7 +47,16 @@ The repair worker checks its own fixes. A [dedicated review worker](../README.md
 handles open PRs independently. Each batch runs two Codex processes concurrently in separate
 temporary directories. One checks behavior and the other checks defensive controls, code
 quality and test coverage.
-They use the configured repair model, or the selected agent model when no repair model is set.
+Set `repair.model` to the Codex model you want for reviews and repairs. If you omit it,
+the workers can reuse the diagnosis model when the agent uses Codex directly or through
+the Hermes Codex provider. A different diagnosis provider requires an explicit repair
+model. Changing the diagnosis model during a repair does not change its correction pass.
+
+Run `opswatch doctor` as the worker user to check the selected model and local access.
+The workers check for a saved Codex login or a configured `CODEX_API_KEY` before inference.
+Only Codex receives that key. Repository setup, configured checks, Git and GitHub CLI
+commands use separate environments. A local check cannot verify a key or model entitlement
+with the provider. The first inference does that.
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
 
@@ -68,6 +77,7 @@ receives sensitive fields. **Build and dependencies** covers dependency changes,
 permissions and release checks. Each area can be unaffected, reviewed, have a finding
 or be incomplete. Missing or inconsistent responses block the review. An incomplete
 check also blocks publication. These are assessments of visible changes by the reviewer.
+Run a [repository scan](#scan-a-whole-repository) separately for unchanged files and dependency advisories.
 
 **Partial review** means some changes still need manual inspection. The dashboard and
 GitHub comment label these reviews even when the agents found no issues in the visible
@@ -85,7 +95,7 @@ for principles, review focus and verification. They do not see each other's find
 
 A repair has **one correction pass**. A failed validation command or patch formatting
 check can use it before the first review. The agent gets filtered failure output and
-the staged patch. When
+the staged patch. **Correcting failed check** means this pass is in progress. When
 the diagnostic contains no detected sensitive data, the worker keeps both ends of a
 long log so the agent can see the final assertion. Setup failures, missing executables,
 timeouts and unexpected branch or index changes stop the attempt. The worker removes non-ignored, untracked check
@@ -101,15 +111,90 @@ publication. At most two coding calls and four reviewer calls run per repair. Ea
 receive filtered notes from an earlier attempt. It starts from a fresh checkout.
 Review the draft and CI results yourself before merging. Confirm recovery after rollout.
 
+### Scan a whole repository
+
+After [setting up the scanner](../README.md#repository-security), open **Agent reviews →
+Repository security**. Choose **Scan repository** to queue a job. You can leave the page
+while the review worker reads the branch and checks the commit. **Workflow** highlights
+high or critical findings, incomplete scans and failures. Its link selects the recorded
+scan, even after a newer result arrives. The worker deduplicates
+active requests per destination and processes one scan at a time alongside PR reviews.
+The queue accepts up to ten pending or running scans. After interruption, request a fresh
+scan. A result always belongs to the displayed commit and advisory date. Rerun it after
+changes or advisory updates.
+
+The dashboard accepts only a repository ID already in review scope. GitHub credentials
+are used for a shallow fetch into a private, temporary bare repository. The worker reads
+regular files directly from Git objects. A local CLI scan uses the supplied checkout's
+committed HEAD and prints its report without queuing or saving a job. Neither path
+executes checkout filters, setup scripts or package installation commands. Working-tree
+changes, untracked files and past commits are outside this check.
+
+| Check | How to read it |
+| --- | --- |
+| Possible credentials | Trivy rules and a separate local check for provider tokens and private key headers. Review the indicated location privately. Test fixtures can match. Rotate any confirmed exposed credentials. |
+| Workflows | Checks workflow and composite-action YAML for mutable external actions, missing token permissions, `write-all`, privileged PR triggers and event data interpolated into shell steps. Review the flagged context before changing permissions. Unsupported workflows are reported as incomplete. |
+| Infrastructure | Trivy's embedded checks assess recognized configuration files such as Dockerfiles and Kubernetes manifests. Zero targets means no configuration files were reported. |
+| Dependencies | Trivy checks resolved versions in recognized nested lockfiles and manifests against its local database. Development dependencies are requested where supported. Counts are package entries, including recorded transitive versions, and can repeat across inputs. |
+
+Use **Dependency coverage** to inspect the inputs that returned package versions. Nested
+npm, pnpm and uv projects can share a parent lockfile when it lists their workspace paths.
+Cargo members must also match the workspace member list and a local package in its lock. A range
+such as `>=1` cannot establish the installed version. Verify a resolved lockfile or a
+fully pinned deployment manifest and rescan. Unrecognized formats, private packages
+without published advisories, optional packages and dynamically resolved versions can
+escape detection. This scan cannot establish that application logic is secure. Check the
+PR reviews and run relevant tests before merging.
+
+The scanner runs offline in a Bubblewrap namespace with read-only inputs and a private
+temporary home. It disables project Trivy configuration, ignore files, telemetry and
+automatic updates. Use `opswatch scan-db` to request the public advisory database or
+`opswatch scan-repo . --refresh-db` to refresh missing or stale data before a scan.
+Once a dashboard scan is queued, `opswatch health` also reports missing or stale data. OpsWatch
+stores the data under `$XDG_CACHE_HOME/opswatch/trivy` or `~/.cache/opswatch/trivy`.
+Missing data or a database over 48 hours old produces partial coverage. Missing scanner
+tools, invalid results and timeouts produce a failed scan. Git LFS pointers, symlinks,
+submodules, unsupported paths, files over 16 MiB and entries beyond 50,000 files or
+512 MiB are counted as omissions. Very large Git trees and reports can fail the scan.
+Binary files are submitted but text checks have limited coverage on binaries.
+
+The dashboard shows the latest 20 visible jobs plus active work and the most recent
+retained result per repository. Local storage keeps 100 recent jobs, active work and
+the latest job for each destination. Results include up to 500 prioritized findings, 50
+dependency inputs with package counts and 20 unresolved paths. The private cloud relay
+receives only scan status, revision, counts, timestamps and coverage notices. Inspect
+file locations, advisory IDs and available fix versions locally. Raw scanner output and
+matched secret values are excluded from stored reports.
+
 ### Review an open PR
 
-In **Agent reviews**, choose a repository and enter the PR number. In mapped mode
-you can also use `opswatch review-pr 42 --repo your-repository-id`. Manual reviews never
-post to GitHub. Read the findings in **Agent reviews** or run `opswatch reviews`.
+In **Agent reviews**, choose a repository and enter the PR number, or paste a GitHub
+PR link into **PR number**. The link must match an available repository. Confirm the
+target and choose **Queue review**. In mapped mode you can also use
+`opswatch review-pr 42 --repo your-repository-id`. Manual requests never post to GitHub.
+Read results in **Agent reviews** or run `opswatch reviews`.
+
+1. Choose **Needs attention** for current work and delivery failures. Filter by severity,
+   category or text. **Security** also includes local credential warnings and incomplete
+   security checks when you leave severity and search unrestricted. Older findings remain
+   available under **Unrated** and **Uncategorized**.
+2. Read the problem, proposed fix and regression check. New findings must cite a changed
+   line visible in that batch or file-level metadata. Exact duplicates share the highest
+   severity and retain a security label if either reviewer assigned it. Differently worded
+   reports may still describe the same issue.
+3. On a current review with requested changes, **Copy fix brief** copies the reviewed
+   commit and only the findings shown. Check the repository, revision and findings
+   before handing the brief to a coding agent. Nothing is sent automatically.
+4. To let OpsWatch make the changes, choose **Fix and push to PR**. See
+   [Fix a reviewed PR](#fix-a-reviewed-pr).
+5. After a new push, use **Set up another review** to prefill the form. Check for an
+   active automatic review before submitting. A new manual run consumes a review slot.
 
 The worker verifies the changed file, addition and deletion counts against GitHub. If
 GitHub returns an incomplete diff or rejects it for size, the worker tries to reconstruct
-the diff from the merge base and head in a private temporary bare Git repository. It
+the diff from the merge base and the pull ref in a private temporary bare Git repository.
+It verifies both fetched commit IDs and can try one alternate rename representation
+when the initial change counts differ. An unresolved mismatch stops the review. It
 removes temporary objects before review. It never checks out or runs PR code. Diffs above
 32 MiB or with unverifiable coverage stop before either agent starts.
 
@@ -119,11 +204,18 @@ line numbers and marking fragments of very long lines with UTF-8 byte offsets. E
 reviewer receives its own last four filtered summaries as context. **Agent reviews**
 shows completed batches, changed files, excluded files and masked lines.
 
+Standalone PR reviews count generated lockfiles, minified JavaScript or CSS and bundled
+assets separately. The models receive the counts without the file contents. Any such
+omission means partial coverage. Run the repository scan on a checkout of the exact PR
+commit for dependency advisories. A scan of the default branch may cover different code.
+When no source remains the worker stops before spending a review slot. Repair publication
+continues to require a complete, single-batch review.
+
 The worker checks the PR identity, open state, base branch and both commit IDs around the
 fetch, between batches and after review. A changed revision, invalid response or process
-failure stops the review. If an agent cannot assess a particular fragment, the reviewers
-continue with the remaining changes. The incomplete verdict and any findings stay local.
-The dashboard and combined comment show up to 20
+failure stops the review and prevents a GitHub comment. If an agent cannot assess a
+particular fragment, the reviewers continue with the remaining changes; the incomplete
+verdict and any findings stay local. The dashboard and combined comment show up to 20
 distinct findings from each reviewer, with a count when more findings were reported.
 A review never starts a fix by itself.
 
@@ -188,7 +280,12 @@ to mapped coverage or changing accounts. Turning discovery back on starts a new 
 **Limits and recovery.** Manual and automatic PR reviews share `repair.max_reviews_per_day`.
 The default is four review requests per rolling 24 hours. Each request uses one slot when
 the reviewers start, including requests that later fail. Each batch uses two Codex calls.
-For example, a PR split into 250 batches uses 500 calls and one slot. Additional eligible
+The default `repair.max_batches_per_review` is 16. Larger requests stop before inference
+with an estimate of the calls needed. The worker allows 30 minutes across the review
+batches (`repair.review_timeout_seconds`). One invalid line citation can trigger one extra
+call for that reviewer after a revision check. Set `repair.retry_review_citation: false` to
+disable it. The default ceiling is 33 calls per PR. Lower saved limits apply to new work
+immediately. Restart the worker after raising a limit. Additional eligible
 PRs wait for a slot and are reconsidered on later scans. Check the worker, backlog and scan
 warnings in **Agent reviews** or run `opswatch auto-reviews status` for the latest scan.
 The worker retries temporary GitHub

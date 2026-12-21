@@ -1,4 +1,6 @@
 import { Button } from '@/components/ui/button';
+import { AppLink } from '@/components/app-link';
+import { CodeBlock } from '@/components/code-block';
 import { Disclosure } from '@/components/disclosure';
 import { useState } from 'react';
 import { useSnapshot } from '../../api';
@@ -19,16 +21,19 @@ function latestQueryIncidents(incidents: Incident[]) {
 function queryIncident(query: QuerySample, incidents: Map<string, Incident>) {
   const match = incidents.get(JSON.stringify([query.target, query.key]));
   return match ? (
-    <a
+    <AppLink
       className="text-link"
       href={`/incidents?ref=${encodeURIComponent(match.ref)}`}
     >
       Inspect incident {match.ref}
-    </a>
+    </AppLink>
   ) : null;
 }
 
 function queryHealth(query: QuerySample, fresh: boolean): Health {
+  if (fresh && query.evidence.sample_status === 'no_recent_sample') {
+    return query.evidence.quiet ? 'quiet' : 'unknown';
+  }
   if (!fresh || query.stale) return 'stale';
   if (query.healthy == null) return 'unknown';
   return query.healthy ? 'healthy' : 'warning';
@@ -68,6 +73,15 @@ export function QueriesPage() {
             <strong>{query.name}</strong>
             <Badge status={queryHealth(query, fresh)} />
           </div>
+          {query.evidence.sample_status === 'no_recent_sample' ? (
+            <p className="muted">
+              No recent sample.{' '}
+              {query.evidence.sample_reason === 'outside_sample'
+                ? 'The query was outside the latest statistics sample.'
+                : 'There were too few comparable calls in the latest interval.'}{' '}
+              The last measurement is shown below. Current speed is unverified.
+            </p>
+          ) : null}
           <div className="query-meta">
             <span>
               Interval average{' '}
@@ -96,11 +110,11 @@ export function QueriesPage() {
               </span>
             }
           >
-            <pre>
-              {typeof query.evidence.query === 'string'
-                ? query.evidence.query
-                : 'No SQL text recorded.'}
-            </pre>
+            {typeof query.evidence.query === 'string' ? (
+              <CodeBlock text={query.evidence.query} label="SQL" />
+            ) : (
+              <p className="muted">No SQL text recorded.</p>
+            )}
           </Disclosure>
         </article>
       ))}

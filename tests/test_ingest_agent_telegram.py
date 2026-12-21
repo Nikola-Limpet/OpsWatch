@@ -5,7 +5,7 @@ import time
 
 import httpx
 
-from opswatch.agent import Agent
+from opswatch.agent import Agent, DiagnosisResult
 from opswatch.config import Config, Target
 from opswatch.ingest import application
 from opswatch.service import Service
@@ -139,10 +139,10 @@ async def test_auto_diagnosis_coalesces_simultaneous_alerts(tmp_path, monkeypatc
         async def diagnose(question, data):
             evidence.append(data)
             await asyncio.sleep(0.01)
-            return "Finding: failed deployment and unavailable endpoint."
+            return DiagnosisResult("success", "Finding: failed deployment and unavailable endpoint.")
 
         service.telegram = Bot()
-        monkeypatch.setattr(service.agent, "diagnose", diagnose)
+        monkeypatch.setattr(service.agent, "diagnose_result", diagnose)
         await asyncio.gather(service.auto_diagnose(first), service.auto_diagnose(second))
         assert len(sent) == 1
         assert len(evidence[0]["related_incidents"]) == 2

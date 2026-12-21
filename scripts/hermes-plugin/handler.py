@@ -1,4 +1,4 @@
-"""Hermes plugin: route registered commands to Opswatch's private owner chat."""
+"""Hermes plugin: route registered commands to OpsWatch's private owner chat."""
 
 import asyncio
 from pathlib import Path
@@ -6,12 +6,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 COMMANDS = {
     "opsstatus": ("Application and monitor status", ""),
-    "incidents": ("Open Opswatch incidents", ""),
+    "incidents": ("Open OpsWatch incidents", ""),
     "incident": ("Incident evidence", "OW-0001"),
     "diagnose": ("Agent fix suggestion", "OW-0001"),
     "queries": ("Measured slow database queries", ""),
     "opsmodel": ("Show or change diagnosis model", "MODEL_ID"),
-    "opshelp": ("Opswatch command reference", ""),
+    "opshelp": ("OpsWatch command reference", ""),
     "opsask": ("Ask about monitor evidence", "QUESTION"),
     "fix": ("Repair an incident and prepare a draft PR", "OW-0001"),
     "repairs": ("Repair job progress and PRs", ""),
@@ -26,7 +26,7 @@ async def handle(event_type, context):
     if command not in COMMANDS:
         return None
     if context.get("platform") != "telegram":
-        return {"decision": "deny", "message": "Use Opswatch commands in the owner's Telegram bot."}
+        return {"decision": "deny", "message": "Use OpsWatch commands in the owner's Telegram bot."}
     process = None
     try:
         process = await asyncio.create_subprocess_exec(
@@ -46,14 +46,14 @@ async def handle(event_type, context):
         if process.returncode:
             return {
                 "decision": "deny",
-                "message": "Opswatch could not handle that command. "
+                "message": "OpsWatch could not handle that command. "
                 "Check the owner allowlist and monitor service.",
             }
         return {"decision": "handled"}
     except Exception:
         return {
             "decision": "deny",
-            "message": "Opswatch command failed. The monitor continues independently.",
+            "message": "OpsWatch command failed. The monitor continues independently.",
         }
     finally:
         if process is not None and process.returncode is None:

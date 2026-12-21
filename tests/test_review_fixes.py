@@ -20,6 +20,7 @@ from opswatch.reviews import PullRequests
 from opswatch.storage import Store
 
 FINDING = "[High][Reliability] app.py:1 — Wrong value. Fix: use 3. Verify: add a test."
+pytestmark = pytest.mark.usefixtures("codex_login")
 IDENTITY = {
     f"GIT_{role}_{field}": value
     for role in ("AUTHOR", "COMMITTER")

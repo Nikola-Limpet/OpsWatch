@@ -33,6 +33,8 @@ vi.mock("../../api", () => ({
   ...api,
   useSnapshot: () => ({ data: api.snapshot }),
 }));
+/** The default `api.action` mock, wrapped by tests that change one action. */
+type SavedAction = (...args: unknown[]) => Promise<Record<string, unknown>>;
 const sessionId = "00000000-0000-4000-8000-000000000001";
 const messageId = "00000000-0000-4000-8000-000000000002";
 const preferences = {
@@ -400,7 +402,9 @@ describe("persistent Studio interfaces", () => {
       );
       mount(collection === "reports" ? <ReportsPage /> : <WorkflowPage />);
       await user.click(
-        await screen.findByRole("button", { name: `Load older ${collection}` }),
+        await screen.findByRole("button", {
+          name: `Load older ${collection === "problems" ? "proposals" : collection}`,
+        }),
       );
       expect(
         await screen.findByRole("button", { name: /Earlier saved work/ }),
@@ -478,7 +482,7 @@ describe("persistent Studio interfaces", () => {
     expect(screen.getByText("Saved feedback").parentElement).toHaveTextContent(
       "2 / 8",
     );
-    expect(screen.getByText("Open problems").parentElement).toHaveTextContent(
+    expect(screen.getByText("Open proposals").parentElement).toHaveTextContent(
       "3 / 12",
     );
     expect(
@@ -511,13 +515,20 @@ describe("persistent Studio interfaces", () => {
       return {};
     });
     mount(<StudioPage />);
+    const start = await screen.findByRole("button", { name: "New session" });
+    expect(screen.queryByRole("radio", { name: "Improvement agent" })).toBeNull();
+    await user.click(start);
     await user.click(
       await screen.findByRole("radio", { name: "Improvement agent" }),
     );
     const playbook = screen.getByRole("combobox", { name: "Pstack playbook" });
     expect(playbook).toHaveTextContent("Reflection");
     await choose(playbook, "Performance issue", user);
-    await user.click(screen.getByRole("button", { name: "New session" }));
+    expect(api.action).not.toHaveBeenCalledWith(
+      "/api/studio/actions",
+      expect.objectContaining({ action: "session_create" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Create session" }));
     await waitFor(() =>
       expect(api.action).toHaveBeenCalledWith("/api/studio/actions", {
         action: "session_create",
@@ -527,6 +538,9 @@ describe("persistent Studio interfaces", () => {
           playbook: "perf-issue",
         },
       }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Create session" })).toBeNull(),
     );
   });
   it("states when each playbook is used and where its text came from", async () => {
@@ -657,6 +671,70 @@ describe("persistent Studio interfaces", () => {
       action: "session_read",
       payload: { session_id: sessionId, limit: 20, before: messageId },
     }, expect.any(AbortSignal));
+  });
+  it("offers Undo after archiving and keeps the saved conversation", async () => {
+    const user = userEvent.setup();
+    let archived = false;
+    const read = api.action.getMockImplementation() as SavedAction;
+    api.action.mockImplementation(async (path, body, signal) => {
+      if (body.action === "session_update") {
+        archived = body.payload.archived;
+        return { session: { ...session, archived, updated: 2 } };
+      }
+      const result = await read(path, body, signal);
+      return body.action === "session_read"
+        ? { ...result, session: { ...session, archived } }
+        : result;
+    });
+    mount(<StudioPage />);
+    await screen.findByText("There is no recorded incident evidence yet.");
+    await user.click(screen.getByRole("button", { name: "Archive session" }));
+    expect(
+      await screen.findByText("Session archived. Its messages stay saved."),
+    ).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(
+      screen.getByText("There is no recorded incident evidence yet."),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Undo archive" }));
+    expect(
+      await screen.findByRole("textbox", { name: "Message" }),
+    ).toBeVisible();
+    const updates = api.action.mock.calls
+      .map(([, body]) => body)
+      .filter((body) => body.action === "session_update");
+    expect(updates.map((body) => body.payload)).toEqual([
+      { session_id: sessionId, archived: true },
+      { session_id: sessionId, archived: false },
+    ]);
+  });
+  it("explains why a running session cannot be archived yet", async () => {
+    const user = userEvent.setup();
+    const jobId = "00000000-0000-4000-8000-000000000005";
+    const read = api.action.getMockImplementation() as SavedAction;
+    api.action.mockImplementation(async (path, body, signal) => {
+      const result = await read(path, body, signal);
+      return body.action === "session_read"
+        ? {
+            ...result,
+            session: { ...session, active_job_id: jobId },
+            jobs: [
+              { id: jobId, session_id: sessionId, kind: "chat", status: "running", error: null },
+            ],
+          }
+        : result;
+    });
+    mount(<StudioPage />);
+    const archive = await screen.findByRole("button", { name: "Archive session" });
+    await waitFor(() => expect(archive).toHaveAttribute("aria-disabled", "true"));
+    await user.hover(archive);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Archive session after the current job finishes or is cancelled.",
+    );
+    await user.click(archive);
+    expect(
+      api.action.mock.calls.some(([, body]) => body.action === "session_update"),
+    ).toBe(false);
   });
   it("cancels the selected session queued job through the persistent action", async () => {
     const user = userEvent.setup();
@@ -1350,6 +1428,7 @@ it("loads saved history with a stale worker and retries only on request", async 
     : { session: { ...session, updated: 2 }, job: { id: "retry", status: "queued" } });
   mount(<StudioPage />);
   await screen.findByText("Lost heartbeat");
+  await user.click(screen.getByRole("button", { name: /Worker heartbeat stale/ }));
   expect(screen.getByText(/Last heartbeat/)).toBeVisible();
   expect(api.action).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole("button", { name: "Retry job" }));
@@ -1445,6 +1524,7 @@ it("keeps the user's selection when a session creation finishes late", async () 
   mount(<StudioPage />);
   await screen.findByRole("textbox", { name: "Message" });
   await user.click(screen.getByRole("button", { name: "New session" }));
+  await user.click(screen.getByRole("button", { name: "Create session" }));
   await user.click(screen.getByRole("button", { name: /Pinned service/ }));
   await screen.findByRole("heading", { name: "Pinned service" });
   await act(async () => finish({ session: created }));

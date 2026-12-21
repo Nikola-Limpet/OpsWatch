@@ -7,7 +7,9 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
@@ -72,14 +74,25 @@ def investigation_environment(config: Config) -> dict[str, str]:
     return {key: os.environ[key] for key in allowed - excluded if key in os.environ}
 
 
+@dataclass(frozen=True)
+class DiagnosisResult:
+    status: Literal["success", "busy", "limited", "unavailable"]
+    text: str
+
+
 class Agent:
     def __init__(self, config: Config, store: Store):
         self.config, self.store = config, store
         self.lock = asyncio.Lock()
 
     async def diagnose(self, question: str, evidence: dict | list, conversation: str = "owner") -> str:
+        return (await self.diagnose_result(question, evidence, conversation)).text
+
+    async def diagnose_result(
+        self, question: str, evidence: dict | list, conversation: str = "owner"
+    ) -> DiagnosisResult:
         if self.lock.locked():
-            return "A diagnosis is already running. Try again after it finishes."
+            return DiagnosisResult("busy", "A diagnosis is already running. Try again after it finishes.")
         async with self.lock:
             # Reserve before inference so failures also count toward the spending cap.
             with self.store.db:
@@ -88,7 +101,10 @@ class Agent:
                     "SELECT count(*) FROM agent_runs WHERE created>?", (time.time() - 3600,)
                 ).fetchone()[0]
                 if count >= self.config.agent.max_per_hour:
-                    return "Hourly diagnosis limit reached. Evidence is still available with /incident."
+                    return DiagnosisResult(
+                        "limited",
+                        "Hourly diagnosis limit reached. Evidence is still available with /incident.",
+                    )
                 cursor = self.store.db.execute(
                     "INSERT INTO agent_runs(created,backend,model,response) VALUES (?,?,?,?)",
                     (time.time(), self.config.agent.backend, self.model(), "pending"),
@@ -104,15 +120,20 @@ class Agent:
                 )
             )
             try:
-                reply = await self.invoke(prompt)
+                reply = (await self.invoke(prompt)).strip()
+                if not reply:
+                    raise RuntimeError("The provider returned no suggestion.")
+                result = DiagnosisResult("success", redact_text(reply, 2500))
             except Exception as error:
-                reply = "Diagnosis unavailable. " + redact_text(str(error), 600)
-            reply = redact_text(reply, 2500)
+                result = DiagnosisResult(
+                    "unavailable", "Diagnosis unavailable. " + redact_text(str(error), 600)
+                )
             with self.store.db:
-                self.store.db.execute("UPDATE agent_runs SET response=? WHERE id=?", (reply, number))
-            history.extend([{"question": redact_text(question, 600), "answer": reply}])
-            self.store.set(f"conversation:{conversation}", history[-4:])
-            return reply
+                self.store.db.execute("UPDATE agent_runs SET response=? WHERE id=?", (result.text, number))
+            if result.status == "success":
+                history.append({"question": redact_text(question, 600), "answer": result.text})
+                self.store.set(f"conversation:{conversation}", history[-4:])
+            return result
 
     async def invoke(self, prompt: str) -> str:
         settings = self.config.agent

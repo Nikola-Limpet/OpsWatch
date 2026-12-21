@@ -675,3 +675,51 @@ async def test_one_reviewer_can_report_two_defects_on_a_line(github):
     respond(github, ACTOR, [], ACTOR, PULL, POSTED)
     await publish(results=[dict(BUGS, findings=[HIGH, HIGH.replace("Wrong total", "Overflow")]), QUALITY])
     assert "2 findings (2 high)" in payload(github.await_args)["body"]
+
+
+async def test_route_templates_survive_deduplication_without_revealing_private_paths(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    detail = "src/api.py:12 — POST /api/orders misses a check. Fix: Require a session. Verify: Expect 401."
+    records = [
+        dict(
+            BUGS, role=role, findings=[f"[{severity}][Security] {detail}"], anchors={"src/api.py:12": "RIGHT"}
+        )
+        for role, severity in (("quality", "High"), ("bugs", "Medium"))
+    ]
+    await publish(results=records)
+    data = payload(github.await_args)
+    assert "1 finding (1 high)" in data["body"] and "Both reviewers" in data["body"]
+    assert len(data["comments"]) == 1 and "POST /api/orders" in data["comments"][0]["body"]
+    assert "POST /api/orders" in data["body"].split("```")[1]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/person/temp.txt",
+        "/Users/person/file",
+        "/etc/passwd",
+        "/var/run/key",
+        r"C:\Users\person",
+        "/private/log",
+        "/tmp/log",
+        "/api/../private",
+        "/api/orders?account=value",
+        "/api/v1/44201",
+        "/api/users#test",
+        "/api/.env",
+        "//internal/api/orders",
+        "/merge",
+    ],
+)
+def test_comment_redaction_still_hides_arbitrary_paths_identifiers_and_commands(path):
+    from opswatch.review_comment import _clean
+
+    assert "[redacted]" in _clean(f"Look at {path} now.")
+
+
+@pytest.mark.parametrize("route", ["/healthz", "/api/orders", "/api/v1/users/{id}", "/v2/items/:id"])
+def test_comment_preserves_common_route_references(route):
+    from opswatch.review_comment import _clean
+
+    assert _clean(f"Check {route}.") == f"Check {route}."

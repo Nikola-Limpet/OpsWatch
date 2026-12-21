@@ -69,6 +69,10 @@ def merge_anchors(groups) -> dict[str, str]:
     return {location: side for location, side in merged.items() if side}
 
 
+class InvalidCitation(ValueError):
+    """A structurally valid finding cites a location outside the supplied changes."""
+
+
 class BatchReport(_Response):
     verdict: Verdict
     summary: str
@@ -80,7 +84,7 @@ class BatchReport(_Response):
             visible = visible_lines(batch)
             for item in self.findings:
                 if (item.path, item.line) not in visible:
-                    raise ValueError("Finding outside the supplied changes")
+                    raise InvalidCitation("Finding outside the supplied changes")
                 sides = visible[item.path, item.line]
                 side = "LEFT" if item.side == "old" else "RIGHT"
                 if side not in sides and len(sides) == 1:

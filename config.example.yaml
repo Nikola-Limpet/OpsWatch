@@ -13,15 +13,20 @@ telegram:
   interactive_controls: false
   dashboard_url: null  # Defaults to OPSWATCH_RELAY_URL when configured.
   warning_after_seconds: 600
+  important_error_threshold: 0  # Set to 2 to alert early on repeated 5xx logs or Sentry events.
   repeat_after_seconds: 21600
   recovery_after_seconds: 300
 repair:
   enabled: false
+  # model: gpt-6.1-sol  # Set a Codex model when diagnosis uses another provider.
   auto_fix: false
   auto_fix_delay_seconds: 120
   auto_fix_cooldown_seconds: 21600
   max_per_day: 4
   max_reviews_per_day: 4  # Shared by manual and automatic PR reviews over 24 hours.
+  max_batches_per_review: 16  # Two reviewer calls per batch.
+  review_timeout_seconds: 1800  # Shared by all review batches.
+  retry_review_citation: true  # At most one extra call per PR to correct a misplaced citation.
 agent:
   backend: hermes
   provider: openai-codex

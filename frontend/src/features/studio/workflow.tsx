@@ -8,14 +8,19 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { AppLink } from "@/components/app-link";
 import { Disclosure } from "@/components/disclosure";
 import { SelectMenu } from "@/components/select-menu";
+import { useTimeFormat } from "@/components/timezone";
+import { useSearchParam } from "@/lib/search-param";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { useEffect, useState, type FormEvent } from "react";
 import { useForm } from "@tanstack/react-form";
+import { Badge as StatusTag } from "../../components";
+import { sentenceCase, severityTone } from "../../severity";
 import {
-  ArrowUpRight,
+  ArrowRight,
   Check,
   ClipboardList,
   Save,
@@ -34,7 +39,6 @@ import {
   WorkerState,
 } from "./components";
 import {
-  formatTime,
   humanize,
   preferenceLines,
   problemStates,
@@ -55,7 +59,7 @@ import {
 
 const stateOptions = problemStates.map((value) => ({
   value,
-  label: value[0].toUpperCase() + humanize(value).slice(1),
+  label: sentenceCase(humanize(value)),
 }));
 import { PstackGuide } from "./pstack";
 import { WorkflowBoard } from "./workflow-board";
@@ -159,7 +163,9 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
       <p className="muted workflow-reference-intro">
         Investigations, reports and proposals include all of these. Code fixes
         and reviews use your principles, review focus and verification. See PR
-        findings in <a className="text-link" href="/reviews">Agent reviews</a>.
+        findings in <AppLink className="text-link" href="/reviews">
+          Agent reviews
+        </AppLink>.
       </p>
       <form
         className="studio-form"
@@ -278,7 +284,7 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
                   {isSubmitting ? (
                     <Spinner aria-hidden="true" data-icon="inline-start" />
                   ) : (
-                    <Save data-icon="inline-start" />
+                    <Save data-icon="inline-start" aria-hidden="true" />
                   )}
                   {isSubmitting ? "Saving…" : "Save preferences"}
                 </Button>
@@ -286,7 +292,7 @@ function PreferenceEditor({ preferences }: { preferences: Preferences }) {
             </form.Subscribe>
             {saved ? (
               <span className="studio-save-confirmation" role="status">
-                <Check size={14} />
+                <Check size={14} aria-hidden="true" />
                 Preferences saved
               </span>
             ) : null}
@@ -311,7 +317,7 @@ function ImprovementComposer() {
         <h2>Look for recurring problems</h2>
         <p className="muted">
           An agent reads recorded incidents and your feedback, then proposes
-          work that would stop them coming back.
+          work that would prevent them from recurring.
         </p>
       </div>
       <form
@@ -360,17 +366,17 @@ function ImprovementComposer() {
               {create.isPending ? (
                 <Spinner aria-hidden="true" data-icon="inline-start" />
               ) : (
-                <WandSparkles data-icon="inline-start" />
+                <WandSparkles data-icon="inline-start" aria-hidden="true" />
               )}
               {create.isPending ? "Saving job…" : "Propose improvements"}
             </Button>
             {created ? (
-              <a
+              <AppLink
                 className="studio-inline-link"
                 href={`/studio?session=${created.session.id}`}
               >
-                Open saved session <ArrowUpRight size={14} />
-              </a>
+                Open saved session <ArrowRight size={14} aria-hidden="true" />
+              </AppLink>
             ) : null}
           </div>
           {created ? (
@@ -385,19 +391,22 @@ function ImprovementComposer() {
   );
 }
 function ProblemReview({ problem }: { problem: Problem }) {
+  const formatTime = useTimeFormat();
   const [base, setBase] = useState(problem);
   const [status, setStatus] = useState<ProblemStatus>(problem.status);
   const [notes, setNotes] = useState(problem.notes ?? "");
   const update = useStudioAction<{ problem: Problem }>();
   const refresh = useReloadStudio();
   const [saved, setSaved] = useState(false);
+  const outdated = problem.revision !== base.revision;
+  const noticeId = `problem-revision-${problem.id}`;
   async function reload() {
     try {
       const current = (await refresh.mutateAsync()).problems.find(
         (item) => item.id === problem.id,
       );
       if (!current)
-        throw new Error("This problem is no longer in the current snapshot.");
+        throw new Error("This proposal is no longer in the current snapshot.");
       setBase(current);
       setStatus(current.status);
       setNotes(current.notes ?? "");
@@ -433,12 +442,10 @@ function ProblemReview({ problem }: { problem: Problem }) {
       <header className="studio-problem-review-header">
         <div className="studio-title-line">
           <h3>{problem.title}</h3>
-          <Badge
-            variant="secondary"
-            className={`studio-priority-${problem.priority}`}
-          >
-            {problem.priority} priority
-          </Badge>
+          <StatusTag
+            status={severityTone(problem.priority)}
+            label={`${sentenceCase(problem.priority)} priority`}
+          />
         </div>
         <p className="studio-small muted">
           <ScopeLabel scope={problem.scope} /> · Proposed{" "}
@@ -450,19 +457,19 @@ function ProblemReview({ problem }: { problem: Problem }) {
         <h4>Validation</h4>
         <p>{problem.validation || "No validation steps were recorded."}</p>
       </div>
-      <Sources sources={problem.evidence_refs ?? []} title="Problem evidence" />
+      <Sources sources={problem.evidence_refs ?? []} title="Proposal evidence" />
       {problem.source_report_id ? (
-        <a
+        <AppLink
           className="studio-inline-link"
           href={`/reports?report=${problem.source_report_id}`}
         >
-          Read source report <ArrowUpRight size={14} />
-        </a>
+          Read source report <ArrowRight size={14} aria-hidden="true" />
+        </AppLink>
       ) : null}
       <form className="studio-problem-form" onSubmit={submit}>
         <FieldGroup>
-          {problem.revision !== base.revision ? (
-            <div className="studio-revision-notice">
+          {outdated ? (
+            <div className="studio-revision-notice" id={noticeId}>
               <p>A newer review is saved. Reload it before updating.</p>
               <Button
                 variant="ghost"
@@ -523,13 +530,14 @@ function ProblemReview({ problem }: { problem: Problem }) {
             <Button
               variant="outline"
               size="lg"
-              disabled={update.isPending || problem.revision !== base.revision}
+              disabled={update.isPending || outdated}
+              aria-describedby={outdated ? noticeId : undefined}
             >
               {update.isPending ? "Saving…" : "Save review"}
             </Button>
             {saved ? (
               <span className="studio-save-confirmation" role="status">
-                <Check size={14} />
+                <Check size={14} aria-hidden="true" />
                 Review saved
               </span>
             ) : null}
@@ -548,10 +556,17 @@ function ProblemStack({
   hasMore: boolean;
 }) {
   const savedProblems = useStudioCollection("problems", problems, hasMore);
-  const [selected, setSelected] = useState(() =>
-    new URLSearchParams(window.location.search).get("problem"),
-  );
-  const [filter, setFilter] = useState(selected ? "all" : "open");
+  const linked = useSearchParam("problem");
+  const [applied, setApplied] = useState(linked);
+  const [selected, setSelected] = useState(linked);
+  const [filter, setFilter] = useState(linked ? "all" : "open");
+  if (linked !== applied) {
+    setApplied(linked);
+    if (linked) {
+      setSelected(linked);
+      setFilter("all");
+    }
+  }
   useEffect(() => {
     if (window.location.hash === "#problems") {
       document.getElementById("problems")?.scrollIntoView?.();
@@ -587,7 +602,7 @@ function ProblemStack({
           decision.
           {missing
             ? savedProblems.hasMore
-              ? " Load older problems to find the linked proposal."
+              ? " Load older proposals to find the linked one."
               : " The linked proposal is unavailable."
             : null}
         </p>
@@ -607,7 +622,7 @@ function ProblemStack({
       </div>
       {visible.length ? (
         <div className="studio-problem-workspace">
-          <div className="studio-problem-list" aria-label="Problems">
+          <div className="studio-problem-list" aria-label="Proposals">
             {visible.map((problem) => (
               <Button
                 variant="ghost"
@@ -620,9 +635,9 @@ function ProblemStack({
                 <span>
                   <strong>{problem.title}</strong>
                   <span
-                    className={`studio-small studio-priority-${problem.priority}`}
+                    className={`studio-small ${severityTone(problem.priority)}`}
                   >
-                    {problem.priority} priority
+                    {sentenceCase(problem.priority)} priority
                   </span>
                 </span>
                 <StatusBadge status={problem.status} />
@@ -640,20 +655,18 @@ function ProblemStack({
               <ClipboardList aria-hidden="true" />
             </EmptyMedia>
             <EmptyTitle>
-            {problems.length
-              ? "No problems in this view"
-              : "No problems proposed yet"}
+              {problems.length ? "No proposals in this view" : "No proposals yet"}
             </EmptyTitle>
             <EmptyDescription>
-            {problems.length
-              ? "Choose another status to inspect saved problems."
-              : "Run the improvement agent to turn recorded evidence into proposals you can review."}
+              {problems.length
+                ? "Choose another status to inspect saved proposals."
+                : "Run the improvement agent to turn recorded evidence into proposals you can review."}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
       <OlderRecords
-        label="problems"
+        label="proposals"
         more={savedProblems.hasMore}
         loading={savedProblems.isLoading}
         error={savedProblems.error}
@@ -665,11 +678,10 @@ function ProblemStack({
 export function WorkflowPage() {
   const query = useStudio();
   const data = query.data;
+  const linked = useSearchParam("problem");
   const proposals =
     data &&
-    (data.problems.length > 0 ||
-      data.has_more.problems ||
-      new URLSearchParams(window.location.search).has("problem"));
+    (data.problems.length > 0 || data.has_more.problems || linked !== null);
   return (
     <div className="studio-page">
       <PageHeading

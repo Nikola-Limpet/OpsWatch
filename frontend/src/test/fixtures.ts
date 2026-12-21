@@ -22,7 +22,7 @@ const base: Service = {
   ],
 };
 
-export function snapshotFixture(): Snapshot {
+export function snapshotFixture(): Snapshot & { generated_at: number } {
   const api = { ...base };
   const web: Service = {
     ...base,

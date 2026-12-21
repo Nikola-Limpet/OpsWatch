@@ -124,7 +124,7 @@ class Flow:
 
 
 @pytest.fixture
-def flow(tmp_path, monkeypatch):
+def flow(tmp_path, monkeypatch, codex_login):
     value = Flow(tmp_path, monkeypatch)
     yield value
     value.store.close()

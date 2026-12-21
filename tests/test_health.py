@@ -137,6 +137,7 @@ async def test_one_shot_does_not_refresh_the_daemon_heartbeat(workspace, monkeyp
         assert store.get("heartbeat") == 123
         assert "STALE" in status_message(store.checks(), config, 123)
         assert "OK" in status_message(store.checks(), config, one_shot=True)
+        assert status_message(store.checks(), config, 123).startswith("<b>OpsWatch status</b>")
 
         async def stop_after_cycle():
             await Service.cycle(service)
@@ -291,3 +292,50 @@ def test_retired_periodic_checks_do_not_make_current_coverage_stale(workspace):
     assert snapshot(config)["services"][0]["status"] == "healthy"
     assert "OK" in status_message(store.checks(), config, store.get("heartbeat"))
     assert len(store.checks()) == 8
+
+
+@pytest.mark.parametrize(
+    ("table", "status"),
+    [
+        ("pr_reviews", "reviewing"),
+        ("repository_scans", "queued"),
+        ("repository_scans", "preparing"),
+        ("repository_scans", "scanning"),
+    ],
+)
+def test_manual_reviews_and_scans_require_a_worker_without_discovery(workspace, table, status, monkeypatch):
+    monkeypatch.setattr("opswatch.security_scan.database_updated", time.time)
+    config, store = workspace
+    with store.db as db:
+        db.execute(f"CREATE TABLE {table}(status TEXT, report TEXT)")
+        db.execute(f"INSERT INTO {table} VALUES (?,?)", (status, "private findings"))
+    assert health_report(config)["problems"] == [{"check": "review_heartbeat", "status": "missing"}]
+    store.set("review_heartbeat", time.time())
+    assert health_report(config)["status"] == "ok"
+    store.set("review_heartbeat", time.time() - 3600)
+    assert health_report(config)["problems"] == [{"check": "review_heartbeat", "status": "stale"}]
+    with store.db as db:
+        db.execute(f"UPDATE {table} SET status='complete'")
+    assert health_report(config)["status"] == "ok"
+
+
+def test_health_checks_advisory_age_only_after_scan_use_and_watches_pending_deliveries(
+    workspace, monkeypatch
+):
+    config, store = workspace
+    monkeypatch.setattr("opswatch.security_scan.database_updated", lambda: None)
+    with store.db as db:
+        db.execute("CREATE TABLE repository_scans(status TEXT)")
+        db.execute("CREATE TABLE pr_reviews(status TEXT,comment_status TEXT)")
+    assert health_report(config)["status"] == "ok"
+    with store.db as db:
+        db.execute("INSERT INTO repository_scans VALUES('complete')")
+        db.execute("INSERT INTO pr_reviews VALUES('passed','pending')")
+    before = list(store.db.iterdump())
+    assert health_report(config)["problems"] == [
+        {"check": "review_heartbeat", "status": "missing"},
+        {"check": "scan-db", "status": "missing"},
+    ]
+    monkeypatch.setattr("opswatch.security_scan.database_updated", lambda: time.time() - 49 * 3600)
+    assert health_report(config)["problems"][-1] == {"check": "scan-db", "status": "stale"}
+    assert list(store.db.iterdump()) == before

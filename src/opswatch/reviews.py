@@ -18,10 +18,12 @@ from .account_reviews import (
     read_state,
     withdraw_publication,
 )
+from .codex_runtime import codex_model
 from .config import Config
 from .process import run
 from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
+from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store, write_row
@@ -142,6 +144,7 @@ def review_snapshot(config, db):
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],
         "review_failed_deliveries": failures,
         "pr_reviews": jobs,
+        "repository_scans": scan_snapshot(db, repos),
     }
 
 
@@ -349,6 +352,17 @@ class PullRequests:
             raise ValueError("Automatic reviews were disabled.")
         return limit
 
+    def _review_config(self):
+        # A running worker should honor a newly lowered ceiling without raising
+        # the ceiling it started with. Higher budgets require a worker restart.
+        active, saved = self.config.repair, self._settings().repair
+        limits = {
+            name: min(getattr(active, name), getattr(saved, name))
+            for name in ("max_batches_per_review", "review_timeout_seconds")
+        }
+        limits["retry_review_citation"] = active.retry_review_citation and saved.retry_review_citation
+        return self.config.model_copy(update={"repair": active.model_copy(update=limits)})
+
     def _start(self, job, identity, revision):
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
@@ -412,7 +426,7 @@ class PullRequests:
         started = False
         try:
             revision, patch = await self._fetch_patch(job, args, env)
-            model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
+            model = codex_model(self.config, self.store)
 
             def begin_review():
                 nonlocal started
@@ -433,7 +447,7 @@ class PullRequests:
             # Published reviews never include private workspace preferences or incident context.
             context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
             results = await review_patch(
-                self.config,
+                self._review_config(),
                 model,
                 patch,
                 context,

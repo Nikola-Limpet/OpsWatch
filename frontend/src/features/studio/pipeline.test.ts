@@ -282,3 +282,23 @@ describe("workflow pipeline", () => {
     ]);
   });
 });
+
+
+it("brings the latest urgent or incomplete scan into Workflow with a pinned link", () => {
+  const base = { repository: "store", base: "main", updated: 10 };
+  const result = run({
+    review_repositories: [{ id: "store", github: "owner/store" }],
+    repository_scans: [
+      { ...base, id: "SC-0001", status: "complete", updated: 55, by_severity: { high: 2 } },
+      { ...base, id: "SC-0002", status: "partial", by_severity: { critical: 1 } },
+      { ...base, id: "SC-0003", repository: "web", status: "scanning" },
+      { ...base, id: "SC-0004", repository: "docs", status: "complete", by_severity: { low: 3 } },
+    ],
+  });
+  expect(result.running.review).toBe(1);
+  expect(result.tasks).toHaveLength(1);
+  expect(result.tasks[0]).toMatchObject({
+    title: "owner/store", state: "Security findings", critical: true, id: "SC-0002",
+    detail: "1 critical · 0 high · Partial coverage", href: "/reviews?repository=store&scan=SC-0002",
+  });
+});

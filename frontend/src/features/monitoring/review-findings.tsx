@@ -1,6 +1,9 @@
 import { Disclosure } from '@/components/disclosure';
 import { Badge } from '../../components';
+import { keyed, severityTone } from '../../severity';
 import type { CodeReview } from '../../types';
+import { ReviewSecurity } from './review-security';
+import { rankedFindings } from './review-triage';
 
 const verdicts = {
   pass: { status: 'healthy', label: 'Passed' },
@@ -12,14 +15,48 @@ const visibleOnly = {
   label: 'No findings in visible changes',
 };
 
-function findingItems(findings: readonly string[]) {
-  // Redaction can make two distinct findings read the same.
-  const occurrences = new Map<string, number>();
-  return findings.map((finding) => {
-    const count = (occurrences.get(finding) ?? 0) + 1;
-    occurrences.set(finding, count);
-    return <li key={`${count}:${finding}`}>{finding}</li>;
-  });
+type RankedFinding = ReturnType<typeof rankedFindings>[number];
+
+function Finding({ finding }: { readonly finding: RankedFinding }) {
+  const { raw, severity, category, detail, roles } = finding;
+  // Older reports have no structure to lay out. Show exactly what was recorded.
+  if (severity === 'Unrated') return <li>{raw}</li>;
+  const location =
+    /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9]\d*)?) (?:— |(?=\[redacted\]))/.exec(
+      detail,
+    );
+  const text = detail.slice(location?.[0].length ?? 0);
+  const parts = /^(.*?) Fix: (.*?) Verify: (.+)$/.exec(text);
+  return (
+    <li>
+      <div className="finding-meta">
+        <strong className={severityTone(severity)}>
+          {severity} · {category}
+        </strong>
+        {location ? <code>{location[1]}</code> : null}
+        <span>
+          {roles.size > 1
+            ? 'Both reviewers'
+            : roles.has('bugs')
+              ? 'Bug review'
+              : 'Code quality'}
+        </span>
+      </div>
+      <p className="finding-problem">{parts ? parts[1] : text}</p>
+      {parts ? (
+        <dl className="finding-steps">
+          <div>
+            <dt>Fix</dt>
+            <dd>{parts[2]}</dd>
+          </div>
+          <div>
+            <dt>Verify</dt>
+            <dd>{parts[3]}</dd>
+          </div>
+        </dl>
+      ) : null}
+    </li>
+  );
 }
 
 function Findings({
@@ -29,10 +66,11 @@ function Findings({
   readonly reviews: readonly CodeReview[];
   readonly limited: boolean;
 }) {
+  const items = keyed(rankedFindings(reviews), (finding) => finding.raw);
   return (
     <div className="review-findings">
       {reviews.map((review) => (
-        <div key={review.role}>
+        <div key={review.role} className="review-summary">
           <div className="review-verdict">
             <strong>
               {review.role === 'bugs' ? 'Bug review' : 'Code quality'}
@@ -44,11 +82,16 @@ function Findings({
             />
           </div>
           <p>{review.summary}</p>
-          {review.findings?.length > 0 ? (
-            <ul>{findingItems(review.findings)}</ul>
-          ) : null}
+          <ReviewSecurity review={review} />
         </div>
       ))}
+      {items.length ? (
+        <ul>
+          {items.map(({ key, item }) => (
+            <Finding key={key} finding={item} />
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }

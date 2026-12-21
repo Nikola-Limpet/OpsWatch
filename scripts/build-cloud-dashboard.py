@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
 
 
 def build(root: Path) -> Path:
+    requirements = root / "requirements.txt"
+    if requirements.is_symlink() or not requirements.is_file():
+        raise ValueError("Expected a regular relay requirements.txt")
+    pins = requirements.read_text()
+    if not re.fullmatch(r"(?:[a-z0-9][a-z0-9.-]*==[0-9][a-z0-9.!+_-]*\n)+", pins):
+        raise ValueError("Expected exact package pins in requirements.txt")
     source = root / "src" / "opswatch"
     (root / "data").mkdir(mode=0o700, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="vercel-dashboard-", dir=root / "data"))
@@ -60,7 +67,7 @@ def build(root: Path) -> Path:
         "    os.environ['OPSWATCH_RELAY_CSRF_TOKEN'],\n"
         ")\n"
     )
-    (stage / "requirements.txt").write_text("fastapi>=0.115,<1\npsycopg[binary]>=3.2,<4\nhttpx>=0.28,<1\n")
+    (stage / "requirements.txt").write_text(pins)
     (stage / ".python-version").write_text("3.12\n")
     (stage / ".vercelignore").write_text("**/.env*\n.env*\n.vercel/**\n**/__pycache__/**\n.git/**\n")
     (stage / "vercel.json").write_text(

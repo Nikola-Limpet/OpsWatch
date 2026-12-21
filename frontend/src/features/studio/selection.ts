@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { useSearchParam } from "@/lib/search-param";
 
 export function useStudioSelection(key: "session" | "report") {
-  const [selected, setSelected] = useState(() =>
-    new URLSearchParams(window.location.search).get(key),
-  );
+  const linked = useSearchParam(key);
+  const [selected, setSelected] = useState(linked);
   const [mobileDetail, setMobileDetail] = useState(Boolean(selected));
   const [narrow, setNarrow] = useState(
     () => window.matchMedia("(max-width: 800px)").matches,
@@ -20,7 +20,9 @@ export function useStudioSelection(key: "session" | "report") {
   // A delayed create response must not undo a more recent list selection.
   const revision = useRef(0);
   const [version, setVersion] = useState(0);
+  const applied = useRef(linked);
   function navigate(id: string | null) {
+    applied.current = id;
     setVersion(++revision.current);
     const url = new URL(window.location.href);
     if (id) {
@@ -34,6 +36,15 @@ export function useStudioSelection(key: "session" | "report") {
     moveFocus.current = window.matchMedia("(max-width: 800px)").matches;
     setMobileDetail(Boolean(id));
   }
+
+  // Follow a link, or Back and Forward, while this page stays open.
+  useLayoutEffect(() => {
+    if (linked === applied.current) return;
+    applied.current = linked;
+    setVersion(++revision.current);
+    if (linked) setSelected(linked);
+    setMobileDetail(Boolean(linked));
+  }, [linked]);
 
   useLayoutEffect(() => {
     if (!moveFocus.current || !stage.current) return;

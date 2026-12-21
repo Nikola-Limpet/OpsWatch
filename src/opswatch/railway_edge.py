@@ -71,7 +71,7 @@ class RailwayEdge:
                 raise ValueError("Unsupported Railway edge ruleset; existing rules were left unchanged")
             managed = [rule for rule in ruleset["rules"] if rule.get("description") == MANAGED_RULE]
             if len(managed) > 1:
-                raise ValueError("Multiple Opswatch IP rules exist; review them before adding blocks")
+                raise ValueError("Multiple OpsWatch IP rules exist; review them before adding blocks")
             rule = managed[0] if managed else None
             ips = set()
             if rule:
@@ -79,7 +79,7 @@ class RailwayEdge:
                 clauses = condition.get("or", [condition])
                 for clause in clauses:
                     if clause.get("attr") != "ipv4.src" or clause.get("op") != "in":
-                        raise ValueError("The Opswatch IP rule was changed; review it before adding blocks")
+                        raise ValueError("The OpsWatch IP rule was changed; review it before adding blocks")
                     ips.update(clause["value"])
                 if (
                     ip in ips

@@ -26,6 +26,8 @@ jobs:
       OPSWATCH_TEST_DATABASE_URL: postgresql://opswatch_test:opswatch-ci-only@127.0.0.1:5432/opswatch_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           enable-cache: true
@@ -37,6 +39,63 @@ jobs:
       - run: npm run typecheck --prefix frontend
       - run: npm test --prefix frontend
       - run: npm run build --prefix frontend
+      - name: Verify committed dashboard assets
+        run: |
+          changes=$(git status --porcelain --untracked-files=all -- src/opswatch/dashboard_assets/web)
+          if [ -n "$changes" ]; then
+            echo 'Run npm run build --prefix frontend and commit the regenerated dashboard assets.'
+            printf '%s\n' "$changes"
+            exit 1
+          fi
       - run: uv run pytest -q
       - run: uv run ruff check src scripts tests api
       - run: uv run ruff format --check src scripts tests api
+
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Install verified local scanner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo rm -f /etc/apparmor.d/disable/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          elif [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          if ! bwrap --unshare-all --ro-bind / / /usr/bin/true 2>/dev/null; then
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap --unshare-all --ro-bind / / /usr/bin/true
+          uv sync --frozen --no-build --no-install-project --group dev
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --output "$RUNNER_TEMP/trivy.tar.gz" \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C .venv/bin trivy
+          .venv/bin/python -m opswatch scan-db
+      - name: Check the offline scanner against fixtures and the committed tree
+        run: |
+          OPSWATCH_TEST_TRIVY=1 .venv/bin/pytest -q tests/test_security_scan.py
+          result=0
+          .venv/bin/python -m opswatch scan-repo . --json > "$RUNNER_TEMP/scan.json" || result=$?
+          jq '{status, error, files, omitted_files, packages, unresolved, by_kind, by_severity, warnings}' "$RUNNER_TEMP/scan.json"
+          if [ "$result" != 0 ]; then
+            echo 'Run opswatch scan-repo . locally to inspect findings and coverage.'
+            exit "$result"
+          fi

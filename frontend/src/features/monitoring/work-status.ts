@@ -2,6 +2,7 @@ import type {
   Investigation,
   PullRequestReview,
   Repair,
+  RepositoryScan,
   Snapshot,
 } from '../../types';
 
@@ -136,6 +137,22 @@ export function fixInProgress(job: PullRequestReview) {
 export function reviewInProgress(job: PullRequestReview) {
   return (
     workActive(job) || job.comment_status === 'pending' || fixInProgress(job)
+  );
+}
+
+export function scanInProgress(job: RepositoryScan) {
+  return ['queued', 'preparing', 'scanning'].includes(job.status);
+}
+
+export function scanWork(data: Snapshot) {
+  const latest = new Map<string, RepositoryScan>();
+  for (const job of data.repository_scans ?? []) {
+    const previous = latest.get(job.repository);
+    if (!previous || Number(job.id.slice(3)) > Number(previous.id.slice(3)))
+      latest.set(job.repository, job);
+  }
+  return [...latest.values()].filter(
+    (job) => job.status !== 'complete' || job.by_severity?.critical || job.by_severity?.high,
   );
 }
 

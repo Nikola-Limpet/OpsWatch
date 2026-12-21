@@ -220,14 +220,6 @@ export const problemStates: ProblemStatus[] = [
 export const isActive = (status: string) =>
   status === "queued" || status === "running";
 export const humanize = (text: string) => text.replaceAll("_", " ");
-export function formatTime(value?: number | null): string {
-  return value
-    ? new Date(value * 1000).toLocaleString([], {
-        dateStyle: "medium",
-        timeStyle: "short",
-      })
-    : "Not recorded";
-}
 export function errorMessage(error: unknown): string {
   return error instanceof Error
     ? error.message
@@ -298,6 +290,7 @@ export function validatePreferenceLines(value: string): string | undefined {
 export function jobProgress(
   worker: StudioOverview["worker"],
   status: string,
+  formatTime: (value: number) => string,
   retryAt?: number,
 ) {
   if (worker.status === "stale")

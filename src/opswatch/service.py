@@ -150,6 +150,9 @@ class Service:
         return target.enabled
 
     def _confirm_quiet(self, target: Target, items: list[Observation], poll_started: float):
+        if target.kind == "postgres":
+            self.store.observe_query_poll(target, items, self.config, poll_started)
+            return
         if complete_event_poll(target, items):
             for incident in self.store.quiet_candidates(target.id, poll_started - QUIET_SECONDS):
                 if not poll_covers_source(target, incident):
@@ -193,16 +196,24 @@ class Service:
                 return
             try:
                 related = [row for row in self.store.incidents(50) if row["target"] == incident["target"]]
-                reply = await self.agent.diagnose(
+                result = await self.agent.diagnose_result(
                     "Suggest a fix for this incident and its related alerts.",
                     {"incident": incident, "related_incidents": related},
                 )
                 refresh_selection(self.config)
-                if target and not target.enabled:
+                current = self.store.incident(incident["ref"])
+                if (
+                    result.status != "success"
+                    or (target and not target.enabled)
+                    or not current
+                    or current["status"] != "open"
+                ):
                     return
                 from .formatting import text_message
 
-                await self.telegram.send(text_message(f"Agent suggestion for {incident['ref']}\n{reply}"))
+                await self.telegram.send(
+                    text_message(f"Agent suggestion for {incident['ref']}\n{result.text}")
+                )
                 self.store.set("auto_diagnosed:" + incident["target"], time.time())
             except Exception as error:
                 log.warning("Automatic diagnosis: %s", redact_text(str(error), 300))
@@ -301,7 +312,7 @@ class Service:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             lock_file.close()
-            raise RuntimeError("Opswatch is already running for this data directory") from None
+            raise RuntimeError("OpsWatch is already running for this data directory") from None
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self.stopped.set)

@@ -187,7 +187,7 @@ def test_actions_changes_stop_before_branch_publication(path):
         repairs.validate_paths(["src/app.py", path])
 
 
-async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):
+async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch, codex_login):
     m = module()
     c = configuration(tmp_path)
     s = Store(c.data_dir)
@@ -226,6 +226,7 @@ async def test_failed_checks_never_push_or_create_pr(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("validation", ["clean", "restaged", "modified", "committed", "same-tree-commit"])
+@pytest.mark.usefixtures("codex_login")
 async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(
     tmp_path, monkeypatch, validation
 ):

@@ -7,6 +7,7 @@ import { Badge as StatusBadge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Empty as EmptyState,
+  EmptyContent,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
@@ -21,7 +22,9 @@ import {
 } from '@/components/ui/dialog';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
-import { ExternalLink } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink } from 'lucide-react';
+import { AppLink } from './components/app-link';
+import { CodeBlock } from './components/code-block';
 import { Disclosure } from './components/disclosure';
 import { Mascot, type MascotPose } from './brand';
 import { workActive } from './features/monitoring/work-status';
@@ -41,19 +44,27 @@ export function age(value: number | null | undefined) {
   if (elapsed < 86400) return `${Math.floor(elapsed / 3600)}h ago`;
   return `${Math.floor(elapsed / 86400)}d ago`;
 }
-export function timestamp(value: number | null | undefined, timezone?: string) {
-  if (!value) return 'No recorded check';
+export function timestamp(
+  value: number | null | undefined,
+  timezone?: string,
+  { seconds = true, missing = 'No recorded check' } = {},
+) {
+  if (!value) return missing;
+  const date = new Date(value * 1000);
   try {
     return new Intl.DateTimeFormat(undefined, {
+      // A saved report or an old incident can outlive the current year.
+      year:
+        date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-      second: '2-digit',
+      second: seconds ? '2-digit' : undefined,
       timeZone: timezone,
-    }).format(new Date(value * 1000));
+    }).format(date);
   } catch {
-    return new Date(value * 1000).toLocaleString();
+    return date.toLocaleString();
   }
 }
 const labels: Record<Health, string> = {
@@ -83,10 +94,13 @@ export function Empty({
   title,
   children,
   mascot,
+  action,
 }: {
   title: string;
   children: ReactNode;
   mascot?: MascotPose;
+  /** The next useful step, when there is one. */
+  action?: ReactNode;
 }) {
   return (
     <EmptyState>
@@ -99,6 +113,7 @@ export function Empty({
         <EmptyTitle>{title}</EmptyTitle>
         <EmptyDescription>{children}</EmptyDescription>
       </EmptyHeader>
+      {action ? <EmptyContent>{action}</EmptyContent> : null}
     </EmptyState>
   );
 }
@@ -154,11 +169,15 @@ export function serviceHealth(service: Service, fresh: boolean): Health {
 }
 
 export function incidentState(item: Incident): Health {
-  return item.status === 'resolved'
-    ? ['application error', 'security'].includes(item.kind)
-      ? 'quiet'
-      : 'resolved'
-    : item.severity;
+  if (item.status !== 'resolved') return item.severity;
+  if (['application error', 'security'].includes(item.kind)) return 'quiet';
+  const recovery = item.evidence?.recovery;
+  if (
+    item.kind === 'query performance' &&
+    recovery && typeof recovery === 'object' &&
+    'sample_status' in recovery && recovery.sample_status === 'no_recent_sample'
+  ) return 'quiet';
+  return 'resolved';
 }
 
 const blockedPhaseLabels = new Map([
@@ -202,7 +221,9 @@ export function jobPresentation(job?: Repair) {
     'unknown',
     -1,
   ];
-  if (job?.status === 'coding' && job.reviews?.length)
+  if (job?.status === 'coding' && job.failed_check)
+    label = 'Correcting failed check';
+  else if (job?.status === 'coding' && job.reviews?.length)
     label = 'Addressing review findings';
   if (job?.status === 'blocked' && job.blocked_phase) {
     phase = states[job.blocked_phase]?.[2] ?? phase;
@@ -234,9 +255,16 @@ export function RepairProgress({ job }: { job: Repair }) {
           aria-current={index === status.phase ? 'step' : undefined}
         >
           <span className="step-number">
-            {index < status.phase ? '✓' : index + 1}
+            {index < status.phase ? (
+              <Check size={12} aria-hidden="true" />
+            ) : (
+              index + 1
+            )}
           </span>
           <span>{label}</span>
+          {index < status.phase ? (
+            <span className="sr-only">Complete</span>
+          ) : null}
         </li>
       ))}
     </ol>
@@ -293,14 +321,15 @@ export function ServiceEvidence({
             <section className="detail-section">
               <h3>Open incidents</h3>
               {incidents.map((item) => (
-                <a
+                <AppLink
                   key={item.ref}
                   className="evidence-incident-link"
                   href={`/incidents?ref=${encodeURIComponent(item.ref)}`}
+                  onClick={onClose}
                 >
                   <span className="mono">{item.ref}</span> {item.title}
-                  <ExternalLink size={14} />
-                </a>
+                  <ArrowRight size={14} aria-hidden="true" />
+                </AppLink>
               ))}
             </section>
           ) : null}
@@ -337,7 +366,10 @@ export function ServiceEvidence({
                     </span>
                   }
                 >
-                  <pre>{JSON.stringify(check.evidence, null, 2)}</pre>
+                  <CodeBlock
+                    text={JSON.stringify(check.evidence, null, 2)}
+                    label={`${check.title} evidence`}
+                  />
                 </Disclosure>
               </article>
             ))}

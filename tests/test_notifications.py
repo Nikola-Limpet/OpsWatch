@@ -5,7 +5,7 @@ import time
 import httpx
 import pytest
 
-from opswatch.agent import Agent
+from opswatch.agent import Agent, DiagnosisResult
 from opswatch.config import Config, Target
 from opswatch.service import Service
 from opswatch.storage import Store
@@ -79,7 +79,7 @@ async def test_cap_warning_remains_visible_without_telegram_or_agent_noise(monit
             calls.append(args)
             return "Unnecessary diagnosis"
 
-        monkeypatch.setattr(service.agent, "diagnose", forbidden)
+        monkeypatch.setattr(service.agent, "diagnose_result", forbidden)
         await service.auto_diagnose(store.incidents()[0])
         assert calls == []
 
@@ -262,12 +262,12 @@ async def test_only_first_critical_escalation_requests_diagnosis(monitor, monkey
         async def diagnose(prompt, context):
             item = context["incident"]
             calls.append((item["severity"], item["event"]))
-            return "Synthetic diagnosis"
+            return DiagnosisResult("success", "Synthetic diagnosis")
 
         async def send(*args):
             pass
 
-        monkeypatch.setattr(service.agent, "diagnose", diagnose)
+        monkeypatch.setattr(service.agent, "diagnose_result", diagnose)
         monkeypatch.setattr(service.telegram, "send", send)
         for severity in ("warning", "critical", "critical", "warning", "critical"):
             # Even when the per-target cooldown has elapsed, do not repeat.

@@ -5,6 +5,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { ArrowRight } from 'lucide-react';
+import { AppLink } from '@/components/app-link';
 import { action } from '../../api';
 import { Badge } from '../../components';
 import type { Incident, Investigation, Snapshot } from '../../types';
@@ -37,10 +38,10 @@ export function InvestigationStatus({ job }: { job: Investigation }) {
 export function InvestigationLink({ job }: { job: Investigation }) {
   return (
     <Button asChild variant="outline">
-      <a href={`/studio?session=${encodeURIComponent(job.session_id)}`}>
+      <AppLink href={`/studio?session=${encodeURIComponent(job.session_id)}`}>
         Open investigation{' '}
         <ArrowRight data-icon="inline-end" aria-hidden="true" />
-      </a>
+      </AppLink>
     </Button>
   );
 }

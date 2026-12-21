@@ -42,6 +42,7 @@ class Telegram(Model):
     interactive_controls: bool = False
     dashboard_url: str | None = None
     warning_after_seconds: int = Field(600, ge=0, le=86400)
+    important_error_threshold: int = Field(0, ge=0, le=10000)
     repeat_after_seconds: int = Field(21600, ge=60, le=604800)
     recovery_after_seconds: int = Field(300, ge=0, le=86400)
 
@@ -88,6 +89,9 @@ class Repair(Model):
     check_timeout_seconds: int = Field(900, ge=10, le=3600)
     max_per_day: int = Field(4, ge=1, le=100)
     max_reviews_per_day: int = Field(4, ge=1, le=100)
+    max_batches_per_review: int = Field(16, ge=1, le=64)
+    review_timeout_seconds: int = Field(1800, ge=60, le=7200)
+    retry_review_citation: bool = True
     repositories: list[RepairRepository] = Field(default_factory=list)
 
 

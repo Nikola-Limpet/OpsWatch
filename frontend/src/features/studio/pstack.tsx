@@ -48,7 +48,7 @@ export function PstackGuide({ catalog }: { catalog: PstackCatalog }) {
           <Badge variant="outline">{catalog.playbooks.length} playbooks</Badge>
           <span className={outdated ? "warning" : "muted"}>
             {syncLabel(days)}
-            {outdated ? ". Check for updates" : ""}
+            {outdated ? ". Check for updates." : ""}
           </span>
         </>
       }

@@ -12,8 +12,10 @@ import {
   MessageSquare,
   Settings2,
 } from 'lucide-react';
-import { age, number } from '../components';
+import { number } from '../components';
 import { BrandSymbol } from '../brand';
+import type { Snapshot } from '../types';
+import { SystemReadiness } from './system-readiness';
 import { Button } from './ui/button';
 import {
   Sidebar,
@@ -133,16 +135,14 @@ function Navigation({
 
 export function AppSidebar({
   counts,
-  fresh,
-  status,
-  lastCycle,
+  data,
+  failed,
   onNavigate,
 }: {
   readonly counts: NavigationCounts;
+  readonly data?: Snapshot;
+  readonly failed: boolean;
   readonly onNavigate: () => void;
-  readonly fresh: boolean;
-  readonly status: string;
-  readonly lastCycle?: number | null;
 }) {
   return (
     <Sidebar collapsible="icon" aria-label="Workspace">
@@ -151,22 +151,14 @@ export function AppSidebar({
           <BrandSymbol />
           <span>OpsWatch</span>
         </Link>
-        <p className="workspace">Personal monitoring</p>
+        <p className="workspace">Local ops &amp; reviews</p>
       </SidebarHeader>
       <SidebarContent>
         <Navigation counts={counts} onNavigate={onNavigate} />
       </SidebarContent>
       <SidebarFooter>
         <SidebarSeparator />
-        <div className="local-label">
-          <span className={fresh ? 'dot healthy' : 'dot warning'} />
-          {status}
-        </div>
-        <p>
-          {lastCycle
-            ? 'Last cycle ' + age(lastCycle)
-            : 'Waiting for the first cycle'}
-        </p>
+        <SystemReadiness data={data} failed={failed} />
       </SidebarFooter>
     </Sidebar>
   );

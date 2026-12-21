@@ -19,7 +19,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useSnapshot } from './api';
-import { reviewDeliveryFailures, reviewWork } from './features/monitoring/work-status';
+import { reviewDeliveryFailures, reviewWork, scanWork } from './features/monitoring/work-status';
 import { age, number, timestamp } from './components';
 import { BrandSymbol, Mascot } from './brand';
 import {
@@ -35,6 +35,7 @@ import {
 } from './components/app-sidebar';
 import { Hint } from './components/hint';
 import { PageActions } from './components/page-actions';
+import { Timezone } from './components/timezone';
 import { Alert, AlertDescription } from './components/ui/alert';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
@@ -86,14 +87,6 @@ function ThemeToggle() {
   );
 }
 
-function monitorLabel(status: string | undefined, disconnected: boolean) {
-  if (disconnected) return 'Dashboard disconnected';
-  if (!status) return 'Connecting';
-  if (status === 'running') return 'Local monitor online';
-  if (status === 'stale') return 'Monitor data is stale';
-  return 'Monitor not started';
-}
-
 const wideScreen = '(min-width: 1080px)';
 
 /** Shows labels on wide screens and an icon rail on medium ones. */
@@ -130,7 +123,6 @@ function Shell() {
   const [actionTarget, setActionTarget] = useState<HTMLDivElement | null>(null);
   const main = useRef<HTMLElement>(null);
   const navigated = useRef(false);
-  const monitorState = monitorLabel(data?.monitor.status, query.isError);
   const updateLabel = query.isError ? 'Last received ' : 'Updated ';
   useEffect(() => {
     document.title = 'OpsWatch · ' + (page?.label ?? 'Page not found');
@@ -143,14 +135,14 @@ function Shell() {
     '/incidents': data?.summary.open_incidents,
     '/reviews': data
       ? reviewWork(data).filter((item) => item.active || item.attention).length +
-        reviewDeliveryFailures(data).omitted
+        reviewDeliveryFailures(data).omitted + scanWork(data).length
       : undefined,
     '/agents': health
       ? health.active + health.review + health.blocked
       : undefined,
   };
   return (
-    <>
+    <Timezone.Provider value={data?.timezone}>
       <a className="skip-link" href="#main">
         Skip to dashboard
       </a>
@@ -166,9 +158,8 @@ function Shell() {
       >
         <AppSidebar
           counts={counts}
-          fresh={Boolean(health?.fresh)}
-          status={monitorState}
-          lastCycle={data?.monitor.last_cycle}
+          data={data}
+          failed={query.isError}
           onNavigate={() => {
             navigated.current = true;
           }}
@@ -189,11 +180,13 @@ function Shell() {
               ) : null}
               <Hint
                 label={
-                  data ? timestamp(data.generated_at, data.timezone) : undefined
+                  data?.generated_at
+                    ? timestamp(data.generated_at, data.timezone)
+                    : undefined
                 }
               >
                 <span className="updated">
-                  {data
+                  {data?.generated_at
                     ? updateLabel + age(data.generated_at)
                     : 'Waiting for data'}
                 </span>
@@ -300,7 +293,7 @@ function Shell() {
           </footer>
         </SidebarInset>
       </SidebarProvider>
-    </>
+    </Timezone.Provider>
   );
 }
 const rootRoute = createRootRoute({
@@ -386,28 +379,62 @@ const agentsRoute = createRoute({
   path: '/agents',
   component: RepairsPage,
 });
+type ReviewSearch = {
+  readonly tab?: 'security';
+  readonly repository?: string;
+  readonly number?: number;
+  readonly scan?: string;
+};
 const reviewsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/reviews',
-  validateSearch: (search: Record<string, unknown>): {
-    repository?: string;
-    number?: number;
-  } => {
-    const { repository, number } = search;
-    if (
-      typeof repository !== 'string' ||
-      !repository ||
-      !/^[1-9]\d{0,8}$/.test(String(number))
-    ) return {};
-    return { repository, number: Number(number) };
+  // Every key is returned. The router keeps raw values that this leaves out.
+  validateSearch: (search: Record<string, unknown>): ReviewSearch => {
+    const repository =
+      typeof search.repository === 'string' && search.repository
+        ? search.repository
+        : undefined;
+    const number =
+      repository && /^[1-9]\d{0,8}$/.test(String(search.number))
+        ? Number(search.number)
+        : undefined;
+    const scan =
+      repository &&
+      typeof search.scan === 'string' &&
+      /^SC-\d{4,18}$/.test(search.scan)
+        ? search.scan
+        : undefined;
+    const tab = search.tab === 'security' || scan ? 'security' : undefined;
+    return {
+      tab,
+      repository: tab || number ? repository : undefined,
+      number: scan ? undefined : number,
+      scan,
+    };
   },
   component: function ReviewsRoute() {
-    const { repository, number } = reviewsRoute.useSearch();
+    const { tab, repository, number, scan } = reviewsRoute.useSearch();
+    const navigate = reviewsRoute.useNavigate();
+    const show = (search: ReviewSearch) =>
+      void navigate({ search, replace: true, resetScroll: false });
     return (
       <ReviewsPage
-        key={JSON.stringify([repository, number])}
+        tab={tab ?? 'reviews'}
         initialRepository={repository}
         initialNumber={number}
+        initialScan={scan}
+        onTabChange={(next) =>
+          show(
+            next === 'security'
+              ? { tab: next, repository, number }
+              : number
+                ? { repository, number }
+                : {},
+          )
+        }
+        onScanChange={(nextRepository, nextScan) =>
+          show({ tab: 'security', repository: nextRepository, scan: nextScan })
+        }
       />
     );
   },

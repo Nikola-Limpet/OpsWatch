@@ -10,8 +10,10 @@ import time
 
 from .account_reviews import ACCOUNT, AUTO_SINCE
 from .auto_reviews import discovery
+from .repository_scans import RepositoryScans
 from .review_comment import publish_review
 from .reviews import PullRequests
+from .storage import retry_write, write_row
 
 
 def _authorized(requests, row):
@@ -67,22 +69,22 @@ async def deliver_one(requests):
     retry_at = now + 60 * (2 ** row["comment_attempts"]) if status == "pending" else 0
     # Revocation may have skipped this row during the POST. Only a verified
     # receipt for this exact revision can replace that decision. Keep publish=0.
-    with requests.db as db:
-        db.execute(
-            "UPDATE pr_reviews SET comment_status=:outcome,comment_url=:url,comment_retry_at=:retry_at,"
-            "comment_attempts=comment_attempts+1,updated=:now "
-            "WHERE id=:id AND created=:created AND github=:github AND number=:number AND base=:base "
-            "AND auto_since IS :auto_since AND expected_head IS :expected_head "
-            "AND head_sha IS :head_sha AND base_sha IS :base_sha "
-            "AND (comment_status='pending' OR (comment_status='skipped' AND publish=0 "
-            "AND :outcome='posted' AND :url IS NOT NULL))",
-            dict(row, outcome=status, url=url, retry_at=retry_at, now=now),
-        )
+    await write_row(
+        requests.db,
+        "UPDATE pr_reviews SET comment_status=:outcome,comment_url=:url,comment_retry_at=:retry_at,"
+        "comment_attempts=comment_attempts+1,updated=:now "
+        "WHERE id=:id AND created=:created AND github=:github AND number=:number AND base=:base "
+        "AND auto_since IS :auto_since AND expected_head IS :expected_head "
+        "AND head_sha IS :head_sha AND base_sha IS :base_sha "
+        "AND (comment_status='pending' OR (comment_status='skipped' AND publish=0 "
+        "AND :outcome='posted' AND :url IS NOT NULL))",
+        dict(row, outcome=status, url=url, retry_at=retry_at, now=now),
+    )
 
 
 async def _consume(requests):
     while True:
-        if job := requests.claim():
+        if job := await retry_write(requests.claim):
             await requests.execute(job)
         else:
             await asyncio.sleep(3)
@@ -98,30 +100,49 @@ async def _deliver(requests):
 
 async def _heartbeat(requests):
     while True:
-        requests.store.set("review_heartbeat", time.time())
+        await retry_write(lambda: requests.store.set("review_heartbeat", time.time()))
         await asyncio.sleep(5)
 
 
 async def serve(config, store):
     with (store.directory / "review.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        requests = PullRequests(config, store)
-        requests.recover_interrupted()
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, stop.set)
+        previous_timeout = store.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        store.db.execute("PRAGMA busy_timeout=75")
         try:
-            async with discovery(requests), asyncio.TaskGroup() as group:
-                heartbeat = group.create_task(_heartbeat(requests))
-                worker = group.create_task(_consume(requests))
-                delivery = group.create_task(_deliver(requests))
-                await stop.wait()
-                worker.cancel()
-                delivery.cancel()
-                heartbeat.cancel()
+            await _serve(config, store)
         finally:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                loop.remove_signal_handler(sig)
-            requests.recover_interrupted()
-            store.set("review_heartbeat", 0)
+            store.db.execute(f"PRAGMA busy_timeout={previous_timeout}")
+
+
+async def _serve(config, store):
+    requests = await retry_write(lambda: PullRequests(config, store))
+    scans = await retry_write(lambda: RepositoryScans(requests))
+    await retry_write(requests.recover_interrupted)
+    await retry_write(scans.recover_interrupted)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        async with discovery(requests), asyncio.TaskGroup() as group:
+            heartbeat = group.create_task(_heartbeat(requests))
+            worker = group.create_task(_consume(requests))
+            scanner = group.create_task(_consume(scans))
+            delivery = group.create_task(_deliver(requests))
+            await stop.wait()
+            worker.cancel()
+            scanner.cancel()
+            delivery.cancel()
+            heartbeat.cancel()
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.remove_signal_handler(sig)
+        try:
+            async with asyncio.timeout(2):
+                await retry_write(requests.recover_interrupted)
+                await retry_write(scans.recover_interrupted)
+                await retry_write(lambda: store.set("review_heartbeat", 0))
+        except TimeoutError:
+            # The next worker will recover these jobs under the same file lock.
+            pass

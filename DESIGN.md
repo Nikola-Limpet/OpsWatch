@@ -20,6 +20,9 @@ status visible above the queue.
   or dark appearance in `opswatch-theme`. Both modes use the same layout.
 - Use semantic status colors with text. Green means healthy or recovered, amber
   means a warning or unverified signal, and red marks a critical incident.
+  Findings and proposals share one severity scale: critical and high are red,
+  medium is amber and low stays neutral. A finished scan is green only when it
+  found nothing. Inline warnings use a tinted `.callout`, never a one-sided border.
   Use threshold colors consistently in tables and charts. Each response bar is
   a recorded sample. The dashboard does not infer uptime or historical trends.
 - Preserve the blue open-ring symbol with its mint signal dash in navigation,
@@ -49,6 +52,20 @@ them outside the theme. Use these wrappers for common cases:
 - `Disclosure` for inline evidence and SQL, `Hint` for tooltips, and `DateTimeField`
   for a date with a time.
 - `AppSidebar` for navigation. It becomes an icon rail below 1080px and a sheet on phones.
+  Its footer holds System Readiness: one status dot with the monitor, repair, review and
+  Studio worker heartbeats behind it, and the command that starts a missing worker.
+- `AppLink` for links between dashboard pages, so navigation keeps the query cache and
+  drafts. It falls back to a plain link when a test renders a page without the router.
+- `CopyButton` and `CopyableCode` for commands, IDs and commit SHAs, and `CodeBlock` for
+  SQL, JSON and traces. Code keeps its lines and scrolls unless the reader wraps it.
+- For a control that must explain why it is unavailable, use `aria-disabled` with a
+  `Hint`, or point `aria-describedby` at a one-line notice beside the form.
+
+Body text is 14px with a 1.55 line height. Metadata is 12-13px and badges 11px. Keep prose
+within 72ch: 1.6 line height for summaries, findings and tasks, and 1.7 for Studio chat and
+reports. Normal text wraps at spaces. Only code, paths and IDs break anywhere. Spacing sits on
+a 4px grid. Every panel header, filter bar, form and table row starts on the `--panel-x`
+rail: 16px, or 12px below 760px.
 
 The content security policy blocks the style tags that Radix adds at runtime. Keep the
 scroll lock and select scrollbar rules in `styles.css`.
@@ -69,16 +86,27 @@ scroll lock and select scrollbar rules in `styles.css`.
   overlapping requests for the same incident. Agent work shows recorded job
   progress, outcomes, and review links. A validated fix opens a draft pull request.
   Starting a fix never merges or deploys it.
-- In Projects, keep the Monitored and Inactive tabs, search, filters, pagination,
+- In Projects, keep the Monitored and Paused tabs, search, filters, pagination,
   and service details. State the scope of project actions. Per-service controls
-  affect one row. Paused services remain available for restoration.
+  affect one row. After **Pause all** or **Enable all**, offer **Undo**. It restores
+  only the services that the bulk change altered. Paused services remain available
+  for restoration. Show **Clear filters** only while a filter hides services.
+- On small screens pin only the incident action buttons. Policy notes and worker
+  warnings scroll with the evidence. Show evidence as labelled rows with the exact
+  payload behind **Raw JSON**.
+- In Agent reviews, keep the open tab, repository and scan in the URL. Collapse
+  **Review a pull request** once reviews exist, unless a link prepared one. With two
+  or more scanned repositories, rank them by critical and high findings above the
+  selected scan.
 
 ## Agent Studio
 
 Use adjacent session, conversation, and application context panels on wide screens.
 Keep the selected scope, evidence sources, coverage gaps, preference revision, and
 pinned pstack source inspectable. Distinguish an empty source from a missing count.
-Show pending, failed, interrupted, and cancelled work explicitly. Reports are saved
+Show pending, failed, interrupted, and cancelled work explicitly. Role, scope and
+playbook belong to **New session**, never to the open conversation. Archiving offers
+**Undo** and keeps the messages. Reports are saved
 documents. Improvement runs produce proposals for the owner to review in Workflow.
 
 Workflow leads with recorded state. Its six stages count decisions waiting for the owner,

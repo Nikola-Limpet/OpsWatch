@@ -9,7 +9,9 @@ import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { useEffect, useState, useContext, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { AppLink } from "@/components/app-link";
 import { PageActions } from "@/components/page-actions";
+import { useTimeFormat } from "@/components/timezone";
 import {
   AlertCircle,
   Clock3,
@@ -21,9 +23,9 @@ import {
 import ReactMarkdown from "react-markdown";
 import { useSnapshot } from "../../api";
 import { Mascot } from "../../brand";
+import { age } from "../../components";
 import {
   errorMessage,
-  formatTime,
   humanize,
   scopeName,
   type CreatedWork,
@@ -234,6 +236,7 @@ export function WorkerState({
   worker: StudioOverview["worker"];
   compact?: boolean;
 }) {
+  const formatTime = useTimeFormat();
   const labels = {
     running: "Worker online",
     stale: "Worker heartbeat stale",
@@ -243,7 +246,7 @@ export function WorkerState({
   const label = (
     <>
       <span className="studio-worker-label">
-        <span className="studio-state-dot" />
+        <span className="studio-state-dot" aria-hidden="true" />
         {labels[worker.status]}
       </span>
       {worker.queued > 0 ? <span>{worker.queued} queued</span> : null}
@@ -313,6 +316,7 @@ export function Sources({
   title?: string;
   total?: number;
 }) {
+  const formatTime = useTimeFormat();
   if (!sources.length)
     return <p className="studio-small muted">No source references recorded.</p>;
   return (
@@ -388,7 +392,7 @@ export function Feedback({
         disabled={mutation.isPending}
         onClick={() => rate("helpful")}
       >
-        <ThumbsUp />
+        <ThumbsUp aria-hidden="true" />
       </Button>
       <Button
         type="button"
@@ -399,7 +403,7 @@ export function Feedback({
         disabled={mutation.isPending}
         onClick={() => rate("unhelpful")}
       >
-        <ThumbsDown />
+        <ThumbsDown aria-hidden="true" />
       </Button>
       {mutation.error ? (
         <span role="alert" className="studio-feedback-error">
@@ -431,7 +435,7 @@ export function Markdown({ children }: { children: string }) {
 const inputLabels: Record<string, string> = {
   history: "Recent messages",
   feedback: "Saved feedback",
-  existing_problems: "Open problems",
+  existing_problems: "Open proposals",
   preference_items: "Preference items",
   preference_notes_characters: "Preference notes · characters",
   report_content_bytes: "Saved report · bytes",
@@ -440,7 +444,7 @@ function omissionLabel(value: string) {
   const labels: Record<string, string> = {
     history: "Conversation history",
     feedback: "Feedback records",
-    existing_problems: "Open problem proposals",
+    existing_problems: "Existing proposals",
     "preference notes": "Preference notes",
     "preference principles": "Engineering principles",
     "preference stack": "Technology stack preferences",
@@ -519,7 +523,7 @@ function PromptCoverage({ coverage }: { coverage: InputCoverage }) {
           </div>
         ) : coverage.truncated ? (
           <p className="studio-small muted">
-            Some available records were outside this run's selected input.
+            Some available records were outside this run’s selected input.
           </p>
         ) : null}
       </div>
@@ -550,6 +554,7 @@ export function ContextPanel({
   context: StudioContext;
   preferences: StudioOverview["preferences"];
 }) {
+  const formatTime = useTimeFormat();
   const counts = context.coverage?.counts ?? {};
   const included = context.coverage?.included ?? {};
   const labels: Record<string, string> = {
@@ -570,10 +575,12 @@ export function ContextPanel({
       </div>
       <section className="studio-context-section">
         <div className="studio-context-time">
-          <Clock3 size={14} />
+          <Clock3 size={14} aria-hidden="true" />
           <span>
             {context.generated_at ? `Built ${formatTime(context.generated_at)} · ` : null}
-            {evidenceAge(context.generated_at)}
+            {context.generated_at
+              ? age(context.generated_at)
+              : "Evidence age unknown"}
           </span>
         </div>
         <dl className="studio-count-list">
@@ -611,7 +618,7 @@ export function ContextPanel({
       <section className="studio-context-section">
         <Sources sources={context.sources ?? []} total={context.source_count} />
         <div className="studio-context-note">
-          <Info size={15} />
+          <Info size={16} aria-hidden="true" />
           <p>
             {context.coverage?.historical_measurements === false
               ? "Historical coverage is limited. Reports use recorded events and observations."
@@ -639,7 +646,7 @@ export function ContextPanel({
       <section className="studio-context-section">
         <div className="studio-section-title">
           <h3>Your workflow</h3>
-          <a href="/workflow">Edit preferences</a>
+          <AppLink href="/workflow">Edit preferences</AppLink>
         </div>
         <ol className="studio-workflow-steps">
           {preferences.workflow.map((step) => (
@@ -654,15 +661,6 @@ export function ContextPanel({
       </section>
     </aside>
   );
-}
-
-function evidenceAge(timestamp: number | null) {
-  if (!timestamp || !Number.isFinite(timestamp)) return "Evidence age unknown";
-  const minutes = Math.floor((Date.now() / 1000 - timestamp) / 60);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)} hr ago`;
-  return `${Math.floor(minutes / 1440)} days ago`;
 }
 
 export function RetryJob({

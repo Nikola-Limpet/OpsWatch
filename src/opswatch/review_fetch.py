@@ -78,10 +78,71 @@ def _parse_numstat_z(output):
     return entries
 
 
-async def _git_diff(github, revision, env, runner):
-    base, head = revision.base, revision.head
+async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner):
+    # Pinned local git diff honors .gitattributes (-diff), emitting binary
+    # entries for marked text assets while GitHub counts their lines. Ask
+    # Git authoritatively which paths were binary-marked and verify the
+    # exact line deficit belongs to those paths alone.
+    files, additions, deletions, binary_files = stats
+    numstat_cmd = [
+        *git,
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--submodule=short",
+        ancestor,
+        head,
+        "--",
+    ]
+    attr_stat = _parse_numstat_z(
+        await runner(
+            numstat_cmd,
+            env={**isolated, "GIT_ATTR_SOURCE": head},
+            cwd=directory,
+            timeout=60,
+            stdout_limit=MAX_DIFF_BYTES,
+        )
+    )
+    attr_binary = sum(value is None for value in attr_stat.values())
+    attr_add = sum(value[0] for value in attr_stat.values() if value is not None)
+    attr_del = sum(value[1] for value in attr_stat.values() if value is not None)
+    if (len(attr_stat), attr_binary, attr_add, attr_del) != (files, binary_files, additions, deletions):
+        raise ValueError(_INCOMPLETE)
+    raw_stat = _parse_numstat_z(
+        await runner(
+            numstat_cmd,
+            env=isolated,
+            cwd=directory,
+            timeout=60,
+            stdout_limit=MAX_DIFF_BYTES,
+        )
+    )
+    marked = {path for key, value in attr_stat.items() if value is None for path in key}
+    extra_add = sum(
+        counts[0]
+        for key, counts in raw_stat.items()
+        if counts is not None and all(path in marked for path in key)
+    )
+    extra_del = sum(
+        counts[1]
+        for key, counts in raw_stat.items()
+        if counts is not None and all(path in marked for path in key)
+    )
+    if (files, additions + extra_add, deletions + extra_del) != (
+        revision.files,
+        revision.additions,
+        revision.deletions,
+    ):
+        raise ValueError(_INCOMPLETE)
+
+
+async def _git_diff(github, number, revision, env, runner):
     # PRs show changes since the merge base. Comparing directly with today's
     # base tip would report unrelated commits as deletions in the PR.
+    base, head = revision.base, revision.head
     compare = f"repos/{github}/compare/{base}...{head}?per_page=1"
     merge_base = await runner(
         ["gh", "api", "--hostname", "github.com", compare, "--jq", ".merge_base_commit.sha"],
@@ -127,99 +188,70 @@ async def _git_diff(github, revision, env, runner):
                 "--filter=blob:none",
                 "--no-auto-maintenance",
                 "origin",
-                ancestor,
-                head,
+                f"{ancestor}:refs/opswatch/ancestor",
+                f"refs/pull/{number}/head:refs/opswatch/head",
             ],
             env=isolated,
             cwd=directory,
             timeout=180,
         )
-        patch = await runner(
+        # The advertised pull ref works for forks but can move during fetch. Resolve
+        # both objects before trusting attributes or diffing any of the retrieved data.
+        resolved = await runner(
             [
                 *git,
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--find-renames",
-                "--submodule=short",
-                ancestor,
-                head,
-                "--",
+                "rev-parse",
+                "--revs-only",
+                "--end-of-options",
+                "refs/opswatch/ancestor^{commit}",
+                "refs/opswatch/head^{commit}",
             ],
-            # A bare repository has no checked out .gitattributes. Use the PR's
-            # declarations for binary files without enabling external drivers.
-            env={**isolated, "GIT_ATTR_SOURCE": head},
+            env=isolated,
             cwd=directory,
-            timeout=180,
-            stdout_limit=MAX_DIFF_BYTES,
+            timeout=30,
         )
-        stats = _diff_stats(patch)
-        if stats is None or stats[0] != revision.files:
-            raise ValueError(_INCOMPLETE)
-        files, additions, deletions, binary_files = stats
-        if (additions, deletions) == (revision.additions, revision.deletions):
-            return patch
-        if not binary_files:
-            raise ValueError(_INCOMPLETE)
-        # Pinned local git diff honors .gitattributes (-diff), emitting binary
-        # entries for marked text assets while GitHub counts their lines. Ask
-        # Git authoritatively which paths were binary-marked and verify the
-        # exact line deficit belongs to those paths alone.
-        numstat_cmd = [
-            *git,
-            "diff",
-            "--numstat",
-            "-z",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--find-renames",
-            "--submodule=short",
-            ancestor,
-            head,
-            "--",
-        ]
-        attr_stat = _parse_numstat_z(
-            await runner(
-                numstat_cmd,
+        if resolved.splitlines() != [ancestor, head]:
+            raise ValueError("The PR revision moved during fetch. Request a new review.")
+
+        async def diff(renames):
+            return await runner(
+                [
+                    *git,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    renames,
+                    "--submodule=short",
+                    ancestor,
+                    head,
+                    "--",
+                ],
+                # Read binary attributes from the verified head without enabling external drivers.
                 env={**isolated, "GIT_ATTR_SOURCE": head},
                 cwd=directory,
-                timeout=60,
+                timeout=180,
                 stdout_limit=MAX_DIFF_BYTES,
             )
-        )
-        attr_binary = sum(value is None for value in attr_stat.values())
-        attr_add = sum(value[0] for value in attr_stat.values() if value is not None)
-        attr_del = sum(value[1] for value in attr_stat.values() if value is not None)
-        if (len(attr_stat), attr_binary, attr_add, attr_del) != (files, binary_files, additions, deletions):
-            raise ValueError(_INCOMPLETE)
-        raw_stat = _parse_numstat_z(
-            await runner(
-                numstat_cmd,
-                env=isolated,
-                cwd=directory,
-                timeout=60,
-                stdout_limit=MAX_DIFF_BYTES,
-            )
-        )
-        marked = {path for key, value in attr_stat.items() if value is None for path in key}
-        extra_add = sum(
-            counts[0]
-            for key, counts in raw_stat.items()
-            if counts is not None and all(path in marked for path in key)
-        )
-        extra_del = sum(
-            counts[1]
-            for key, counts in raw_stat.items()
-            if counts is not None and all(path in marked for path in key)
-        )
-        if (files, additions + extra_add, deletions + extra_del) != (
-            revision.files,
-            revision.additions,
-            revision.deletions,
-        ):
-            raise ValueError(_INCOMPLETE)
-        return patch
+
+        patch = await diff("--find-renames")
+        stats = _diff_stats(patch)
+        if stats is not None and stats[:3] == (revision.files, revision.additions, revision.deletions):
+            return patch
+        if stats is not None and stats[0] == revision.files and stats[3]:
+            await _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner)
+            return patch
+        # Providers can classify the same changes as a rename or as an add/delete.
+        # Try just one alternate representation and require full parity for it too.
+        if "\nrename from " in patch:
+            alt = await diff("--no-renames")
+            if _complete(alt, revision):
+                return alt
+        elif "\nnew file mode " in patch and "\ndeleted file mode " in patch:
+            alt = await diff("--find-renames=25%")
+            if _complete(alt, revision):
+                return alt
+        raise ValueError(_INCOMPLETE)
 
 
 async def fetch_diff(job, args, env, revision, *, runner):
@@ -228,6 +260,8 @@ async def fetch_diff(job, args, env, revision, *, runner):
     github = job["github"]
     if not (
         re.fullmatch(r"[a-zA-Z0-9_-]+/(?!\.{1,2}$)[a-zA-Z0-9_.-]+", github)
+        and type(job.get("number")) is int
+        and 1 <= job["number"] <= 999_999_999
         and _SHA.fullmatch(base)
         and _SHA.fullmatch(head)
         and args == [str(job["number"]), "--repo", github]
@@ -242,7 +276,7 @@ async def fetch_diff(job, args, env, revision, *, runner):
         if _complete(patch, revision):
             return patch
     try:
-        return await _git_diff(github, revision, env, runner)
+        return await _git_diff(github, job["number"], revision, env, runner)
     except RuntimeError as exc:
         if "exceeded the output limit" in str(exc):
             limit = MAX_DIFF_BYTES // (1024 * 1024)

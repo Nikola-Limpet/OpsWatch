@@ -31,7 +31,7 @@ DIFF = """diff --git a/cart.py b/cart.py
 
 
 @pytest.fixture
-def workspace(tmp_path):
+def workspace(tmp_path, codex_login):
     config = Config(
         data_dir=str(tmp_path),
         repair={
@@ -195,6 +195,27 @@ async def run_review(workspace):
     jobs.enqueue("web", 17)
     await jobs.execute(jobs.claim())
     return review_snapshot(config, store.db)["pr_reviews"][0]
+
+
+async def test_missing_login_never_consumes_a_review_slot(workspace, commands, codex_login):
+    codex_login.side_effect = RuntimeError("private-provider-response")
+    result = await run_review(workspace)
+    assert "codex login" in result["error"]
+    assert "private-provider-response" not in str(result)
+    assert not commands.prompts and result["status"] == "blocked"
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+
+
+async def test_incompatible_diagnosis_model_blocks_only_until_explicitly_configured(
+    workspace, commands, codex_login
+):
+    config, store, _ = workspace
+    store.set("agent_model", "claude-opus")
+    result = await run_review(workspace)
+    assert "repair.model" in result["error"] and not commands.prompts
+    codex_login.assert_not_called()
+    config.repair.model = "gpt-6.1-sol"
+    assert (await run_review(workspace))["status"] == "passed"
 
 
 async def test_two_read_only_reviews_pin_the_head_and_allow_explicit_rereview(workspace, commands):
@@ -863,6 +884,7 @@ async def test_invalid_or_ungrounded_new_reports_cannot_publish(workspace, comma
     if "findings" in change:
         change["verdict"] = "changes_requested"
     commands.results[1].update(change)
+    commands.results.append(dict(commands.results[1]))  # Even a second invalid citation must stay local.
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "blocked"
     assert result["comment_status"] == "skipped"
@@ -966,3 +988,136 @@ def test_anchor_sides_follow_the_diff_and_conflicts_are_dropped():
     assert report.record(batch)["anchors"] == {"a.py:2": "RIGHT", "a.py:9": "LEFT"}
     left, right = {"a.py:1": "LEFT"}, {"a.py:1": "RIGHT", "b.py:1": "RIGHT"}
     assert merge_anchors([left, right, left]) == {"b.py:1": "RIGHT"}
+
+
+async def test_over_budget_pr_reports_cost_before_reserving_a_slot(workspace, commands):
+    config, store, _ = workspace
+    config.repair.max_batches_per_review = 2
+    large_pr(commands)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    assert "3 batches (6 reviewer calls)" in result["error"] and "limit is 2" in result["error"]
+    assert result["review_progress"]["completed"] == 0 and not commands.prompts
+    assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+
+
+async def test_generated_assets_use_zero_inference_bytes_and_credential_checks_still_run(workspace, commands):
+    marker = "ghp_" + "synthetic_test_only_value"
+    generated = {
+        "package-lock.json": "unreviewed-lock-content",
+        "build/app.min.js": "compiled()",
+        "app.css": "x" * 140000,
+    }
+    for path, data in generated.items():
+        commands.diff += f"diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+{data} {marker}\n"
+    commands.metadata.update(changedFiles=4, additions=4)
+    result = await run_automatic_review(workspace, commands)
+    progress = result["review_progress"]
+    assert result["status"] == "partial" and len(commands.prompts) == 2
+    assert progress["omitted_files"] == progress["flagged_files"] == 3
+    assert progress["lock_files"] == 1 and progress["generated_files"] == 2
+    body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "2 generated assets" in body and "1 lockfile" in body and "repository security scan" in body
+    assert all("total = price" in p for p in commands.prompts)
+    assert all(
+        data not in str(commands.prompts) + str(result) + body for data in [marker, *generated.values()]
+    )
+
+
+async def test_lockfile_only_review_has_a_concrete_next_step_and_no_call(workspace, commands):
+    commands.diff = DIFF.replace("cart.py", "ui/pnpm-lock.yaml")
+    result = await run_review(workspace)
+    assert result["status"] == "blocked" and result["review_progress"]["lock_files"] == 1
+    assert "scan the exact commit" in result["error"] and not commands.prompts
+
+
+@pytest.mark.parametrize(
+    "outcome", ["valid", "dropped", "wrong-category", "still-invalid", "disabled", "stale"]
+)
+async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a_pass(
+    workspace, commands, outcome
+):
+    config, store, jobs = workspace
+    commands.results[1].update(verdict="changes_requested", findings=[finding("Wrong total.", line=51)])
+    corrected = {
+        "verdict": "changes_requested",
+        "summary": "Cited visible line.",
+        "findings": [finding("Wrong total.")],
+    }
+    if outcome == "dropped":
+        corrected.update(verdict="pass", findings=[])
+    elif outcome == "wrong-category":
+        corrected["findings"][0]["category"] = "Testing"
+    elif outcome == "still-invalid":
+        corrected["findings"][0]["line"] = 51
+    elif outcome == "disabled":
+        config.repair.retry_review_citation = False
+    elif outcome == "stale":
+        commands.after_review = {"headRefOid": "1" * 40}
+    commands.results.append(corrected)
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == (2 if outcome in {"stale", "disabled"} else 3)
+    if len(commands.prompts) == 3:
+        assert commands.prompts[-1].startswith("Citation correction.")
+        assert "cart.py:51" not in commands.prompts[-1]
+    assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
+    assert "_citation" not in str(result)
+    if outcome == "valid":
+        assert result["status"] == "changes_requested" and result["comment_status"] == "pending"
+        assert result["review_progress"]["corrections"] == 1
+        assert "cart.py:1" in result["reviews"][1]["findings"][0]
+    else:
+        assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+
+
+async def test_review_wall_clock_budget_cancels_both_roles_without_repeating_them(
+    workspace, commands, monkeypatch
+):
+    config, store, _ = workspace
+    config.repair.review_timeout_seconds = 0.12
+    cancelled = []
+
+    async def stalled(argv, **kwargs):
+        if argv[0] == "codex":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(kwargs["cwd"])
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", stalled)
+    async with asyncio.timeout(5):
+        result = await run_automatic_review(workspace, commands)
+    assert len(set(cancelled)) == 2
+    assert result["status"] == "blocked" and "time limit" in result["error"]
+    assert result["comment_status"] == "skipped" and result["review_progress"]["completed"] == 0
+    assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0]
+
+
+def test_every_flagged_control_retains_a_visible_security_finding_after_truncation():
+    from opswatch.reviewers import _combine, completed_security
+
+    reports = [
+        {
+            "verdict": "changes_requested",
+            "security": {**CHECKS, key: "finding"},
+            "findings": [f"[Low][Security] auth.py:{i} — {key}"],
+        }
+        for i, key in enumerate(CHECKS, 1)
+    ]
+    reports.extend(
+        {
+            "verdict": "changes_requested",
+            "security": CHECKS,
+            "findings": [f"[High][Correctness] app.py:{i} — Issue"],
+        }
+        for i in range(23)
+    )
+    result = _combine(reports, len(reports), len(reports))
+    assert len(result["findings"]) == 20
+    assert [s.split(" — ")[1] for s in result["findings"][-3:]] == list(CHECKS)
+    result["role"] = "quality"
+    assert set(completed_security([result]).values()) == {"finding"}
+    result["findings"] = result["findings"][:-3]
+    with pytest.raises(ValueError, match="inconsistent security"):
+        completed_security([result])

@@ -768,6 +768,26 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
         jobs.enqueue(result["repository"], 18)
 
 
+async def test_reusing_spare_capacity_fits_budget_without_skipping_any_review(workspace, commands):
+    config, store, _ = workspace
+    config.repair.max_batches_per_review = 2
+    large_pr(commands)
+    # Each file exceeds half of a batch, but this middle file has two independent hunks.
+    commands.diff = commands.diff.replace(
+        "run_part_1('" + "x" * 73000 + "')",
+        "middle_first('" + "x" * 36500 + "')\n@@ -11 +11 @@\n-old()\n+middle_second('" + "y" * 36500 + "')",
+    )
+    commands.metadata.update(additions=4, deletions=4)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert result["review_progress"]["batches"] == result["review_progress"]["completed"] == 2
+    assert len(commands.prompts) == 4
+    for index, prompt in enumerate(commands.prompts):
+        assert ("run_part_0" in prompt) == ("middle_first" in prompt) == (index < 2)
+        assert ("run_part_2" in prompt) == ("middle_second" in prompt) == (index >= 2)
+    assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
+
+
 async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comment(workspace, commands):
     large_pr(commands)
     # Exercise the same credential pattern at runtime without committing a token-shaped value.

@@ -186,6 +186,53 @@ def test_small_safe_diff_retains_order_and_full_coverage():
         assert not result.limited
 
 
+def test_three_batches_compact_only_at_complete_hunk_boundaries_after_filtering(monkeypatch):
+    from opswatch.review_safety import visible_lines
+
+    monkeypatch.setenv("OPSWATCH_HIDDEN_SECRET", SECRET)
+    first = patch("before.py", "+" + "a" * 84000)
+    last = patch("after.py", "+" + "b" * 84000)
+    header = "diff --git a/middle.py b/middle.py\nindex abc..def 100644\n--- a/middle.py\n+++ b/middle.py\n"
+    one = "@@ -10 +11 @@\n-old()\n+" + "ខ" * 13000 + "\n"
+    two = "@@ -88 +94,2 @@\n-earlier()\n+" + "c" * 39000 + f'\n+log("{SECRET}")\n'
+    raw = first + header + one + two + last
+    report = prepare_review(raw, allow_partial=True)
+    assert report.files == 3 and report.masked_lines == 1 and report.omitted_files == 0
+    assert not report.elided and report.limited
+    assert report.batches == (
+        first + header + one,
+        header + two.replace(f'log("{SECRET}")', "[line omitted]") + last,
+    )
+    assert all(len(batch.encode()) <= MAX_PATCH_BYTES for batch in report.batches)
+    a, b = map(visible_lines, report.batches)
+    assert a["middle.py", 10] == {"LEFT"} and a["middle.py", 11] == {"RIGHT"}
+    assert b["middle.py", 88] == {"LEFT"} and b["middle.py", 94] == {"RIGHT"}
+    assert a.keys().isdisjoint(b) and ("middle.py", 95) not in b
+    with pytest.raises(ValueError, match="single-review limit"):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize("case", ["header", "metadata", "unicode", "one-hunk"])
+def test_no_extra_split_if_repeated_headers_exceed_budget_or_change_file_metadata(case):
+    from opswatch.review_batches import pack_files
+
+    header = "diff --git a/item.py b/item.py\n--- a/item.py\n+++ b/item.py\n"
+    hunk = "@@ -1 +1 @@\n-x\n+" + "x" * 34000 + "\n"
+    tail = "@@ -8 +8 @@\n-y\n+" + "y" * 34000 + "\n"
+    first = patch("before.py", "+" + "a" * 90000)
+    last = patch("after.py", "+" + "b" * 90000)
+    if case == "header":
+        header += "index " + "0" * 7400 + "\n"
+    elif case == "metadata":
+        header = header.replace("---", "old mode 100644\nnew mode 100755\n---")
+    elif case == "unicode":
+        hunk = hunk.replace("x" * 34000, "é" * 22000)
+    else:
+        tail = "+end" + "d" * 34000 + "\n"
+    files = (first, header + hunk + tail, last)
+    assert tuple(pack_files(files)) == files
+
+
 @pytest.mark.parametrize(
     "secret",
     [

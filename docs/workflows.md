@@ -230,7 +230,9 @@ removes temporary objects before review. It never checks out or runs PR code. Di
 32 MiB or with unverifiable coverage stop before either agent starts.
 
 Both agents review every eligible batch in order. Each batch contains up to 128 KiB of
-diff text. The worker keeps files and hunks together where possible, preserving source
+diff text. If three batches fit into two by separating complete hunks of an ordinary
+file, the worker does that before applying the request limit. It counts the repeated
+file header against the size limit. Otherwise it keeps files together where possible, preserving source
 line numbers and marking fragments of very long lines with UTF-8 byte offsets. Each
 reviewer receives its own last four filtered summaries as context. **Agent reviews**
 shows completed batches, changed files, excluded files and masked lines.

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from math import ceil
+from typing import NamedTuple
 
 MAX_PATCH_BYTES = 128 * 1024
 MAX_DIFF_BYTES = 32 * 1024 * 1024
@@ -228,17 +230,70 @@ def _large_file(block, *, on_elide=None):
         yield "".join(pieces)
 
 
-def pack_files(files, *, on_elide=None):
-    """Prefer intact files, then intact hunks. Preserve Git order and every safe change."""
+class _Batch(NamedTuple):
+    blocks: list[str]
+    size: int
+
+
+def _intact_batches(files, on_elide):
     pending, size = [], 0
     for block in files:
         pieces = _large_file(block, on_elide=on_elide) if len(block.encode()) > MAX_PATCH_BYTES else (block,)
         for piece in pieces:
             width = len(piece.encode())
             if pending and size + width > MAX_PATCH_BYTES:
-                yield "".join(pending)
+                yield _Batch(pending, size)
                 pending, size = [], 0
             pending.append(piece)
             size += width
     if pending:
-        yield "".join(pending)
+        yield _Batch(pending, size)
+
+
+def _compact(first: _Batch, middle: _Batch, last: _Batch):
+    """Save a pair of reviewer calls when three batches fit in two at an existing hunk boundary."""
+    spare = MAX_PATCH_BYTES - first.size
+    needed = middle.size + last.size - MAX_PATCH_BYTES
+    if not 0 < needed < spare:
+        return None
+    # Greedy packing already ruled out moving this entire file. Try only
+    # whole hunks in Git order, accounting for the repeated header in bytes.
+    block = middle.blocks[0]
+    hunks = HUNK.finditer(block)
+    start = next(hunks, None)
+    if not start:
+        return None
+    offset = start.start()
+    header = block[:offset]
+    if any(not line.startswith(("index ", "--- ", "+++ ")) for line in header.split("\n")[1:-1]):
+        # Keep file-level changes such as renames and mode switches together.
+        return None
+    available = spare - len(header.encode())
+    moved = 0
+    for match in hunks:
+        cut = match.start()
+        moved += len(block[offset:cut].encode())
+        if moved > available:
+            return None
+        if moved >= needed:
+            return (
+                "".join([*first.blocks, block[:cut]]),
+                "".join([header, block[cut:], *middle.blocks[1:], *last.blocks]),
+            )
+        offset = cut
+    return None
+
+
+def pack_files(files, *, on_elide=None):
+    """Prefer intact files, then intact hunks. Preserve Git order and every safe change."""
+    pending = deque()
+    for batch in _intact_batches(files, on_elide):
+        pending.append(batch)
+        if len(pending) == 3:
+            if pair := _compact(*pending):
+                yield from pair
+                pending.clear()
+            else:
+                yield "".join(pending.popleft().blocks)
+    for batch in pending:
+        yield "".join(batch.blocks)

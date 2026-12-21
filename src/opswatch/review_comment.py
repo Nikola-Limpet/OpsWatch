@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from .process import run
 from .repairs import _github_environment, repair_environment
-from .review_report import PRIORITY, split_finding
+from .review_report import PRIORITY, section_limits, split_finding
 from .review_safety import safe_report_text
 from .reviewers import CombinedReview, Review, completed_progress, completed_security
 
@@ -109,12 +109,17 @@ class _Finding:
         if location and linked:
             heading.append(f"`{location}`")
         heading = " · ".join([*heading, f"*{source}*"])
-        prose = _prose(detail, 1400 - len(heading.encode()))
-        problem, fix, rest = prose.partition(" Fix: ")
+        budget = 1400 - len(heading.encode())
+        problem, fix, rest = detail.partition(" Fix: ")
         correction, verify, check = rest.partition(" Verify: ")
         if not (self.severity and fix and verify):
-            return heading, [prose]
+            return heading, [_prose(detail, budget)]
         # Only insert controller-owned Markdown after escaping all generated text.
+        sections = [problem, correction, check]
+        limits = section_limits([len(_prose(part).encode()) for part in sections], budget - 40)
+        problem, correction, check = (
+            _prose(part, limit) for part, limit in zip(sections, limits, strict=True)
+        )
         return heading, [problem, f"**Fix** · {correction}", f"**Verify** · {check}"]
 
     def render(self, number: int, *, inline: bool = False) -> str:

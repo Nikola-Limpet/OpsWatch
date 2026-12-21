@@ -366,6 +366,34 @@ def test_queue_is_idempotent_limited_and_only_accepts_current_findings(flow):
         flow.jobs.enqueue(flow.save_review("web", 14), "owner")
 
 
+def test_superseded_queued_fix_cancels_before_claim_without_spending_a_slot(flow):
+    job = flow.jobs.enqueue(flow.review_id, "owner")
+    flow.save_review("web", status="passed")
+    assert flow.jobs.claim() is None
+    saved = flow.jobs.get(job["id"])
+    assert saved["status"] == "cancelled" and "out of date" in saved["summary"]
+    assert not flow.prompts and not flow.pushed()
+
+
+async def test_newer_verdict_while_coding_prevents_a_stale_push(flow):
+    async def replace(tree):
+        (tree / "app.py").write_text("value = 3\n")
+        flow.save_review("web", status="passed")
+
+    flow.edits = [(replace, {})]
+    result = await flow.execute()
+    assert result["status"] == "cancelled" and "out of date" in result["summary"]
+    assert len(flow.prompts) == 1 and not flow.pushed()
+    assert flow.tip() == flow.head
+
+
+def test_unrelated_history_does_not_invalidate_an_active_fix(flow):
+    queued = flow.jobs.enqueue(flow.review_id, "owner")
+    for i in range(40):
+        flow.save_review("web", number=100 + i)
+    assert flow.jobs.claim()["id"] == queued["id"]
+
+
 async def test_repair_worker_runs_queued_review_fixes(flow):
     flow.edits = [("value = 3\n", {})]
     flow.jobs.enqueue(flow.review_id, "owner")

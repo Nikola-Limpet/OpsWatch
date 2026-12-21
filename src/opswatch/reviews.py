@@ -118,7 +118,7 @@ def auto_status(config, db):
     }
 
 
-def _visible_reviews(db, repos, scope):
+def _visible_reviews(db, repos, scope, *, pull=None):
     if db is None:
         return [], 0
     columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
@@ -130,6 +130,10 @@ def _visible_reviews(db, repos, scope):
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
+    # A fix can outlive the dashboard history window. Rank just its PR with the
+    # same force-push and scope rules as the dashboard, before applying any limits.
+    restrict = "AND r.github=? COLLATE NOCASE AND r.number=?" if pull else ""
+    only_current = "WHERE s.id=s.latest_id" if pull else ""
     # Rank against the observed commit before limiting history. A force push
     # can make an earlier verdict current again without another Codex call.
     rows = db.execute(
@@ -143,7 +147,7 @@ def _visible_reviews(db, repos, scope):
               FROM pr_reviews r LEFT JOIN mapped m
               ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                   (m.repository=r.repository AND m.base=r.base))
-              WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
+              WHERE (m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)) {restrict}
             ), ranked AS (
               SELECT *, max(id) OVER pr AS newest_id,
                      max(id) FILTER (WHERE observed IS NULL OR revision=observed
@@ -158,16 +162,21 @@ def _visible_reviews(db, repos, scope):
             )
             SELECT r.*, s.mapped_repository, s.latest_id,
                    (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
-            FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
-        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
+            FROM selected s JOIN pr_reviews r ON s.id=r.id {only_current} ORDER BY s.id DESC""",
+        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None, *(pull or ())),
     ).fetchall()
     return [_public(row) for row in rows], rows[0]["failures"] if rows else 0
 
 
-def review_snapshot(config, db):
+def review_history(config, db, *, pull=None):
     scope = read_state(db, ACCOUNT)
     repos = account_targets(scope) if scope else _repositories(config)
-    jobs, failures = _visible_reviews(db, repos, scope)
+    jobs, failures = _visible_reviews(db, repos, scope, pull=pull)
+    return repos, jobs, failures
+
+
+def review_snapshot(config, db):
+    repos, jobs, failures = review_history(config, db)
     return {
         "auto_reviews": auto_status(config, db),
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],

@@ -23,7 +23,7 @@ from .repairs import (
     _commit_patch,
     repair_environment,
 )
-from .reviews import PullRequests, review_snapshot
+from .reviews import PullRequests, review_history
 from .storage import retry_write
 
 REVIEW_REF = re.compile(r"PR-[0-9]{4,17}", re.ASCII)
@@ -138,7 +138,7 @@ class ReviewFixes(Repairs):
             config = self._execution_config()
             if config is None or not config.repair.enabled:
                 raise ValueError("Cannot verify saved repair settings or repairs are disabled")
-            reviews = review_snapshot(config, db)["pr_reviews"]
+            _, reviews, _ = review_history(config, db)
             review = next((item for item in reviews if item["id"] == ref), None)
             if not review:
                 raise ValueError(FIX_MISSING)
@@ -209,6 +209,9 @@ class ReviewFixes(Repairs):
             return "The repository is outside the current review scope"
         if repo.github.casefold() != job["github"].casefold():
             return "The repository is outside the current review scope"
+        _, current, _ = review_history(config, self.store.db, pull=(job["github"], job["number"]))
+        if not current or current[0]["id"] != job["incident"]:
+            return FIX_OUTDATED
         return None
 
 

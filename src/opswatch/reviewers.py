@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import ClassVar
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from .codex_runtime import check_codex_access, codex_environment
 from .nightly_reviews import DESKTOP_WARNING, NightlyReviews
@@ -21,6 +21,7 @@ from .review_report import (
     QualityReport,
     SecurityChecks,
     Verdict,
+    citation_guide,
     combine_checks,
     merge_anchors,
     priority,
@@ -130,6 +131,20 @@ def review_status(reviews: list[dict]) -> str:
     return "blocked"
 
 
+def _invalid_response(exc):
+    # Validation messages, rejected fields and even unknown keys can contain private model output.
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    if any(item["type"] == "json_invalid" for item in errors):
+        return "returned unreadable JSON. Check the reviewer output format and run a new review"
+    if exc.title == "Review":
+        return "returned inconsistent findings or verdict. Check the changes manually or request a new review"
+    if any(item["loc"][:1] == ("security",) for item in errors) or (
+        exc.title == "QualityReport" and any(not item["loc"] for item in errors)
+    ):
+        return "returned an incomplete or inconsistent security checklist. Check security manually"
+    return "returned an invalid structured report. Check the output schema before requesting another review"
+
+
 async def _run_review(role, prompt, batch, config, model, env, runner):
     try:
         with tempfile.TemporaryDirectory(prefix="opswatch-review-") as directory:
@@ -175,6 +190,10 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
                     timeout=config.repair.timeout_seconds,
                 )
                 report_data = response.model_validate_json(report.read_bytes())
+            if len(report_data.findings) > Review.max_findings:
+                return _blocked(
+                    role, "exceeded the five-finding limit. Split the review", execution_failed=True
+                )
             record = report_data.record(batch)
             Review.model_validate({key: record[key] for key in Review.model_fields})
             return record
@@ -184,9 +203,15 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
             report_data.verdict == "changes_requested"
             and 0 < len(report_data.findings) <= Review.max_findings
         ):
-            # Only controller-validated labels may accompany a retry. Never echo an invented path.
-            record["_citation"] = sorted((f.severity, f.category) for f in report_data.findings)
+            # Only validated enums may accompany a retry. Never echo an invented path or model prose.
+            checks = report_data.security.model_dump() if role == "quality" else {}
+            record["_citation"] = (
+                sorted((f.severity, f.category) for f in report_data.findings),
+                sorted(key for key, value in checks.items() if value == "finding"),
+            )
         return record
+    except ValidationError as exc:
+        return _blocked(role, _invalid_response(exc), execution_failed=True)
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
         if isinstance(runner, NightlyReviews):
@@ -467,7 +492,7 @@ async def _review_batches(
                 role in invalid or reports[-1]["verdict"] != "blocked" for role, reports in by_role.items()
             )
         ):
-            role, labels = next(iter(invalid.items()))
+            role, (labels, controls) = next(iter(invalid.items()))
             corrections = 1
             if on_progress:
                 # Recheck authorization and the pinned revision before the extra call.
@@ -476,7 +501,9 @@ async def _review_batches(
                 "Citation correction. Your prior report cited an unavailable line. "
                 "Recheck the same issues and cite only visible added or deleted lines in this batch. "
                 f"Keep these severity and category pairs: {json.dumps(labels)}. "
+                f"Keep these flagged security controls: {json.dumps(controls)}. "
                 "If the location cannot be established, return blocked. Never drop a finding to pass.\n"
+                + citation_guide(batch)
                 + _prompt(role, prepared, context, by_role[role][:-1])
             )
             metrics.count_call(prompt)
@@ -484,9 +511,13 @@ async def _review_batches(
             corrected = await _run_review(role, prompt, batch, config, model, env, runner)
             corrected.pop("_citation", None)
             retry_failed = corrected.pop("execution_failed", False)
+            corrected_controls = sorted(
+                key for key, value in corrected.get("security", {}).items() if value == "finding"
+            )
             if corrected["verdict"] != "blocked" and (
                 corrected["verdict"] != "changes_requested"
                 or sorted(split_finding(item)[:2] for item in corrected["findings"]) != labels
+                or corrected_controls != controls
             ):
                 corrected = _blocked(role, "did not retain the cited findings during correction")
                 retry_failed = True

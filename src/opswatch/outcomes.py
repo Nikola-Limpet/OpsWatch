@@ -134,6 +134,32 @@ def _ratings(db, start, end):
     return {"confirmed": counts["confirmed"], "false_positive": counts["false_positive"]}
 
 
+def _verification(db, start, end):
+    # A merge alone is not evidence of deployment or recovery. Join the current saved
+    # assessment back to its request, even when the environment was checked later.
+    if not {"id", "created", "status"} <= _columns(db, "repair_jobs") or not {
+        "repair_id",
+        "status",
+    } <= _columns(db, "repair_verifications"):
+        return None
+    counts = Counter(
+        dict(
+            db.execute(
+                "SELECT v.status, count(*) FROM repair_jobs r JOIN repair_verifications v "
+                "ON v.repair_id=printf('RF-%04d',r.id) "
+                "WHERE r.status='merged' AND r.created>? AND r.created<=? GROUP BY v.status",
+                (start, end),
+            )
+        )
+    )
+    return {
+        "tracked": counts.total(),
+        "verified": counts["verified"],
+        "recurred": counts["recurred"],
+        "rolled_back": counts["rolled_back"],
+    }
+
+
 def _period(db, start, end):
     repairs = _counts(db, "repair_jobs", start, end)
     fixes = _counts(db, "review_fixes", start, end)
@@ -145,6 +171,7 @@ def _period(db, start, end):
         "reviews": _reviews(db, start, end),
         "ratings": _ratings(db, start, end),
         "repairs": {"total": repairs.total(), "merged": repairs["merged"]},
+        "verification": _verification(db, start, end),
         "fixes": {"total": fixes.total(), "pushed": fixes["pushed"]},
         "scans": {
             "complete": scans["complete"],
@@ -184,6 +211,7 @@ def outcomes_text(report):
         period = report[key]
         reviews, ratings = period["reviews"], period["ratings"]
         scans, fixes, repairs = period["scans"], period["fixes"], period["repairs"]
+        verification = period["verification"]
         lines += [
             f"{label} {report['days']} days",
             f"  Reviews   {reviews['finished']} of {reviews['total']} finished · {reviews['limited']} limited"
@@ -202,6 +230,14 @@ def outcomes_text(report):
             f"  Changes   {repairs['merged']}/{repairs['total']} repairs merged"
             f" · {fixes['pushed']}/{fixes['total']} review fixes pushed",
         ]
+        if verification is not None:
+            lines.append(
+                f"  Recovery  {verification['verified']} verified out of {repairs['merged']} merged"
+                f" · {verification['recurred']} recurred · {verification['rolled_back']} rolled back"
+                f" · {verification['tracked']} tracked"
+            )
+        else:
+            lines.append("  Recovery  no deployment verification history")
         if reviews["truncated"]:
             lines.append(f"  Review counts cover only the latest {_LIMIT:,} requests in this window.")
     return "\n".join(lines)

@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .review_report import split_finding
-from .reviews import review_snapshot
+from .reviews import review_history
 
 _CHOICES = (None, "confirmed", "false_positive")
 
@@ -89,7 +89,7 @@ def save_assessment(config, body):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         # Validate the finding, active revision and current repository scope under the same write lock.
-        jobs = review_snapshot(config, db)["pr_reviews"]
+        _, jobs, _ = review_history(config, db)
         for job, entry in attach_assessments(db, jobs):
             if entry["id"] == body["id"]:
                 return _record(db, job, entry, body)

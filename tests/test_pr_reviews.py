@@ -14,7 +14,7 @@ from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs
 from opswatch.review_comment import _body, _review
-from opswatch.review_report import BatchReport, merge_anchors
+from opswatch.review_report import BatchReport, citation_guide, merge_anchors
 from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -248,6 +248,30 @@ async def test_both_reviewers_run_concurrently_in_separate_directories(workspace
         result = await run_review(workspace)
     assert result["status"] == "passed", result
     assert len(directories) == 2
+
+
+async def test_long_unicode_report_keeps_problem_correction_and_check_on_dashboard_and_github(
+    workspace, commands
+):
+    issue = finding("Negative stock. " + "ខ" * 1000)
+    issue.update(fix="Reserve stock. " + "🍎" * 600, verify="Race two orders. " + "🌱" * 600)
+    commands.results[0].update(verdict="changes_requested", findings=[issue])
+    result = await run_review(workspace)
+    assert result["status"] == "changes_requested"
+    rendered = result["reviews"][0]["findings"][0]
+    assert len(rendered) <= 600
+    assert "cart.py:1 — Negative stock." in rendered
+    assert " Fix: Reserve stock." in rendered and " Verify: Race two orders." in rendered
+    public = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "Negative stock." in public and "Reserve stock." in public and "Race two orders." in public
+
+
+def test_compacting_a_long_finding_never_recovers_redacted_contents():
+    issue = finding("Private details " + "x" * 1000 + " token=demo-private-value")
+    report = BatchReport.model_validate(
+        {"verdict": "changes_requested", "summary": "Review completed.", "findings": [issue]}
+    ).record(DIFF)
+    assert report["findings"] == ["[Medium][Correctness] cart.py:1 [redacted]"]
 
 
 async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, commands):
@@ -1034,6 +1058,38 @@ async def test_lockfile_only_review_has_a_concrete_next_step_and_no_call(workspa
     assert "scan the exact commit" in result["error"] and not commands.prompts
 
 
+def test_citation_guide_uses_only_visible_lines_and_omits_an_oversized_index():
+    patch = (
+        "diff --git a/a.py b/a.py\n@@ -8,2 +9,5 @@\n"
+        " original\n-before\n+[line omitted]\n+first\n+second\n+third\n"
+    )
+    guide = citation_guide(patch)
+    assert json.loads(guide.splitlines()[-1]) == {"a.py": {"LEFT": [[9, 9]], "RIGHT": [[11, 13]]}}
+    assert "before" not in guide and "line omitted" not in guide
+    assert not citation_guide("".join(patch.replace("a.py", f"{i}.py") for i in range(200)))
+
+
+async def test_citation_correction_cannot_swap_security_controls(workspace, commands):
+    issue = finding("Private draft.", line=51, category="Security")
+    response = {"verdict": "changes_requested", "findings": [issue], "summary": "Private observation."}
+    commands.results[1] = {**response, "security": {**CHECKS, "privacy": "finding"}}
+    commands.results.append(
+        {**response, "findings": [{**issue, "line": 1}], "security": {**CHECKS, "access": "finding"}}
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    assert len(commands.prompts) == 3 and "Private observation" not in commands.prompts[2]
+    assert "Private draft" not in commands.prompts[2] and '["privacy"]' in commands.prompts[2]
+
+
+async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspace, commands):
+    commands.results[1]["security"] = {"private-field-name": "private-model-data"}
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    assert "security checklist" in str(result) and len(commands.prompts) == 2
+    assert "private-field-name" not in str(result) and "private-model-data" not in str(result)
+
+
 @pytest.mark.parametrize(
     "outcome", ["valid", "dropped", "wrong-category", "still-invalid", "disabled", "stale"]
 )
@@ -1063,6 +1119,7 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     if len(commands.prompts) == 3:
         assert commands.prompts[-1].startswith("Citation correction.")
         assert "cart.py:51" not in commands.prompts[-1]
+        assert '"cart.py":{"LEFT":[[1,1]],"RIGHT":[[1,1]]}' in commands.prompts[-1]
     assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
     assert "_citation" not in str(result)
     metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])

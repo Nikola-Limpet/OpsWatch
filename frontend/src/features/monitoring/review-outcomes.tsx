@@ -39,6 +39,7 @@ interface Period {
   };
   ratings: { confirmed: number; false_positive: number };
   repairs: { total: number; merged: number };
+  verification: { tracked: number; verified: number; recurred: number; rolled_back: number } | null;
   fixes: { total: number; pushed: number };
   scans: { complete: number; partial: number; stopped: number };
 }
@@ -56,7 +57,7 @@ function runtime(ms: number | null) {
   return `${(ms / 60000).toFixed(1)} min`;
 }
 
-function measurements({ reviews: r, ratings, repairs, fixes, scans }: Period) {
+function measurements({ reviews: r, ratings, repairs, verification, fixes, scans }: Period) {
   const rated = ratings.confirmed + ratings.false_positive;
   return {
     'Reviews finished': `${r.finished} of ${r.total}`,
@@ -89,6 +90,10 @@ function measurements({ reviews: r, ratings, repairs, fixes, scans }: Period) {
       : 'Unrated',
     'Review fixes pushed': `${fixes.pushed} of ${fixes.total}`,
     'Incident repairs merged': `${repairs.merged} of ${repairs.total}`,
+    'Verified recoveries': verification
+      ? `${verification.verified} of ${repairs.merged} merged` : 'Untracked',
+    'Recurrences': verification?.recurred ?? 'Untracked',
+    'Rollbacks': verification?.rolled_back ?? 'Untracked',
     'Complete scans': scans.complete,
     'Partial scans': scans.partial,
     'Stopped scans': scans.stopped,

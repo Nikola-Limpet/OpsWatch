@@ -150,6 +150,29 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
     assert "latest 1 requests" in outcomes_text(limited)
 
 
+def test_only_matched_merged_repairs_can_count_as_verified(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    assert outcomes(config)["current"]["verification"] is None
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute("CREATE TABLE repair_jobs(id INTEGER PRIMARY KEY, status TEXT, created REAL)")
+        db.execute("CREATE TABLE repair_verifications(repair_id TEXT PRIMARY KEY, status TEXT)")
+        for i, status in enumerate(("verified", "recurred", "rolled_back", "unknown", "verified"), 1):
+            db.execute("INSERT INTO repair_jobs VALUES(?,?,?)", (i, "merged" if i < 5 else "pr_open", NOW))
+            db.execute("INSERT INTO repair_verifications VALUES(?,?)", (f"RF-{i:04d}", status))
+        db.execute("INSERT INTO repair_jobs VALUES(90001,'merged',?)", (NOW - 7 * DAY,))
+        db.execute("INSERT INTO repair_verifications VALUES('RF-90001','verified')")
+        db.execute("INSERT INTO repair_verifications VALUES('RF-90909','verified')")
+    result = outcomes(config)
+    assert result["current"]["verification"] == {
+        "tracked": 4,
+        "verified": 1,
+        "recurred": 1,
+        "rolled_back": 1,
+    }
+    assert result["previous"]["verification"]["verified"] == 1
+    assert "1 verified out of 4 merged" in outcomes_text(result)
+
+
 def seed(config, store):
     queue = PullRequests(config, store)
     queue.enqueue("cart", 4)

@@ -46,18 +46,21 @@ def test_empty_or_absent_fallback_in_unchanged_context_is_safe(name, line, allow
     ],
 )
 def test_changes_values_and_extra_source_still_block_full_review(line):
+    raw = patch(line)
     with pytest.raises(ValueError):
-        prepare_review(patch(line), allow_partial=False)
+        prepare_review(raw, allow_partial=False)
 
 
 @pytest.mark.parametrize(("old", "name"), [("a.txt", "a.ts"), ("a.ts", "a.txt"), ("a.yml", "a.yml")])
 def test_require_source_extensions_on_both_sides(old, name):
+    raw = patch(name=name, old=old)
     with pytest.raises(ValueError):
-        prepare_review(patch(name=name, old=old), allow_partial=False)
+        prepare_review(raw, allow_partial=False)
 
 
 @pytest.mark.parametrize("secret", ["FALLBACK_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", CONTEXT + "\n-before();"])
 def test_independently_detected_secret_is_never_exempt(monkeypatch, secret):
     monkeypatch.setenv("SERVICE_PRIVATE_KEY", secret)
+    raw = patch()
     with pytest.raises(ValueError):
-        prepare_review(patch(), allow_partial=False)
+        prepare_review(raw, allow_partial=False)

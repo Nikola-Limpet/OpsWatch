@@ -241,6 +241,32 @@ def _recent_investigations(db, targets):
     return investigations
 
 
+def _query_history(db, targets):
+    # Older monitor databases have only the latest interval.
+    if not targets or not db.execute("SELECT 1 FROM sqlite_master WHERE name='query_history'").fetchone():
+        return {}
+    trends = {}
+    for point in db.execute(
+        "SELECT target,key,bucket,round(total_ms/calls,2) AS mean FROM query_history "
+        "WHERE bucket > ? ORDER BY bucket",
+        (time.time() - 86400,),
+    ):
+        if point["target"] in targets:
+            trends.setdefault((point["target"], point["key"]), []).append([point["bucket"], point["mean"]])
+    return trends
+
+
+def _service_queries(service, trends):
+    for check in service["checks"]:
+        if check["kind"] != "query performance":
+            continue
+        query = {**check, "name": service["name"]}
+        history = trends.get((service["id"], check["key"]))
+        if history:
+            query["history"] = history
+        yield query
+
+
 def _observations(target, checks, now, live):
     observations = []
     for row in checks:
@@ -350,6 +376,7 @@ def _project_groups(config, services):
 def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
+    trends = {}
     checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
     worker_heartbeat = None
     state = {}
@@ -375,6 +402,7 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
             heartbeat = state.get("heartbeat")
             worker_heartbeat = state.get("repair_heartbeat")
             checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
+            trends = _query_history(db, targets)
             open_items = [
                 dict(r)
                 for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
@@ -403,11 +431,7 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
     for target in targets.values():
         service = _service_snapshot(target, checks, open_items, now, live)
         services.append(service)
-        queries.extend(
-            {**check, "name": service["name"]}
-            for check in service["checks"]
-            if check["kind"] == "query performance"
-        )
+        queries.extend(_service_queries(service, trends))
     order = {"critical": 0, "warning": 1, "unknown": 2, "stale": 3, "healthy": 4}
     services.sort(key=lambda s: (order[s["status"]], s["name"].lower()))
     summary = {

@@ -68,7 +68,7 @@ targets:
     dsn_env: NEON_DATABASE_URL
     interval_seconds: 300
     slow_ms: 200
-    min_query_calls: 5
+    min_query_calls: 5  # Alert evaluation only. Smaller positive intervals are recorded.
   - id: example-vps
     name: Example VPS
     enabled: false

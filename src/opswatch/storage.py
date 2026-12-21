@@ -67,6 +67,10 @@ class Store:
                 title TEXT, evidence TEXT, checked REAL,
                 PRIMARY KEY(target, key)
             );
+            CREATE TABLE IF NOT EXISTS query_history (
+                bucket INTEGER, target TEXT, key TEXT, calls INTEGER, total_ms REAL,
+                PRIMARY KEY(bucket, target, key)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS incidents (
                 id INTEGER PRIMARY KEY, target TEXT, key TEXT, kind TEXT,
                 severity TEXT, title TEXT, evidence TEXT, action TEXT, next_step TEXT,
@@ -194,12 +198,38 @@ class Store:
                 (f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
             )
 
-    def save_query_baseline(self, target: str, counters: dict, sampled_at: float):
+    def save_query_baseline(
+        self, target: str, counters: dict, sampled_at: float, low_volume: list[Observation]
+    ):
         with self.db as db:
             db.executemany(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
                 [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
             )
+
+            # Below the alert threshold, keep measuring without advancing recovery
+            # or replacing the last qualifying sample of a still-open incident.
+            for item in low_volume:
+                if db.execute(
+                    "SELECT 1 FROM incidents WHERE target=? AND key=? AND status='open'", (target, item.key)
+                ).fetchone():
+                    self._record_query_history(item, sampled_at)
+                else:
+                    self._save_check(item, json.dumps(sanitize(item.evidence)), sampled_at)
+
+    def _record_query_history(self, item: Observation, now: float):
+        calls = item.evidence.get("interval_calls")
+        total = item.evidence.get("interval_total_ms")
+        if not isinstance(calls, int) or calls <= 0 or not isinstance(total, (int, float)):
+            return
+        bucket = int(now) // 900 * 900
+        self.db.execute("DELETE FROM query_history WHERE bucket <= ?", (bucket - 86400,))
+        self.db.execute(
+            """INSERT INTO query_history VALUES (?,?,?,?,?)
+            ON CONFLICT(bucket,target,key) DO UPDATE SET
+            calls=calls+excluded.calls, total_ms=total_ms+excluded.total_ms""",
+            (bucket, item.target, item.key, calls, total),
+        )
 
     def observe_query_poll(self, target: Target, items: list[Observation], config: Config, started: float):
         """Only uninterrupted, comparable polls can quiet an unmeasured query."""
@@ -366,6 +396,8 @@ class Store:
                 now,
             ),
         )
+        if item.kind == "query performance":
+            self._record_query_history(item, now)
         return failures, successes
 
     def _apply_sample(self, item, config, row, evidence, now):

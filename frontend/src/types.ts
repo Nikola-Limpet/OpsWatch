@@ -204,6 +204,7 @@ export interface Repair {
   title?: string;
 }
 export interface QuerySample extends Check {
+  history?: [number, number][];
   name: string;
   target?: string;
 }

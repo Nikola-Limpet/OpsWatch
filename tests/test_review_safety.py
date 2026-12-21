@@ -445,8 +445,9 @@ def test_fixture_address_allowed_in_test_paths(name):
     "name", ["contest/a.py", "test_.py", "src/mytest_a.py", "a.spec.ts.bak", "a.test.json"]
 )
 def test_similarly_named_production_files_still_hide_addresses(name):
+    raw = patch(name, '+account(email="alice@example.invalid")')
     with pytest.raises(ValueError):
-        prepare_review(patch(name, '+account(email="alice@example.invalid")'), allow_partial=False)
+        prepare_review(raw, allow_partial=False)
 
 
 def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_changes():

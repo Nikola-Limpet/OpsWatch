@@ -18,6 +18,11 @@ _HEADERS = {
     ".otf": (12, (b"OTTO", b"\0\x01\0\0")),
     ".ttc": (12, (b"ttcf",)),
 }
+_END_MARKERS = {
+    ".png": b"\0\0\0\0IEND\xaeB\x60\x82",
+    ".jpg": b"\xff\xd9",
+    ".jpeg": b"\xff\xd9",
+}
 _CODE = (b"\x7fELF", b"MZ", b"#!", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
 _RULES = {
     "ASSET-CODE": ("high", "Executable header in an image or font. Verify the source before using it."),
@@ -41,6 +46,9 @@ def _issue(ext: str, data: bytes) -> str | None:
         return "ASSET-SIZE"
     if ext == ".png" and data[8:16] != b"\0\0\0\rIHDR":
         return "ASSET-HEADER"
+    end = _END_MARKERS.get(ext)
+    if end and (len(data) < minimum + len(end) or not data.endswith(end)):
+        return "ASSET-SIZE"
     if ext == ".webp":
         if data[8:12] != b"WEBP" or data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
             return "ASSET-HEADER"

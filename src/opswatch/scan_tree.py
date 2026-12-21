@@ -172,8 +172,7 @@ async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree
             continue
         if not 0 <= length <= MAX_FILE or used + length > MAX_TREE:
             tree.skipped["size limits"] += 1
-            if length > MAX_FILE:
-                tree.assets.inspect(name, mode == "100755", None)
+            tree.assets.inspect(name, mode == "100755", None)
             continue
         if batch and (size + length > MAX_FILE or len(batch) >= 512):
             await flush()

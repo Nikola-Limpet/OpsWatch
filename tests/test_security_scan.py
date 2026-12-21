@@ -159,11 +159,46 @@ async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(t
     assert "ASSET-CODE" not in json.dumps(summary)
 
 
+async def test_tree_budget_keeps_executable_asset_warning_without_reading_the_blob(tmp_path, monkeypatch):
+    repo, out = tmp_path / "repo", tmp_path / "snapshot"
+    make_repository(repo, {"a.txt": b"first", "b.jpg": b"\xff\xd8\xff\xe1\xff\xd9"})
+    git(repo, "update-index", "--chmod=+x", "b.jpg")
+    git(repo, "commit", "-qm", "mode")
+    monkeypatch.setattr(scan_tree, "MAX_TREE", 10)
+    tree = await materialize(repo, out)
+    assert tree.paths == {"a.txt"}
+    assert tree.skipped == {"size limits": 1}
+    assert tree.assets.checked == 0
+    assert tree.assets.issues == [("b.jpg", "ASSET-MODE"), ("b.jpg", "ASSET-LIMIT")]
+    assert not (out / "b.jpg").exists()
+    assert summarize(DOCUMENT, tree, out, time.time())["status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "name,content",
+    [
+        (
+            "image.png",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + bytes(17) + bytes.fromhex("0000000049454e44ae426082"),
+        ),
+        ("photo.JPG", b"\xff\xd8\xff\xe1image\xff\xd9"),
+        ("photo.jpeg", b"\xff\xd8\xff\xe1image\xff\xd9"),
+    ],
+)
+def test_asset_end_markers_detect_truncation_and_extra_bytes(name, content):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, content)
+    assert not tree.assets.issues
+    for damaged in (content[:-1], content + b"trailing-data"):
+        tree.assets.inspect(name, False, damaged)
+    assert tree.assets.issues == [(name, "ASSET-SIZE")] * 2
+    tree.assets.inspect(name, False, b"#!/bin/false")
+    assert tree.assets.issues[-1] == (name, "ASSET-CODE")
+
+
 @pytest.mark.parametrize(
     "name,prefix",
     [
-        ("pixel.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
-        ("photo.jpeg", b"\xff\xd8\xff\xe1"),
         ("pixel.gif", b"GIF89a"),
         ("note.ttf", b"\0\x01\0\0"),
         ("note.otf", b"OTTO"),

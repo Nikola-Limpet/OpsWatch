@@ -193,8 +193,9 @@ submodules, unsupported paths, files over 16 MiB and entries beyond 50,000 files
 512 MiB are counted as omissions. Very large Git trees and reports can fail the scan.
 The worker also compares image and font headers with file extensions, checks minimum
 header sizes and flags Git execute permissions. This covers PNG, JPEG, GIF, WebP, BMP,
-ICO, WOFF, WOFF2, TTF, OTF and TTC. WebP and WOFF files also get a declared-length
-check. Filter by **Image or font** to inspect a mismatch locally. The worker reads
+ICO, WOFF, WOFF2, TTF, OTF and TTC. The worker checks the end markers of PNG and JPEG
+files and the declared lengths of WebP and WOFF files. A size limit still allows a
+check of Git execute permissions. Filter by **Image or font** to inspect a mismatch locally. The worker reads
 committed bytes without rendering them. These checks cannot establish that a binary
 is safe to open, and text checks have limited coverage on binaries.
 

@@ -36,6 +36,14 @@ _RULES = {
 }
 
 
+def _webp_issue(data: bytes) -> str | None:
+    if data[8:12] != b"WEBP" or data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
+        return "ASSET-HEADER"
+    if int.from_bytes(data[4:8], "little") + 8 != len(data):
+        return "ASSET-SIZE"
+    return None
+
+
 def _issue(ext: str, data: bytes) -> str | None:
     minimum, prefixes = _HEADERS[ext]
     if data.startswith(_CODE):
@@ -50,10 +58,7 @@ def _issue(ext: str, data: bytes) -> str | None:
     if end and (len(data) < minimum + len(end) or not data.endswith(end)):
         return "ASSET-SIZE"
     if ext == ".webp":
-        if data[8:12] != b"WEBP" or data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
-            return "ASSET-HEADER"
-        if int.from_bytes(data[4:8], "little") + 8 != len(data):
-            return "ASSET-SIZE"
+        return _webp_issue(data)
     if ext in {".woff", ".woff2"} and int.from_bytes(data[8:12], "big") != len(data):
         return "ASSET-SIZE"
     return None

@@ -16,6 +16,7 @@ from .codex_runtime import codex_model
 from .config import Config, Target, load_config, relay_origin
 
 _REDIRECTS = {301, 302, 303, 307, 308}
+_HTTPS = "https://"
 
 
 def _loopback(host: str | None) -> bool:
@@ -125,7 +126,7 @@ def _login_redirect(location):
 
 def vercel_sso_challenge(requested: str, status: int | None, location: str) -> bool:
     """Only authorize a second anonymous GET to the original URL. Never accept a redirect as denial."""
-    if status != 302 or not requested.startswith("https://") or len(location) > 4096:
+    if status != 302 or not requested.startswith(_HTTPS) or len(location) > 4096:
         return False
     try:
         redirect = urlsplit(location)
@@ -146,18 +147,18 @@ def vercel_sso_challenge(requested: str, status: int | None, location: str) -> b
 
 def relay_sso_challenge(requested: str, status: int | None, location: str) -> bool:
     """A sign-in gateway may give JSON clients an explicit 401 or 403 on the same path."""
-    if status not in _REDIRECTS or not requested.startswith("https://") or len(location) > 4096:
+    if status not in _REDIRECTS or not requested.startswith(_HTTPS) or len(location) > 4096:
         return False
     if not location.isascii() or any(c.isspace() or c == "\\" or not c.isprintable() for c in location):
         return False
-    if not location.startswith("https://") or not _login_redirect(location):
+    if not location.startswith(_HTTPS) or not _login_redirect(location):
         return False
     redirect = urlsplit(location)
     if redirect.hostname == "vercel.com" or "sso-api" in redirect.path.casefold().split("/"):
         # Never fall through to generic login handling on a malformed Vercel challenge.
         return vercel_sso_challenge(requested, status, location)
     try:
-        relay_origin(f"https://{redirect.netloc}")
+        relay_origin(_HTTPS + redirect.netloc)
     except ValueError:
         return False
     return "%" not in redirect.netloc and not redirect.fragment

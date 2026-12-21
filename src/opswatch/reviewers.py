@@ -543,17 +543,20 @@ def _can_correct(invalid, by_role):
 async def _review_batches(prepared, context, by_role, submit, on_progress, retry, metrics):
     completed = corrections = 0
     failed = False
-    if on_progress:
-        await on_progress(prepared.progress(completed))
+
+    async def report_progress(*, check_revision=False):
+        if on_progress:
+            await on_progress(prepared.progress(completed, corrections), check_revision=check_revision)
+
+    await report_progress()
     for index, batch in enumerate(prepared.batches):
         metrics.batches += 1
         invalid, failed = await _review_batch(prepared, context, by_role, submit, batch)
         if retry and not corrections and _can_correct(invalid, by_role):
             role, expected = next(iter(invalid.items()))
             corrections = 1
-            if on_progress:
-                # Recheck authorization and the pinned revision before the extra call.
-                await on_progress(prepared.progress(completed, corrections), check_revision=True)
+            # Recheck authorization and the pinned revision before the extra call.
+            await report_progress(check_revision=True)
             prompt = _correction_prompt(expected, batch, role, prepared, context, by_role[role][:-1])
             metrics.citation_retries += 1
             corrected = await submit(role, prompt, batch, expected=expected)
@@ -567,11 +570,7 @@ async def _review_batches(prepared, context, by_role, submit, on_progress, retry
             break
         if all(reports[-1]["verdict"] != "blocked" for reports in by_role.values()):
             completed += 1
-        if on_progress:
-            await on_progress(
-                prepared.progress(completed, corrections),
-                check_revision=index + 1 < len(prepared.batches),
-            )
+        await report_progress(check_revision=index + 1 < len(prepared.batches))
     if completed < len(prepared.batches) and metrics.stop_reason is None:
         metrics.note_stop("invalid_response" if failed else "report_blocked")
     return completed, corrections

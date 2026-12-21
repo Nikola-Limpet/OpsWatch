@@ -699,7 +699,13 @@ class PullRequests:
         limits["retry_review_citation"] = active.retry_review_citation and saved.retry_review_citation
         return self.config.model_copy(update={"repair": active.model_copy(update=limits)})
 
-    def _start(self, job, identity, revision):
+    def _start(self, job, identity, revision, desktop_viewer):
+        if (
+            desktop_viewer
+            and self.signatures_required()
+            and job.get("_signed_revision") != (revision.base, revision.head)
+        ):
+            raise ValueError("Signature policy changed. Request a new review.")
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
             limit = self._check_request(job)
@@ -802,13 +808,7 @@ class PullRequests:
 
             def begin_review():
                 nonlocal started
-                if (
-                    desktop_viewer
-                    and self.signatures_required()
-                    and job.get("_signed_revision") != (revision.base, revision.head)
-                ):
-                    raise ValueError("Signature policy changed. Request a new review.")
-                self._start(job, identity, revision)
+                self._start(job, identity, revision, desktop_viewer)
                 started = True
 
             async def progress(counts, *, check_revision=False):

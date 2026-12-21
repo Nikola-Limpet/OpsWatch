@@ -312,7 +312,7 @@ async def test_limit_rechecked_on_start_after_configuration_change(account, revi
     other = jobs.claim()
     jobs.config.repair.max_reviews_per_day = 1
     with pytest.raises(ValueError, match="Waiting for a review slot"):
-        jobs._start(other, int(other["id"][3:]), Revision(BASE, NEW, 1, "main", 1, 1))
+        jobs._start(other, int(other["id"][3:]), Revision(BASE, NEW, 1, "main", 1, 1), None)
     reviewer.assert_awaited_once()
 
 

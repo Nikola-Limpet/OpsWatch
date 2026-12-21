@@ -335,16 +335,16 @@ class Repairs:
         self.config, self.store = config, store
         self._saved_revision = None
         self._saved_config = config
-        store.db.execute(f"""CREATE TABLE IF NOT EXISTS {self.TABLE} (
-            id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
-            status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
-            payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
-        if self.TABLE == "repair_jobs":
-            index_merged_repairs(store.db)
-            store.db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
-                job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
-                attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")
-        store.db.commit()
+        with store.db as db:
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {self.TABLE} (
+                id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
+                status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
+            if self.TABLE == "repair_jobs":
+                index_merged_repairs(db)
+                db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
+                    job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
+                    attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")
 
     @classmethod
     def decode(cls, row):

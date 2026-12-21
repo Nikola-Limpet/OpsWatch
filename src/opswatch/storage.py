@@ -27,6 +27,36 @@ def index_merged_repairs(db):
     db.execute(f"""CREATE INDEX IF NOT EXISTS merged_repair_conditions ON repair_jobs(
         json_extract(payload,'$.evidence.target'),json_extract(payload,'$.evidence.key'),
         {MERGED_ORDER},printf('RF-%04d',id)) WHERE status='merged' AND json_valid(payload)""")
+    if db.execute("PRAGMA table_info(unverified_merges)").fetchone():
+        return
+    # Distinguish a new merge from an expired verification. Keep just the IDs
+    # awaiting a first assessment. Older workers also write through these triggers.
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    if db.execute("PRAGMA table_info(unverified_merges)").fetchone():
+        return
+    db.execute("CREATE TABLE unverified_merges (job_id INTEGER PRIMARY KEY)")
+    db.execute("""INSERT INTO unverified_merges
+        SELECT id FROM repair_jobs j WHERE status='merged' AND json_valid(payload)
+        AND NOT EXISTS (SELECT 1 FROM repair_verifications WHERE repair_id=printf('RF-%04d',j.id))""")
+    for name, event, guard in (
+        ("created", "INSERT", "NEW.status='merged'"),
+        ("changed", "UPDATE OF status,payload", "NEW.status='merged' OR OLD.status='merged'"),
+    ):
+        db.execute(f"""CREATE TRIGGER merge_{name} AFTER {event} ON repair_jobs
+            WHEN {guard}
+            BEGIN
+                DELETE FROM unverified_merges WHERE job_id=NEW.id;
+                INSERT INTO unverified_merges SELECT NEW.id
+                WHERE NEW.status='merged' AND json_valid(NEW.payload)
+                AND NOT EXISTS (SELECT 1 FROM repair_verifications
+                                WHERE repair_id=printf('RF-%04d',NEW.id));
+            END""")
+    db.execute("""CREATE TRIGGER merge_removed AFTER DELETE ON repair_jobs
+        BEGIN DELETE FROM unverified_merges WHERE job_id=OLD.id; END""")
+    db.execute("""CREATE TRIGGER merge_assessed AFTER INSERT ON repair_verifications
+        BEGIN DELETE FROM unverified_merges WHERE job_id=CAST(substr(NEW.repair_id,4) AS INTEGER)
+              AND printf('RF-%04d',job_id)=NEW.repair_id; END""")
 
 
 async def retry_write(operation, /, *args, max_attempts=None, threaded=False, **kwargs):
@@ -155,7 +185,8 @@ class Store:
         # On upgrade, monitoring may be the first (or only) worker started.
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(repair_jobs)")}
         if {"payload", "status", "updated", "id"} <= columns:
-            index_merged_repairs(self.db)
+            with self.db:
+                index_merged_repairs(self.db)
         self._initialize_incident_sequence()
 
     def _initialize_incident_sequence(self):

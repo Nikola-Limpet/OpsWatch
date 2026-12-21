@@ -2739,7 +2739,7 @@ def test_prune_respects_merge_order_active_work_and_owner_decisions(tmp_path):
     store.close()
 
 
-def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp_path):
+def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp_path, monkeypatch):
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
     tracker = VerificationTracker(cfg, store)
@@ -2759,11 +2759,85 @@ def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp
     store.close()
     store = Store(cfg.data_dir)
     tracker = VerificationTracker(cfg, store)
+    decoded = []
+    original = verification._decode_repair_row
+
+    def capture(row):
+        decoded.append(row["id"])
+        return original(row)
+
+    monkeypatch.setattr(verification, "_decode_repair_row", capture)
     tracker.reconcile(target_id="web")
+    store.set("heartbeat", time.time())
     tracker.reconcile()
+    assert decoded == [3, 3]
     assert [row["repair_ref"] for row in tracker.list()] == ["RF-0003"]
     assert store.db.execute("SELECT count(*) FROM repair_jobs").fetchone()[0] == 3
+    # A previously unseen merge can be older than the retention period. It
+    # still needs a first assessment, even if it belongs to a different target.
+    with store.db as db:
+        db.execute(
+            "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+            "SELECT 'OW-0004',repository,status,created,updated,"
+            "json_set(payload,'$.evidence.target','other','$.evidence.id',4,'$.evidence.ref','OW-0004') "
+            "FROM repair_jobs WHERE id=1"
+        )
+    assert tracker.reconcile(target_id="web")[0]["repair_ref"] == "RF-0003"
+    assert db.execute("SELECT job_id FROM unverified_merges").fetchone()[0] == 4
+    cfg.targets.append(cfg.targets[0].model_copy(update={"id": "other"}))
+    (delayed,) = tracker.reconcile(target_id="other")
+    assert delayed["repair_ref"] == "RF-0004"
+    assert db.execute("SELECT job_id FROM unverified_merges").fetchone() is None
     store.close()
+
+
+def test_upgrade_tracks_only_unassessed_merges_and_preserves_atomicity(tmp_path):
+    cfg = _config(tmp_path)
+    now = time.time()
+    with closing(Store(cfg.data_dir)) as store:
+        _create_merged_repair(cfg, store, now=now - 120)
+        VerificationTracker(cfg, store).reconcile(now=now)
+        # Reproduce the pre-upgrade tables with one assessed and one waiting merge.
+        with store.db as db:
+            for name in ("merge_created", "merge_changed", "merge_removed", "merge_assessed"):
+                db.execute(f"DROP TRIGGER {name}")
+            db.execute("DROP TABLE unverified_merges")
+            db.execute(
+                "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+                "SELECT 'OW-0002',repository,status,created,updated,payload FROM repair_jobs WHERE id=1"
+            )
+    with closing(Store(cfg.data_dir)) as store:
+        db = store.db
+
+        def waiting():
+            return [r[0] for r in db.execute("SELECT job_id FROM unverified_merges")]
+
+        assert waiting() == [2]
+        db.execute("UPDATE repair_jobs SET status='closed' WHERE id=2")
+        assert not waiting()
+        db.rollback()
+        assert waiting() == [2]
+        db.execute("DELETE FROM repair_jobs WHERE id=2")
+        assert not waiting()
+        db.rollback()
+        with db:
+            db.execute("UPDATE repair_jobs SET payload='bad JSON' WHERE id=2")
+            assert not waiting()
+            db.execute(
+                "UPDATE repair_jobs SET payload=(SELECT payload FROM repair_jobs WHERE id=1) WHERE id=2"
+            )
+        assert waiting() == [2]
+        with db:
+            db.execute(
+                "INSERT INTO repair_verifications SELECT 'RF-0002',incident_ref,target,"
+                "environment,condition_key,incident_kind,status,updated,payload "
+                "FROM repair_verifications WHERE repair_id='RF-0001'"
+            )
+            assert not waiting()
+            db.rollback()
+        assert waiting() == [2]
+        VerificationTracker(cfg, store).reconcile(now=now + 10)
+        assert not waiting()
 
 
 def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path, monkeypatch):

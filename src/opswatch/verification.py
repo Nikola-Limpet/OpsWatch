@@ -1620,7 +1620,7 @@ def prune_verifications(store: Store, cutoff: float, targets: list[Target] | Non
     db = store.db
     # A late owner acknowledgement can make an older merge look newer by update time.
     # Use the same ordering as _merge_rank, including the numeric RF tie-break.
-    removed = db.execute(
+    db.execute(
         """
         DELETE FROM repair_verifications
         WHERE updated<? AND status IN ('verified','rolled_back','recurred')
@@ -1636,14 +1636,7 @@ def prune_verifications(store: Store, cutoff: float, targets: list[Target] | Non
         AND (status!='recurred' OR json_extract(payload,'$.recurrence.auto_repair_paused')=0)
         """,
         (cutoff,),
-    ).rowcount
-    if removed:
-        # Historical merged jobs remain in the repair audit log. A single watermark
-        # prevents re-importing expired, superseded verifications on every restart.
-        floor = max(cutoff, store.get("verification_history_cutoff", 0))
-        db.execute(
-            "INSERT OR REPLACE INTO state VALUES ('verification_history_cutoff',?)", (json.dumps(floor),)
-        )
+    )
     db.execute("""
         DELETE FROM known_working_revisions WHERE id IN (
             SELECT id FROM (
@@ -1729,11 +1722,8 @@ def _candidate_ids(store, targets, version):
                 ORDER BY {MERGED_ORDER} LIMIT 1
             ) FROM conditions c
             UNION ALL
-            SELECT j.id FROM repair_jobs j WHERE j.status='merged' AND json_valid(j.payload)
-            AND json_extract(j.payload,'$.evidence.target') IN scope
-            AND NOT EXISTS (
-                SELECT 1 FROM repair_verifications v WHERE v.repair_id=printf('RF-%04d',j.id)
-            )
+            SELECT j.id FROM unverified_merges m CROSS JOIN repair_jobs j
+            WHERE j.id=m.job_id AND json_extract(j.payload,'$.evidence.target') IN scope
         """,
         (json.dumps(list(targets)),),
     )
@@ -1775,11 +1765,10 @@ def _reconciliation_jobs(store: Store, targets: dict[str, Target], version: int)
             latest[condition] = rank
         candidates.append((job, prior, saved, condition, rank))
 
-    cutoff = store.get("verification_history_cutoff", 0)
     work = []
     for job, prior, saved, condition, rank in candidates:
         current = latest.get(condition) == rank
-        if current or (prior is None and rank[0] >= cutoff):
+        if current or prior is None:
             work.append(_VerificationJob(job, prior, saved, condition[1], current))
     return work
 

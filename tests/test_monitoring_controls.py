@@ -406,7 +406,7 @@ async def test_diagnosis_waiting_for_lock_does_not_start_after_disable(workspace
             calls.append(args)
             return "Suggestion"
 
-        monkeypatch.setattr(service.agent, "diagnose", diagnose)
+        monkeypatch.setattr(service.agent, "diagnose_result", diagnose)
         await service.auto_lock.acquire()
         task = asyncio.create_task(service.auto_diagnose(item))
         await asyncio.sleep(0)

@@ -1,0 +1,216 @@
+"""Follow slow queries across measured recovery, partial coverage and quiet windows."""
+
+import json
+import time
+from contextlib import closing
+
+import httpx
+import pytest
+
+from opswatch.config import Config
+from opswatch.dashboard import snapshot
+from opswatch.formatting import incident_message, status_message
+from opswatch.service import Service
+from opswatch.storage import Store
+
+
+class Statistics:
+    def __init__(self):
+        self.reset = "first"
+        self.calls = 100
+        self.elapsed = 10000
+        self.visible = self.available = self.identified = True
+        self.change_during_read = False
+        self.now = 1000000.0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def connect(self, *args, **kwargs):
+        assert "default_transaction_read_only=on" in kwargs["options"]
+        return self
+
+    def cursor(self):
+        return self
+
+    async def execute(self, sql):
+        self.sql = sql
+
+    async def fetchone(self):
+        return {"exists": self.available} if "EXISTS" in self.sql else {"stats_reset": self.reset}
+
+    async def fetchall(self):
+        assert "LIMIT 200" in self.sql
+        if self.change_during_read:
+            self.reset = "changed"
+        if not self.visible:
+            return []
+        return [
+            {
+                "userid": "1",
+                "dbid": "2",
+                "queryid": "3" if self.identified else None,
+                "query": "SELECT * FROM orders WHERE id=$1",
+                "calls": self.calls,
+                "total_exec_time": self.elapsed,
+            }
+        ]
+
+    async def poll(self, *, seconds=300, calls=0, mean=500):
+        self.now += seconds
+        self.calls += calls
+        self.elapsed += mean * calls
+        await self.service.check_target(self.config.targets[0])
+        self.store.set("heartbeat", self.now)
+
+    def query(self):
+        return next(row for row in self.store.checks() if row["kind"] == "query performance")
+
+    def incident(self):
+        return self.store.incident("OW-0001")
+
+
+@pytest.fixture
+async def db(tmp_path, monkeypatch):
+    fake = Statistics()
+    fake.config = Config(
+        data_dir=str(tmp_path),
+        targets=[
+            dict(
+                id="db",
+                name="Orders",
+                kind="postgres",
+                dsn_env="TEST_DSN",
+                slow_ms=100,
+                min_query_calls=5,
+                interval_seconds=300,
+            )
+        ],
+    )
+    monkeypatch.setenv("TEST_DSN", "fake")
+    monkeypatch.setattr(time, "time", lambda: fake.now)
+    monkeypatch.setattr("opswatch.connectors.psycopg.AsyncConnection.connect", fake.connect)
+    with closing(Store(fake.config.data_dir)) as store:
+        async with httpx.AsyncClient() as client:
+            fake.store = store
+            fake.service = Service(fake.config, store, client)
+            await fake.poll()
+            await fake.poll(calls=5)
+            assert fake.incident()["status"] == "open"
+            store.delivered(store.pending()[0]["id"], fake.incident())
+            yield fake
+
+
+@pytest.mark.parametrize("visible", [False, True])
+async def test_quiet_keeps_original_evidence_and_last_sample_time_without_claiming_speed(db, visible):
+    db.visible = visible
+    last = db.now
+    await db.poll(calls=2)
+    assert db.query()["title"] == "No recent sample"
+    assert db.query()["checked"] == last and db.query()["healthy"] is None
+    assert "ATTENTION" in status_message(db.store.checks(), db.config, db.now)
+    await db.poll(calls=1)
+    assert db.incident()["status"] == "open"
+    assert snapshot(db.config)["services"][0]["status"] == "warning"
+    await db.poll(calls=1)
+    incident = db.incident()
+    assert incident["status"] == "resolved"
+    recovery = incident["evidence"]["recovery"]
+    assert recovery["sample_reason"] == ("insufficient_interval" if visible else "outside_sample")
+    assert recovery["quiet_seconds"] == 900 and recovery["polls"] == 3
+    assert recovery["last_sample_at"] == last
+    assert incident["evidence"]["interval_mean_ms"] == 500
+    data = snapshot(db.config)
+    assert data["summary"]["open_incidents"] == 0 and data["services"][0]["status"] == "healthy"
+    assert data["queries"][0]["healthy"] is None and data["queries"][0]["checked"] == last
+    assert data["queries"][0]["evidence"]["quiet"] is True
+    assert "OK" in status_message(db.store.checks(), db.config, db.now)
+    message = incident_message(incident, db.config)
+    assert "QUIET" in message and "No recent sample" in message and "RECOVERED" not in message
+    alert = db.store.pending()[0]
+    db.store.delivered(alert["id"], json.loads(alert["payload"]))
+    assert not db.store.get("notification:OW-0001")["recovered"]
+    await db.poll()
+    assert not db.store.pending()
+
+
+async def test_verified_fast_intervals_recover_and_never_count_a_gap_as_success(db):
+    await db.poll(calls=10, mean=20)
+    assert db.query()["successes"] == 1
+    await db.poll()
+    assert db.query()["successes"] == 0
+    await db.poll(calls=10, mean=20)
+    assert db.incident()["status"] == "open"
+    await db.poll(calls=10, mean=25)
+    assert db.incident()["status"] == "resolved" and db.query()["healthy"] == 1
+    assert db.incident()["evidence"]["recovery"]["interval_mean_ms"] == 25
+    assert "sample_status" not in db.query()["evidence"]
+    assert "RECOVERED" in incident_message(db.incident(), db.config)
+
+
+@pytest.mark.parametrize("break_at", ["reset", "mid_poll", "individual", "outage", "permissions", "gap"])
+async def test_lost_coverage_or_reset_restarts_the_quiet_period(db, break_at):
+    await db.poll()
+    await db.poll()
+    if break_at == "reset":
+        db.reset = "second"
+    elif break_at == "mid_poll":
+        db.change_during_read = True
+    elif break_at == "individual":
+        db.calls = db.elapsed = 0
+    elif break_at == "outage":
+        db.available = False
+    elif break_at == "permissions":
+        db.identified = False
+    await db.poll(seconds=1200 if break_at == "gap" else 300)
+    assert db.incident()["status"] == "open" and not db.store.pending()
+    db.available = db.identified = True
+    db.change_during_read = False
+    await db.poll()
+    await db.poll()
+    assert db.incident()["status"] == "open"
+    await db.poll()
+    await db.poll()
+    assert db.incident()["evidence"]["recovery"]["sample_status"] == "no_recent_sample"
+
+
+async def test_a_new_slow_measurement_restarts_the_quiet_window_and_reopens_after_quiet(db):
+    await db.poll()
+    await db.poll()
+    await db.poll(calls=10, mean=800)
+    assert db.query()["healthy"] == 0 and db.incident()["occurrences"] == 2
+    await db.poll()
+    await db.poll()
+    assert db.incident()["status"] == "open"
+    await db.poll()
+    assert db.incident()["status"] == "resolved"
+    await db.poll(calls=10, mean=400)
+    assert db.store.incident("OW-0002")["status"] == "open"
+    assert db.query()["evidence"]["interval_mean_ms"] == 400
+
+
+async def test_important_mode_never_sends_quiet_as_recovery_and_retention_keeps_open_queries(db):
+    db.config.telegram.notifications = "important"
+    await db.poll()
+    await db.poll()
+    await db.poll()
+    assert db.incident()["status"] == "resolved" and not db.store.pending()
+    db.now += 2 * 86400
+    db.store.prune(1)
+    assert not any(row["kind"] == "query performance" for row in db.store.checks())
+
+
+async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_new_alert(db):
+    await db.poll()
+    await db.poll()
+    with closing(Store(db.config.data_dir)) as other:
+        db.service = Service(db.config, other, db.service.client)
+        await db.poll(calls=5, mean=500)
+        current = db.incident()
+        assert current["status"] == "open" and current["occurrences"] == 2
+        items, _ = await db.service.collector.collect(db.config.targets[0])
+        other.observe_query_poll(db.config.targets[0], items, db.config, db.now - 1)
+        assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"

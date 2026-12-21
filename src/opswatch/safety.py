@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .codex_runtime import codex_model
 from .config import Config, Target, load_config
 
 
@@ -114,6 +115,11 @@ def safety_report(config: Config) -> dict:
         *_ingest_findings(config, targets, controls["ingest"] == "network"),
         *_target_findings(config, targets, controls["blocking_policy"] == "live"),
     ]
+    if config.repair.enabled:
+        try:
+            codex_model(config)
+        except ValueError as error:
+            findings.append(_finding("repair_model", str(error)))
     return {"status": "review" if findings else "ok", "controls": controls, "findings": findings}
 
 

@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { choose } from '../../test/select';
 import { snapshotFixture } from '../../test/fixtures';
 import type { PullRequestReview, ReviewFix, Snapshot } from '../../types';
 import { ReviewsPage } from './reviews';
@@ -195,7 +196,14 @@ it('searches structured findings while keeping older reports readable', async ()
   expect(screen.getByText('Retry once.')).toBeVisible();
   expect(screen.getByText('Simulate a timeout.')).toBeVisible();
   expect(screen.getByText('Older plain report.')).toBeVisible();
-  await userEvent.type(screen.getByRole('searchbox'), 'app.py');
+  await choose(
+    screen.getByRole('combobox', { name: 'Finding severity' }),
+    'Medium',
+  );
+  await userEvent.type(
+    screen.getByRole('searchbox', { name: 'Search findings' }),
+    'app.py',
+  );
   expect(screen.getByText('src/app.py:12–17')).toBeVisible();
   expect(screen.queryByText('Handle timeout.')).toBeNull();
 });

@@ -33,6 +33,7 @@ const styleNotices: Plugin = {
           .join('\n');
         notices.source += `\n\n## ${name}\n\n${license.trim()}\n`;
       }
+      notices.source = String(notices.source).replaceAll('\r\n', '\n');
     },
   },
 };

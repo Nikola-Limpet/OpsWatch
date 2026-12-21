@@ -3,6 +3,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Field, FieldLabel } from '@/components/ui/field';
 import { Progress } from '@/components/ui/progress';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
+import { AppLink } from '@/components/app-link';
+import { CopyableCode } from '@/components/copy-button';
 import { Hint } from '@/components/hint';
 import { SelectMenu } from '@/components/select-menu';
 import {
@@ -10,15 +17,17 @@ import {
   useMutation,
   useQueryClient,
 } from '@tanstack/react-query';
-import { GitPullRequest } from 'lucide-react';
-import { useState } from 'react';
+import { ChevronDown, GitPullRequest } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { action } from '../../api';
 import { Mascot, workPose } from '../../brand';
 import { age, Badge, External } from '../../components';
 import type { PullRequestReview, Repair, Snapshot } from '../../types';
+import { CopyFixBrief } from './copy-fix-brief';
 import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
+import { awaitingSnapshot, RepositorySetup } from './review-setup';
 import { automaticReviewWarnings, workActive } from './work-status';
 
 type ReviewTarget = { repository: string; number: number };
@@ -63,51 +72,81 @@ function AutomaticReviewStatus({
   );
 }
 
-function ReviewNotice({
+type Notice = {
+  readonly text: string;
+  readonly warning?: boolean;
+  /** Announce a review that started while the form was open. */
+  readonly live?: boolean;
+};
+
+/** The one thing that keeps a review from being queued, most urgent first. */
+function reviewNotice({
   fresh,
+  awaiting,
   duplicate,
-  invalidNumber,
+  selected,
+  number,
+  valid,
 }: {
   readonly fresh: boolean;
+  readonly awaiting: boolean;
   readonly duplicate?: PullRequestReview;
-  readonly invalidNumber: boolean;
-}) {
+  readonly selected: string;
+  readonly number: string;
+  readonly valid: boolean;
+}): Notice | null {
+  if (awaiting)
+    return { text: 'Waiting for the first update from your computer.' };
   if (!fresh)
-    return (
-      <p className="warning">
-        Refresh after the monitor or review worker reconnects to queue a review.
-      </p>
-    );
+    return {
+      warning: true,
+      text: 'Refresh after the monitor or review worker reconnects to queue a review.',
+    };
   if (duplicate)
-    return (
-      <output>
-        Review {duplicate.id} is{' '}
-        {duplicate.status === 'queued' ? 'queued' : 'in progress'}.
-      </output>
-    );
-  if (invalidNumber)
-    return <p className="warning">Enter a PR number from 1 to 999,999,999.</p>;
+    return {
+      live: true,
+      text: `Review ${duplicate.id} is ${duplicate.status === 'queued' ? 'queued' : 'in progress'}.`,
+    };
+  if (number && !valid)
+    return {
+      warning: true,
+      text: 'Enter a PR number from 1 to 999,999,999.',
+    };
+  if (!selected) return { text: 'Choose a repository to queue a review.' };
+  if (!number) return { text: 'Enter a PR number to queue a review.' };
   return null;
 }
+
+/** A PR chosen by a link. Each request opens the form, even for the same PR. */
+export type ReviewSetup = {
+  readonly repository: string;
+  readonly number: string;
+  readonly request: number;
+};
 
 export function ReviewForm({
   data,
   fresh,
   onQueued,
   online,
-  initialRepository,
-  initialNumber,
+  setup,
 }: {
   readonly data: Snapshot;
   readonly fresh: boolean;
   readonly onQueued: () => void;
   readonly online: boolean;
-  readonly initialRepository?: string;
-  readonly initialNumber?: number;
+  readonly setup: ReviewSetup;
 }) {
   const client = useQueryClient();
-  const [repository, setRepository] = useState(initialRepository ?? '');
-  const [number, setNumber] = useState(String(initialNumber ?? ''));
+  const [applied, setApplied] = useState(setup);
+  const [repository, setRepository] = useState(setup.repository);
+  const [number, setNumber] = useState(setup.number);
+  const [pasteError, setPasteError] = useState('');
+  // Results come first once there are some. A prepared request stays visible.
+  const [open, setOpen] = useState(
+    () => !!setup.number || !data.pr_reviews?.length,
+  );
+  const field = useRef<HTMLInputElement>(null);
   const mutationKey = ['pr-review'];
   const pending = useIsMutating({ mutationKey }) > 0;
   const queue = useMutation({
@@ -132,11 +171,58 @@ export function ReviewForm({
       onQueued();
     },
   });
+  if (setup !== applied) {
+    setApplied(setup);
+    setRepository(setup.repository);
+    setNumber(setup.number);
+    setPasteError('');
+    setOpen(true);
+  }
+  const { reset } = queue;
+  const { request } = setup;
+  useEffect(() => {
+    if (!request) return;
+    if (!client.isMutating({ mutationKey: ['pr-review'] })) reset();
+    field.current?.scrollIntoView({
+      block: 'center',
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth',
+    });
+    field.current?.focus({ preventScroll: true });
+  }, [request, reset, client]);
 
   const repositories = data.review_repositories ?? [];
   const selected = repositories.some((repo) => repo.id === repository)
     ? repository
     : '';
+  function pasteTarget(event: React.ClipboardEvent<HTMLInputElement>) {
+    const value = event.clipboardData.getData('text').trim();
+    if (!value.includes('/')) return;
+    event.preventDefault();
+    if (!pending) queue.reset();
+    const match =
+      /^https:\/\/github\.com\/([a-z0-9_-]+\/[a-z0-9_.-]+)\/pull\/([1-9]\d{0,8})(?:\/(?:files|commits|checks)?)?(?:[?#][^\s]*)?$/i.exec(
+        value,
+      );
+    const repo =
+      match &&
+      repositories.find(
+        (item) => item.github.toLowerCase() === match[1].toLowerCase(),
+      );
+    if (!repo || !match) {
+      setNumber('');
+      setPasteError(
+        match
+          ? 'That repository is outside the current review scope.'
+          : 'Paste a GitHub pull request URL or enter a PR number.',
+      );
+      return;
+    }
+    setPasteError('');
+    setRepository(repo.id);
+    setNumber(match[2]);
+  }
   const valid = /^[1-9]\d{0,8}$/.test(number);
   const duplicate = data.pr_reviews?.find(
     (job) =>
@@ -144,79 +230,125 @@ export function ReviewForm({
       String(job.number) === number &&
       workActive(job),
   );
+  const awaiting = awaitingSnapshot(data);
   const ready = fresh && !pending && !duplicate && !!selected && valid;
+  const notice = reviewNotice({
+    fresh,
+    awaiting,
+    duplicate,
+    selected,
+    number,
+    valid,
+  });
   return (
-    <form
-      className="pr-review-form"
-      aria-label="Review a pull request"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (ready)
-          queue.mutate({ repository: selected, number: Number(number) });
-      }}
-    >
-      <div>
-        <h3>Review a pull request</h3>
-        <p className="muted">
-          Both agents check each batch for bugs and code quality. Large PRs use
-          more Codex calls but still take one review slot. Manual reviews stay
-          local.
-        </p>
-      </div>
-      <div className="pr-review-fields">
-        <Field>
-          <FieldLabel htmlFor="review-repository">Repository</FieldLabel>
-          <SelectMenu
-            id="review-repository"
-            value={selected}
-            disabled={!repositories.length}
-            placeholder={
-              repositories.length
-                ? 'Choose a repository'
-                : 'No repositories available'
-            }
-            onValueChange={(value) => {
-              setRepository(value);
-              if (!pending) queue.reset();
-            }}
-            options={repositories.map((repo) => ({
-              value: repo.id,
-              label: repo.github,
-            }))}
-          />
-        </Field>
-        <Field data-invalid={Boolean(number && !valid) || undefined}>
-          <FieldLabel htmlFor="review-number">PR number</FieldLabel>
-          <Input
-            id="review-number"
-            disabled={!repositories.length}
-            required
-            inputMode="numeric"
-            aria-invalid={Boolean(number && !valid) || undefined}
-            value={number}
-            onChange={(event) => {
-              setNumber(event.target.value);
-              if (!pending) queue.reset();
-            }}
-          />
-        </Field>
-        <Button type="submit" disabled={!ready}>
-          <GitPullRequest data-icon="inline-start" aria-hidden="true" />
-          {pending ? 'Queueing…' : 'Queue review'}
-        </Button>
-      </div>
+    <Collapsible open={open} onOpenChange={setOpen} className="pr-review-setup">
+      <h3>
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            className="disclosure-trigger pr-review-trigger"
+          >
+            <GitPullRequest data-icon="inline-start" aria-hidden="true" />
+            Review a pull request
+            <ChevronDown data-icon="inline-end" aria-hidden="true" />
+          </Button>
+        </CollapsibleTrigger>
+      </h3>
       <AutomaticReviewStatus settings={data.auto_reviews} online={online} />
-      {queue.error ? (
-        <p role="alert" className="error">
-          {queue.error.message}
-        </p>
-      ) : null}
-      <ReviewNotice
-        fresh={fresh}
-        duplicate={duplicate}
-        invalidNumber={number !== '' && !valid}
-      />
-    </form>
+      <CollapsibleContent>
+        <form
+          className="pr-review-form"
+          aria-label="Review a pull request"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (ready)
+              queue.mutate({ repository: selected, number: Number(number) });
+          }}
+        >
+          <p className="muted">
+            Both agents check each batch for bugs, security and code quality.
+            Large PRs use more Codex calls but still take one review slot. Manual
+            reviews stay local. You can paste a GitHub PR link into the number
+            field.
+          </p>
+          <div className="pr-review-fields">
+            <Field>
+              <FieldLabel htmlFor="review-repository">Repository</FieldLabel>
+              <SelectMenu
+                id="review-repository"
+                value={selected}
+                disabled={!repositories.length}
+                placeholder={
+                  repositories.length
+                    ? 'Choose a repository'
+                    : 'No repositories available'
+                }
+                onValueChange={(value) => {
+                  setPasteError('');
+                  setRepository(value);
+                  if (!pending) queue.reset();
+                }}
+                options={repositories.map((repo) => ({
+                  value: repo.id,
+                  label: repo.github,
+                }))}
+              />
+            </Field>
+            <Field data-invalid={Boolean(number && !valid) || undefined}>
+              <FieldLabel htmlFor="review-number">PR number</FieldLabel>
+              <Input
+                id="review-number"
+                ref={field}
+                disabled={!repositories.length}
+                required
+                inputMode="numeric"
+                aria-invalid={
+                  !!pasteError || Boolean(number && !valid) || undefined
+                }
+                onPaste={pasteTarget}
+                value={number}
+                onChange={(event) => {
+                  setPasteError('');
+                  setNumber(event.target.value);
+                  if (!pending) queue.reset();
+                }}
+              />
+            </Field>
+            <Button
+              type="submit"
+              disabled={!ready}
+              aria-describedby={
+                ready || pending ? undefined : 'review-notice'
+              }
+            >
+              <GitPullRequest data-icon="inline-start" aria-hidden="true" />
+              {pending ? 'Queuing…' : 'Queue review'}
+            </Button>
+          </div>
+          {queue.error ? (
+            <p role="alert" className="error">
+              {queue.error.message}
+            </p>
+          ) : null}
+          {pasteError ? (
+            <p role="alert" className="warning" id="review-notice">
+              {pasteError}
+            </p>
+          ) : !repositories.length && !awaiting ? (
+            <RepositorySetup id="review-notice" />
+          ) : notice && !pending ? (
+            <p
+              id="review-notice"
+              role={notice.live ? 'status' : undefined}
+              className={notice.warning ? 'warning' : 'muted'}
+            >
+              {notice.text}
+            </p>
+          ) : null}
+        </form>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -283,9 +415,11 @@ function ReviewMetadata({
       {job.head_sha ? (
         <span>
           Commit{' '}
-          <Hint label={job.head_sha}>
-            <code>{job.head_sha.slice(0, 8)}</code>
-          </Hint>
+          <CopyableCode text={job.head_sha} label="Copy commit SHA">
+            <Hint label={job.head_sha}>
+              <code>{job.head_sha.slice(0, 8)}</code>
+            </Hint>
+          </CopyableCode>
         </span>
       ) : null}
       <span>Updated {age(job.updated)}</span>
@@ -312,6 +446,9 @@ function BatchProgress({ job }: { readonly job: PullRequestReview }) {
       <span>
         {files} changed {files === 1 ? 'file' : 'files'}
       </span>
+      {job.status === 'reviewing' ? (
+        <span>{batches * 2} planned reviewer calls</span>
+      ) : null}
     </div>
   );
 }
@@ -319,8 +456,13 @@ function BatchProgress({ job }: { readonly job: PullRequestReview }) {
 function coverageNotice(progress: PullRequestReview['review_progress']) {
   const omitted = progress?.omitted_files ?? 0;
   const masked = progress?.masked_lines ?? 0;
+  const generated = progress?.generated_files ?? 0;
+  const locks = progress?.lock_files ?? 0;
+  const other = Math.max(0, omitted - generated - locks);
   const details = [
-    omitted && `${omitted} ${omitted === 1 ? 'file' : 'files'} omitted`,
+    generated && `${generated} generated ${generated === 1 ? 'asset' : 'assets'} omitted`,
+    locks && `${locks} ${locks === 1 ? 'lockfile' : 'lockfiles'} omitted`,
+    other && `${other} ${other === 1 ? 'file' : 'files'} omitted`,
     masked && `${masked} ${masked === 1 ? 'line' : 'lines'} masked`,
   ].filter(Boolean);
   return details.length
@@ -333,11 +475,26 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   return (
     <>
       <BatchProgress job={job} />
+      {job.review_progress?.corrections ? (
+        <p className="agent-summary">One additional reviewer call requested to correct a line citation.</p>
+      ) : null}
+      {job.review_progress?.flagged_files ? (
+        <p className="agent-summary">
+          <span className="warning">
+            Possible credential material in {job.review_progress.flagged_files}{' '}
+            changed {job.review_progress.flagged_files === 1 ? 'file' : 'files'}
+            . Inspect additions privately before merging.
+          </span>
+        </p>
+      ) : null}
       {limited ? (
         <p className="agent-summary">
           <span className="warning">
             {coverageNotice(job.review_progress)}. Check the hidden changes
             manually.
+            {job.review_progress?.lock_files
+              ? ' Scan the reviewed commit locally to check its dependency versions.'
+              : ''}
           </span>
         </p>
       ) : null}
@@ -382,6 +539,7 @@ export function PullRequestReviewRow({
   deliveryOnly,
   data,
   linked,
+  onSetUp,
 }: {
   readonly job: PullRequestReview;
   readonly current: boolean;
@@ -390,6 +548,7 @@ export function PullRequestReviewRow({
   readonly deliveryOnly: boolean;
   readonly data: Snapshot;
   readonly linked?: Repair;
+  readonly onSetUp: (target: Omit<ReviewSetup, 'request'>) => void;
 }) {
   const github = data.review_repositories?.find(
     (repo) => repo.id === job.repository,
@@ -435,9 +594,11 @@ export function PullRequestReviewRow({
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">
-            <a href={`/incidents?ref=${encodeURIComponent(linked.incident)}`}>
+            <AppLink
+              href={`/incidents?ref=${encodeURIComponent(linked.incident)}`}
+            >
               Inspect incident {linked.incident}
-            </a>
+            </AppLink>
           </Button>
         ) : null}
         {pr && actionable ? (
@@ -446,10 +607,32 @@ export function PullRequestReviewRow({
             workerOnline={data.repair_worker?.status === 'running'}
           />
         ) : null}
-        <External
-          href={comment}
-          primary={!settled && !(actionable && job.fix?.available)}
-        >
+        {pr && actionable ? <CopyFixBrief pr={pr} job={job} /> : null}
+        {pr && actionable ? (
+          <Button asChild variant="outline">
+            <AppLink
+              keepScroll
+              href={`/reviews?${new URLSearchParams({ repository: job.repository, number: String(job.number) })}`}
+              onClick={(event) => {
+                // A modified click opens a separate tab. Leave this one alone.
+                if (
+                  event.metaKey ||
+                  event.ctrlKey ||
+                  event.shiftKey ||
+                  event.altKey
+                )
+                  return;
+                onSetUp({
+                  repository: job.repository,
+                  number: String(job.number),
+                });
+              }}
+            >
+              Set up another review
+            </AppLink>
+          </Button>
+        ) : null}
+        <External href={comment} primary={!settled && !(actionable && job.fix?.available)}>
           View GitHub review
         </External>
         <External href={pr}>View PR</External>

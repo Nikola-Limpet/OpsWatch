@@ -171,8 +171,7 @@ def test_huge_utf8_line_is_covered_by_numbered_fragments_without_losing_characte
     long_line = "xច🌿" * 52000 + "END"
     raw = patch("big.ts", "+" + long_line + "\n+after()")
     result = prepare_review(raw, allow_partial=True)
-    assert not result.limited
-    assert len(result.batches) >= 3
+    assert not result.limited and len(result.batches) >= 3
     reconstructed = ""
     for batch in result.batches:
         assert len(batch.encode()) <= MAX_PATCH_BYTES
@@ -232,8 +231,7 @@ def test_mode_changes_and_renames_do_not_require_partial_coverage():
         "diff --git a/a.py b/b.py\nsimilarity index 100%\nrename from a.py\nrename to b.py\n"
     )
     result = prepare_review(raw, allow_partial=True)
-    assert not result.limited
-    assert result.batches == (raw,)
+    assert not result.limited and result.batches == (raw,)
 
 
 def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):
@@ -360,3 +358,44 @@ def test_diff_sides_distinguish_replacements_and_leave_unaddressable_lines_unset
         ("x.py", 7): {"LEFT", "RIGHT"},
         ("x.py", 8): {"LEFT"},
     }
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_ordinary_auth_references_are_reviewable_without_exposing_literal_values(partial):
+    raw = patch(
+        "session.py",
+        " password: str | None = None\n+def verify(token: str, secret: str) -> bool:\n"
+        '+    token = request.headers.get("authorization")\n+    if token == expected:\n+        return True',
+    )
+    raw = raw.replace("@@ -1,1 +1,2 @@\n", "@@ -1,2 +1,5 @@ def verify(token: str) -> bool:\n")
+    visible = prepare_review(raw, allow_partial=partial)
+    assert visible.batches == (raw,) and not visible.limited
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'def verify(token: str = "sensitive-input") -> bool:',
+        'token = request.headers.get("authorization", "sensitive-input")',
+        'if token == "sensitive-input":',
+        'token = request.headers.get("sensitive-input")',
+        "token = (",
+        "password: str | None = None # sensitive-input",
+    ],
+)
+def test_python_reference_exceptions_never_allow_values_or_continuations(line):
+    raw = patch("session.py", f"+{line}\n+keep()")
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    limited = prepare_review(raw + VISIBLE, allow_partial=True)
+    assert limited.limited and "sensitive-input" not in str(limited)
+
+
+def test_exact_auth_shape_still_honors_environment_and_file_coverage(monkeypatch):
+    raw = patch("session.py", "+if token == expected:\n+    keep()")
+    monkeypatch.setenv("SECRET_FROM_ENV", "expected")
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    monkeypatch.delenv("SECRET_FROM_ENV")
+    with pytest.raises(ValueError):
+        prepare_review(raw.replace("session.py", "config.yaml"), allow_partial=False)

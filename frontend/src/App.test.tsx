@@ -227,6 +227,102 @@ describe('React dashboard routing and freshness', () => {
     ).toBeDisabled();
     expect(screen.getByText('Dashboard disconnected')).toBeVisible();
   });
+  it('keeps the review tab and scan in the URL without losing a draft', async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const data = snapshotFixture();
+    data.review_repositories = [{ id: 'store', github: 'example/store' }];
+    data.repository_scans = [
+      {
+        id: 'SC-0002', repository: 'store', status: 'complete', updated: 20,
+        base: 'main', finding_count: 0, by_severity: {},
+      },
+      {
+        id: 'SC-0001', repository: 'store', status: 'complete', updated: 10,
+        base: 'main', finding_count: 1, by_severity: { high: 1 },
+      },
+    ];
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/reviews?tab=security'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    const security = await screen.findByRole('tab', {
+      name: /Repository security/,
+    });
+    expect(security).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('tab', { name: 'PR reviews' }));
+    await waitFor(() => expect(router.state.location.search).toEqual({}));
+    // With no reviews yet, the request form starts open.
+    await user.type(screen.getByLabelText('PR number'), '41');
+    await user.click(security);
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ tab: 'security' }),
+    );
+    await user.click(screen.getByLabelText('Scan history'));
+    await user.click(await screen.findByRole('option', { name: /SC-0001/ }));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        tab: 'security',
+        repository: 'store',
+        scan: 'SC-0001',
+      }),
+    );
+    expect(screen.getByText(/Viewing an earlier scan/)).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: 'PR reviews' }));
+    expect(screen.getByLabelText('PR number')).toHaveValue('41');
+  });
+  it('sets up another review in place and focuses the prepared PR number', async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const data = snapshotFixture();
+    data.review_repositories = [{ id: 'store', github: 'example/store' }];
+    data.pr_reviews = [
+      {
+        id: 'PR-0001', repository: 'store', number: 27, updated: 33,
+        status: 'changes_requested',
+        pr_url: 'https://github.com/example/store/pull/27',
+        reviews: [{
+          role: 'bugs', round: 1, verdict: 'changes_requested',
+          summary: 'Missing empty-list guard.', findings: ['app.ts:37 · guard'],
+        }],
+      },
+    ];
+    client.setQueryData(['snapshot'], data);
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ['/reviews'] }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <App router={router} />
+      </QueryClientProvider>,
+    );
+    await user.type(
+      await screen.findByRole('searchbox', { name: 'Search findings' }),
+      'guard',
+    );
+    expect(screen.queryByLabelText('PR number')).toBeNull();
+    await user.click(screen.getByRole('link', { name: 'Set up another review' }));
+    const field = await screen.findByLabelText('PR number');
+    await waitFor(() => expect(field).toHaveFocus());
+    expect(field).toHaveValue('27');
+    expect(screen.getByLabelText('Repository')).toHaveTextContent('example/store');
+    expect(router.state.location.search).toEqual({
+      repository: 'store',
+      number: 27,
+    });
+    expect(
+      screen.getByRole('searchbox', { name: 'Search findings' }),
+    ).toHaveValue('guard');
+  });
   it('translates saved hash links to their React route without discarding an incident ref', () => {
     window.history.replaceState({}, '', '/?ref=OW-0024#services');
     redirectLegacyHash();

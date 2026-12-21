@@ -8,7 +8,10 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { AppLink } from "@/components/app-link";
 import { DateTimeField } from "@/components/date-time-field";
+import { useTimeFormat } from "@/components/timezone";
+import { Hint } from "@/components/hint";
 import { SelectMenu } from "@/components/select-menu";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
@@ -17,8 +20,9 @@ import { Mascot } from "../../brand";
 import { useStudioSelection } from "./selection";
 import {
   ArrowLeft,
-  ArrowUpRight,
+  ArrowRight,
   FileText,
+  MessageSquare,
   Plus,
   Square,
   WandSparkles,
@@ -40,7 +44,6 @@ import {
 import {
   customWindow,
   errorMessage,
-  formatTime,
   isActive,
   jobProgress,
   WORKSPACE,
@@ -182,7 +185,7 @@ function ReportComposer({
             {create.isPending ? (
               <Spinner aria-hidden="true" data-icon="inline-start" />
             ) : (
-              <Plus data-icon="inline-start" />
+              <Plus data-icon="inline-start" aria-hidden="true" />
             )}
             {create.isPending ? "Saving report job…" : "Generate report"}
           </Button>
@@ -206,6 +209,7 @@ function ReportDetail({
   onRetry: (id: string) => void;
   onBack: () => void;
 }) {
+  const formatTime = useTimeFormat();
   const query = useReport(id, summary?.updated, visible);
   const cancel = useStudioAction();
   const improve = useStudioAction<CreatedWork>();
@@ -224,7 +228,7 @@ function ReportDetail({
           className="studio-back"
           onClick={onBack}
         >
-          <ArrowLeft data-icon="inline-start" />
+          <ArrowLeft data-icon="inline-start" aria-hidden="true" />
           Back to reports
         </Button>
         {query.isPending ? (
@@ -248,7 +252,7 @@ function ReportDetail({
           aria-label="Back to reports"
           onClick={onBack}
         >
-          <ArrowLeft />
+          <ArrowLeft aria-hidden="true" />
         </Button>
         <div>
           <div className="studio-title-line">
@@ -260,14 +264,16 @@ function ReportDetail({
             {formatTime(report.window_start)} to {formatTime(report.window_end)}
           </p>
         </div>
-        <Button asChild variant="ghost" size="icon-lg">
-          <a
-            href={`/studio?session=${report.session_id}`}
-            aria-label="Open report conversation"
-          >
-            <ArrowUpRight />
-          </a>
-        </Button>
+        <Hint label="Open report conversation">
+          <Button asChild variant="ghost" size="icon-lg">
+            <AppLink
+              href={`/studio?session=${report.session_id}`}
+              aria-label="Open report conversation"
+            >
+              <MessageSquare aria-hidden="true" />
+            </AppLink>
+          </Button>
+        </Hint>
       </header>
       <div className="studio-report-body">
         {report.status === "succeeded" &&
@@ -294,7 +300,7 @@ function ReportDetail({
                   : "Report is being written"}
             </h3>
             <p>
-              {jobProgress(overview.worker, report.status)} You can leave and
+              {jobProgress(overview.worker, report.status, formatTime)} You can leave and
               return later.
             </p>
             <Button
@@ -308,7 +314,7 @@ function ReportDetail({
                 })
               }
             >
-              <Square data-icon="inline-start" />
+              <Square data-icon="inline-start" aria-hidden="true" />
               {cancel.isPending
                 ? "Cancelling…"
                 : cancel.isSuccess
@@ -377,7 +383,7 @@ function ReportDetail({
                 {improve.isPending ? (
                   <Spinner aria-hidden="true" data-icon="inline-start" />
                 ) : (
-                  <WandSparkles data-icon="inline-start" />
+                  <WandSparkles data-icon="inline-start" aria-hidden="true" />
                 )}
                 {improvement ? "Improvement job saved" : "Propose improvements"}
               </Button>
@@ -386,12 +392,13 @@ function ReportDetail({
               </span>
             </div>
             {improvement ? (
-              <a
+              <AppLink
                 className="studio-inline-link"
                 href={`/studio?session=${improvement.session.id}`}
               >
-                Open improvement session <ArrowUpRight size={14} />
-              </a>
+                Open improvement session{" "}
+                <ArrowRight size={14} aria-hidden="true" />
+              </AppLink>
             ) : null}
             {improve.error ? <ErrorNotice error={improve.error} /> : null}
           </>
@@ -409,6 +416,7 @@ function SavedReports({
   selectedId: string | null;
   onSelect: (id: string) => void;
 }) {
+  const formatTime = useTimeFormat();
   const reports = useStudioCollection(
     "reports",
     data.reports,
@@ -433,7 +441,7 @@ function SavedReports({
               aria-pressed={selectedId === report.id}
             >
               <span className="studio-report-list-icon">
-                <FileText size={17} />
+                <FileText size={16} aria-hidden="true" />
               </span>
               <span className="studio-report-list-text">
                 <strong>{report.title}</strong>

@@ -22,12 +22,13 @@ from uuid import UUID
 import httpx
 import yaml
 
-from .cloud_store import READ_RESULT_RETENTION, valid_review_command
+from .cloud_store import READ_RESULT_RETENTION, valid_review_command, valid_scan_command
 from .config import Config, load_config, secret
 from .dashboard import public_repair, public_review_fix, snapshot
 from .favicons import Favicons
 from .redact import display_text
 from .repairs import RUNNING, Repairs
+from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
 from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
 from .selection import set_selection
@@ -70,6 +71,7 @@ REPAIR_ERRORS = {
 ACTION_ERRORS = FIX_ERRORS | frozenset(
     {
         "Daily PR review limit reached",
+        QUEUE_FULL,
         "Choose a repository mapped to an enabled service",
         "Choose a repository owned by the configured account",
         "The problem revision changed. Reload before saving.",
@@ -124,6 +126,8 @@ def _valid_studio_command(target: str, payload: dict) -> bool:
 
 def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
     value = snapshot(config)
+    if "repository_scans" in value:
+        value["repository_scans"] = [relay_scan(scan) for scan in value["repository_scans"]]
     if config is not None:
         from .studio import studio_snapshot
 
@@ -168,6 +172,7 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
                 item.get("status") not in {"blocked", "cancelled", "closed", "merged", "superseded"}
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
+            "repository_scans": lambda item: item.get("status") in {"queued", "preparing", "scanning"},
             "pr_reviews": lambda item: (
                 item.get("status") in {"queued", "reviewing"}
                 or item.get("comment_status") == "pending"
@@ -372,6 +377,9 @@ class CloudBridge:
                     result["result"] = PullRequests(config, self.store).enqueue(
                         command["target"], command["payload"]["number"]
                     )
+                elif command["kind"] == "scan":
+                    scans = RepositoryScans(PullRequests(config, self.store))
+                    result["result"] = relay_scan(scans.enqueue(command["target"]))
                 elif command["kind"] == "studio":
                     from .studio import Studio
 
@@ -421,6 +429,8 @@ class CloudBridge:
             )
         if kind == "review":
             return valid_review_command(target, payload)
+        if kind == "scan":
+            return valid_scan_command(target, payload)
         if kind == "studio":
             return _valid_studio_command(target, payload)
         return (

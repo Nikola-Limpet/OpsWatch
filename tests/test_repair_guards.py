@@ -15,7 +15,7 @@ from opswatch.types import Observation
 
 
 @pytest.fixture
-def worker(tmp_path):
+def worker(tmp_path, codex_login):
     config = Config.model_validate(
         {
             "data_dir": str(tmp_path / "data"),
@@ -435,11 +435,32 @@ def test_future_incident_timestamp_cannot_start_automatic_work(worker):
     assert worker.jobs.enqueue_automatic() == []
 
 
-async def test_github_credentials_stay_with_controller_and_push_uses_verified_commit(worker, monkeypatch):
+async def test_bad_login_stops_before_checkout_or_coding(worker, monkeypatch, codex_login):
+    worker.jobs.enqueue_automatic()
+    codex_login.side_effect = RuntimeError("private-provider-response")
+    result, calls = await run_job(worker, monkeypatch, worker.jobs.claim())
+    assert result["status"] == "blocked" and "codex login" in result["error"]
+    assert "private-provider-response" not in str(result)
+    assert not calls
+
+
+async def test_incompatible_hermes_provider_does_not_start_codex(worker, monkeypatch, codex_login):
+    worker.config.agent.provider = "anthropic"
+    worker.jobs.enqueue_automatic()
+    result, calls = await run_job(worker, monkeypatch, worker.jobs.claim())
+    assert result["status"] == "blocked" and "repair.model" in result["error"]
+    assert not calls
+    codex_login.assert_not_called()
+
+
+async def test_github_credentials_stay_with_controller_and_push_uses_verified_commit(
+    worker, monkeypatch, codex_login
+):
     monkeypatch.setenv("GH_TOKEN", "synthetic-github-token")
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-github-token")
     monkeypatch.setenv("SSH_AUTH_SOCK", "synthetic-socket")
     monkeypatch.setenv("CODEX_HOME", "/example/saved-codex-login")
+    monkeypatch.setenv("CODEX_API_KEY", "only-for-codex")
     worker.jobs.enqueue_automatic()
     job = worker.jobs.claim()
     credentials = {"GH_TOKEN", "GITHUB_TOKEN"}
@@ -448,6 +469,8 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
     def observe(argv, kwargs):
         env = kwargs["env"]
         assert "SSH_AUTH_SOCK" not in env
+        assert ("CODEX_API_KEY" in env) == (argv[0] == "codex")
+        assert "only-for-codex" not in str(argv)
         if argv[0] == "gh" or "clone" in argv or "push" in argv:
             assert credentials <= env.keys()
         else:
@@ -462,6 +485,8 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
             assert ("CODEX_HOME" in env) == (argv[0] == "codex")
         if argv[0] == "codex":
             assert "sandbox_workspace_write.network_access=false" in argv
+            assert 'shell_environment_policy.inherit="core"' in argv
+            assert any('CODEX_API_KEY="exclude"' in arg for arg in argv)
             assert "--add-dir" not in argv
         if "push" in argv:
             assert argv[-1] == "c" * 40 + ":refs/heads/" + job["branch"]
@@ -477,6 +502,8 @@ async def test_github_credentials_stay_with_controller_and_push_uses_verified_co
     assert result["status"] == "pr_open"
     assert result["commit_sha"] == "c" * 40
     assert result["summary"] == "Check missing customer"
+    assert codex_login.await_args.args[0] == ["codex", "--version"]
+    assert "CODEX_API_KEY" not in codex_login.await_args.kwargs["env"]
 
 
 async def test_setup_refreshes_both_the_prompt_and_the_durable_repair_evidence(worker, monkeypatch):

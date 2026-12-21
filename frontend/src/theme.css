@@ -10,6 +10,9 @@
 
 @theme inline {
     --font-heading: var(--font-sans);
+    /* Mira sets controls and tables in text-xs. 13px keeps dense text readable. */
+    --text-xs: 0.8125rem;
+    --text-xs--line-height: 1.5;
     --font-sans: 'DM Sans Variable', sans-serif;
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);

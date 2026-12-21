@@ -17,7 +17,7 @@ import { ReviewFindings } from './review-findings';
 import { choose } from '../../test/select';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
-function mount(page: React.ReactNode, data = snapshotFixture()) {
+function mount(page: React.ReactNode, data: Snapshot = snapshotFixture()) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, staleTime: Infinity },
@@ -60,7 +60,7 @@ describe('React project monitoring workspace', () => {
       screen.getByRole('button', { name: 'Configure Store API' }),
     ).toBeVisible();
   });
-  it('keeps paused services in Inactive and supports keyboard tab selection', async () => {
+  it('keeps paused services in Paused and supports keyboard tab selection', async () => {
     const user = userEvent.setup();
     mount(<ProjectsPage />);
     expect(
@@ -69,7 +69,7 @@ describe('React project monitoring workspace', () => {
     expect(
       screen.queryByRole('button', { name: 'Configure Store database' }),
     ).not.toBeInTheDocument();
-    await user.click(screen.getByRole('tab', { name: /Inactive/ }));
+    await user.click(screen.getByRole('tab', { name: /Paused/ }));
     expect(
       screen.getByRole('button', { name: 'Configure Store database' }),
     ).toBeVisible();
@@ -372,6 +372,50 @@ describe('incident evidence and recorded queries', () => {
     ).not.toBeInTheDocument();
     expect(posts).toEqual(['/api/incidents/OW-0001/fix']);
     expect(screen.getByRole('list', { name: 'Repair progress' })).toBeVisible();
+  });
+
+  it('keeps the last latency visible without calling a missing query recovered', () => {
+    const data = snapshotFixture();
+    data.queries = [{
+      name: 'Orders',
+      kind: 'query performance',
+      title: 'No recent sample',
+      checked: 1_793_000_000,
+      healthy: null,
+      stale: true,
+      evidence: {
+        interval_mean_ms: 350,
+        sample_status: 'no_recent_sample',
+        sample_reason: 'outside_sample',
+        quiet: true,
+      },
+    }];
+    mount(<QueriesPage />, data);
+    expect(screen.getByText(/No recent sample.*outside the latest/)).toBeVisible();
+    expect(screen.getByText('Quiet')).toBeVisible();
+    expect(screen.getByText('350 ms')).toBeVisible();
+    expect(screen.queryByText('Healthy')).toBeNull();
+  });
+
+  it('distinguishes a quiet query from a measured recovery in incident history', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.incidents[0] = {
+      ...data.incidents[0],
+      status: 'resolved',
+      kind: 'query performance',
+      evidence: {
+        interval_mean_ms: 750,
+        recovery: { quiet_seconds: 900, sample_status: 'no_recent_sample' },
+      },
+    };
+    mount(<IncidentsPage />, data);
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await choose(screen.getByRole('combobox', { name: 'Filter incident status' }), 'Recovered or quiet', user);
+    const detail = screen.getByRole('complementary', { name: 'Selected incident' });
+    expect(within(detail).getByText('Quiet')).toBeVisible();
+    expect(within(detail).getByText(/No recent sample.*speed is unverified/)).toBeVisible();
+    expect(within(detail).queryByText(/Recovery was confirmed/)).toBeNull();
   });
 
   it('displays interval query measurements without executing SQL', async () => {
@@ -682,11 +726,103 @@ describe('Local code reviews', () => {
     masked_lines: 0,
   };
 
+  it('prefills only a scoped GitHub link and never submits on paste', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    mount(<ReviewsPage />, data);
+    const input = screen.getByLabelText('PR number');
+    const queue = screen.getByRole('button', { name: 'Queue review' });
+    await user.click(input);
+    await user.paste('https://github.com/Example/Store/pull/27/files#diff-123');
+    expect(screen.getByLabelText('Repository')).toHaveTextContent('example/store');
+    expect(input).toHaveValue('27');
+    expect(queue).toBeEnabled();
+    await user.paste('https://github.com/other/store/pull/2');
+    expect(input).toHaveValue('');
+    expect(queue).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/outside the current review scope/);
+    await user.paste('https://github.com.invalid/example/store/pull/2');
+    expect(queue).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Paste a GitHub/);
+    await user.paste('28');
+    expect(queue).toBeEnabled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('shows local warnings and defensive coverage without clearing a partial review', async () => {
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    data.pr_reviews = [{
+      ...request,
+      status: 'partial',
+      review_progress: { ...reviewProgress, completed: 4, masked_lines: 3, flagged_files: 1 },
+      reviews: [{
+        role: 'quality', round: 1, verdict: 'pass', findings: [],
+        summary: 'Checked visible fields.',
+        security: { access: 'reviewed', privacy: 'reviewed', delivery: 'unaffected' },
+      }],
+    }];
+    mount(<ReviewsPage />, data);
+    await choose(screen.getByLabelText('Finding category'), 'Security');
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText('Partial review')).toBeVisible();
+    expect(row.getByText(/Possible credential material in 1 changed file/)).toBeVisible();
+    const checks = row.getByRole('group', { name: 'Security review of visible changes' });
+    expect(checks).toHaveTextContent('Data handling · Reviewed');
+    expect(checks).not.toHaveTextContent('Build and dependencies');
+    expect(row.getByRole('link', { name: 'Set up another review' })).toHaveAttribute(
+      'href', '/reviews?repository=store&number=27',
+    );
+  });
+
+  it('copies only visible findings for the current, verified PR without starting work', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    const head = 'a'.repeat(40);
+    const current = {
+      ...request,
+      id: 'PR-0002',
+      head_sha: head,
+      status: 'changes_requested' as const,
+      coverage_limited: true,
+      reviews: [{
+        ...finding,
+        findings: ['[Low][Testing] a.ts:2 — Cover retry.', '[High][Security] b.ts:3 — Preserve masking.'],
+      }],
+    };
+    data.review_repositories = repositories;
+    data.pr_reviews = [current, { ...current, id: 'PR-0001', superseded: true }];
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    mount(<ReviewsPage />, data);
+    expect(screen.getByRole('button', { name: 'Copy fix brief (2)' })).toBeVisible();
+    await choose(screen.getByLabelText('Finding severity'), 'High', user);
+    const copy = screen.getByRole('button', { name: 'Copy fix brief (1)' });
+    await user.click(copy);
+    expect(await screen.findByText('Fix brief copied')).toBeVisible();
+    const brief = await navigator.clipboard.readText();
+    expect(brief).toContain(head);
+    expect(brief).toContain(request.pr_url);
+    expect(brief).toContain('Partial review');
+    expect(brief).toContain('Preserve masking.');
+    expect(brief).not.toContain('Cover retry.');
+    expect(fetch).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Clear finding filters' }));
+    expect(screen.queryByText('Fix brief copied')).toBeNull();
+  });
+
   it('updates paired batch progress without counting a large PR as multiple reviews', async () => {
     const data = snapshotFixture();
     const job = { ...request, status: 'reviewing' as const, review_progress: reviewProgress };
     data.pr_reviews = [job];
     const { client } = mount(<ReviewsPage />, data);
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Review a pull request' }),
+    );
     expect(screen.getByText(/Manual reviews stay local/)).toHaveTextContent(
       /Both agents check each batch.*one review slot/,
     );
@@ -695,6 +831,7 @@ describe('Local code reviews', () => {
     expect(bar).toHaveAttribute('aria-valuenow', '25');
     expect(bar).toHaveAttribute('aria-valuetext', '1 of 4 batches reviewed by both agents');
     expect(row.getByText('18 changed files')).toBeVisible();
+    expect(row.getByText('8 planned reviewer calls')).toBeVisible();
     expect(row.queryByText(/0 of 2 reviews/)).toBeNull();
     client.setQueryData(['snapshot'], {
       ...data,
@@ -721,6 +858,25 @@ describe('Local code reviews', () => {
       'Check the hidden changes manually.',
     );
     expect(row.queryByText(/passed/i)).toBeNull();
+  });
+
+  it('distinguishes generated assets and lockfiles and shows a citation correction', () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [{
+      ...request,
+      status: 'partial',
+      coverage_limited: true,
+      review_progress: {
+        ...reviewProgress, completed: 4, omitted_files: 3, generated_files: 2, lock_files: 1, corrections: 1,
+      },
+    }];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText(/2 generated assets omitted and 1 lockfile omitted/)).toHaveTextContent(
+      'Scan the reviewed commit locally',
+    );
+    expect(row.getByText(/correct a line citation/)).toBeVisible();
+    expect(row.queryByText(/3 files omitted/)).toBeNull();
   });
 
   it('retains the last completed batch and filtered line count after a blocked review', () => {
@@ -925,7 +1081,7 @@ describe('Local code reviews', () => {
     ).toHaveTextContent('example/store #27');
   });
 
-  it('shows account-wide discovery and links a posted review to its exact PR', () => {
+  it('shows account-wide discovery and links a posted review to its exact PR', async () => {
     const data = snapshotFixture();
     const repository = 'gh-23452';
     data.review_repositories = [{ id: repository, github: 'example/other' }];
@@ -956,13 +1112,17 @@ describe('Local code reviews', () => {
     expect(screen.getByText(/owned by @example/)).toHaveTextContent(
       'including those outside OpsWatch',
     );
-    expect(screen.getByText(/Manual reviews stay local/)).toBeVisible();
     expect(screen.getByText(/12 repositories checked/)).toBeVisible();
     expect(screen.getByText('Comment posted on GitHub')).toBeVisible();
     const link = screen.getByRole('link', { name: 'View GitHub review' });
     expect(link).toHaveAttribute('href', comment);
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
     expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute('href', url);
+    expect(screen.queryByText(/Manual reviews stay local/)).toBeNull();
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Review a pull request' }),
+    );
+    expect(screen.getByText(/Manual reviews stay local/)).toBeVisible();
   });
 
   it('distinguishes a failed inventory from an empty GitHub account', () => {
@@ -1030,7 +1190,7 @@ describe('Local code reviews', () => {
 
   it.each([
     ['pending', 'Active', '1 active · 0 need attention', 'posted'],
-    ['failed', 'Needs attention', '0 active · 1 need attention', 'skipped'],
+    ['failed', 'Needs attention', '0 active · 1 needs attention', 'skipped'],
   ] as const)(
     'tracks a %s GitHub delivery after a later manual pass until it resolves',
     async (delivery, filterName, counts, resolved) => {
@@ -1122,6 +1282,10 @@ describe('Local code reviews', () => {
     mount(<ReviewsPage />, data);
     expect(screen.getByText(/Automatic reviews will resume/)).toBeVisible();
     expect(screen.getByText(/owned by @example/)).toBeVisible();
+    expect(screen.queryByLabelText('Repository')).toBeNull();
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Review a pull request' }),
+    );
     expect(screen.getByLabelText('Repository')).toBeDisabled();
     const filter = screen.getByLabelText('Filter agent reviews');
     await choose(filter, 'Active');
@@ -1153,7 +1317,7 @@ describe('Local code reviews', () => {
     [0, true, 'paused at the shared limit of 4 per 24 hours'],
   ] as const)(
     'explains scan failures (%i) and quota pauses (%s)',
-    (failed, limitReached, message) => {
+    async (failed, limitReached, message) => {
       const data = snapshotFixture();
       data.review_repositories = repositories;
       data.auto_reviews = {
@@ -1167,13 +1331,17 @@ describe('Local code reviews', () => {
         },
       };
       mount(<ReviewsPage />, data);
-      const form = within(
-        screen.getByRole('form', { name: 'Review a pull request' }),
+      const status = { name: 'Automatic PR reviews' };
+      expect(screen.getByRole('status', status)).toHaveTextContent(message);
+      expect(screen.queryByText(/new non-draft PRs every/)).toBeNull();
+      // Collapsing the request form must not hide a discovery problem.
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Review a pull request' }),
       );
       expect(
-        form.getByRole('status', { name: 'Automatic PR reviews' }),
-      ).toHaveTextContent(message);
-      expect(form.queryByText(/new non-draft PRs every/)).toBeNull();
+        screen.queryByRole('form', { name: 'Review a pull request' }),
+      ).toBeNull();
+      expect(screen.getByRole('status', status)).toBeVisible();
     },
   );
 

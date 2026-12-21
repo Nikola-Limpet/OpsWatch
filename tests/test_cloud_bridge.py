@@ -984,3 +984,44 @@ def test_cloud_incident_action_queues_one_local_agent_and_publishes_progress(wor
     assert worker.process_command(request) == (True, False)
     assert store.db.execute("SELECT count(*) FROM studio_jobs").fetchone()[0] == 1
     assert snapshot(config)["investigations"][0]["id"] == result["result"]["job"]["id"]
+
+
+async def test_repository_scan_relay_has_no_path_or_command_input_and_returns_summary_only(workspace):
+    from test_cloud_store import MemoryRelay
+
+    from opswatch.cloud_relay import application
+
+    _, config, store = workspace
+    relay = MemoryRelay()
+    identity = str(uuid4())
+    headers = {
+        "Origin": "http://localhost",
+        "X-OpsWatch-CSRF": "csrf-secret",
+        "X-OpsWatch-Request-ID": identity,
+    }
+    payload = {"repository": "shop"}
+    app = application(relay, "bridge-secret-test", "csrf-secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        worker = bridge(config, store, client)
+        assert await worker.sync_once()
+        assert (await client.post("/api/scans", json=payload)).status_code == 403
+        assert not worker.valid_command(command("scan", "shop", {"url": "https://example.org"}))
+        for change, code in [
+            ({"repository": "web"}, 404),
+            ({"repository": "../demo"}, 400),
+            ({"path": "."}, 400),
+        ]:
+            response = await client.post("/api/scans", headers=headers, json={**payload, **change})
+            assert response.status_code == code
+        for _ in range(2):
+            response = await client.post("/api/scans", headers=headers, json=payload)
+            assert response.status_code == 202
+            assert response.json()["command_id"] == identity
+        assert len(relay.data.commands) == 1 and relay.data.commands[0]["payload"] == {}
+        assert await worker.sync_once()
+        receipt = (await client.get(f"/api/commands/{identity}")).json()
+        assert receipt["state"] == "done" and receipt["result"]["summary_only"]
+        view = (await client.get("/api/snapshot")).json()
+        assert view["repository_scans"] == [receipt["result"]] and not view["pr_reviews"]

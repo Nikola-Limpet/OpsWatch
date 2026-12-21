@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from html import escape
 from html.parser import HTMLParser
@@ -140,6 +141,81 @@ class Telegram:
         if self.store.get("telegram_unavailable", False) != unavailable:
             self.store.set("telegram_unavailable", unavailable)
 
+    async def callback(self, data: str, user: str, chat: str, query_id: str, *, mode: str) -> bool:
+        """Acknowledge a button and dispatch only the fixed owner actions we display."""
+        if not isinstance(query_id, str) or not query_id or len(query_id) > 256:
+            return False
+        settings = self.config.telegram
+        action = None
+        if (
+            settings.enabled
+            and settings.mode == mode
+            and settings.interactive_controls
+            and user in {str(identity) for identity in self.users}
+            and chat == self.chat
+            and isinstance(data, str)
+            and (
+                match := re.fullmatch(
+                    r"ow:(incident|diagnose|fix):(OW-[0-9]{4,10})|ow:(repair|cancelfix):(RF-[0-9]{4,10})",
+                    data,
+                )
+            )
+        ):
+            command, ref = (match[1], match[2]) if match[1] else (match[3], match[4])
+            action = f"/{command} {ref}"
+            if command == "fix":
+                item = self.store.incident(ref)
+                if not self.config.repair.enabled or not item or item["status"] != "open":
+                    action = None
+        try:
+            await self.api(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": query_id,
+                    "text": "Working on it…" if action else "This button is unavailable.",
+                    "show_alert": not action,
+                },
+            )
+        except TelegramError as error:
+            if error.code == 400:  # An expired callback must not block the update queue.
+                return False
+            raise
+        if not action:
+            return False
+        # Redelivery after an unsuccessful reply must not repeat a paid diagnosis or fix.
+        with self.store.db as db:
+            if not db.execute(
+                "INSERT OR IGNORE INTO state VALUES (?,?)",
+                ("buttonseen:" + query_id, json.dumps(time.time())),
+            ).rowcount:
+                return False
+        await self.command(action, user)
+        return True
+
+    async def _update(self, update: dict):
+        query = update.get("callback_query")
+        if isinstance(query, dict):
+            message = query.get("message") or {}
+            sender = query.get("from") or {}
+            chat = (message.get("chat") or {}).get("id") if message.get("date") != 0 else None
+            await self.callback(
+                query.get("data"),
+                str(sender.get("id")) if not sender.get("is_bot") else "",
+                str(chat),
+                query.get("id"),
+                mode="standalone",
+            )
+            return
+        message = update.get("message") or {}
+        sender = message.get("from") or {}
+        if (
+            str((message.get("chat") or {}).get("id")) == self.chat
+            and sender.get("id") in self.users
+            and not sender.get("is_bot")
+            and time.time() - message.get("date", 0) < 300
+        ):
+            await self.command(message.get("text", ""), str(sender["id"]))
+
     async def poll(self, stopped: asyncio.Event):
         info = await self.api("getWebhookInfo", {})
         if info.get("url"):
@@ -171,18 +247,16 @@ class Telegram:
                     {
                         "offset": self.store.get("telegram_offset", 0),
                         "timeout": 25,
-                        "allowed_updates": ["message"],
+                        "allowed_updates": ["message", "callback_query"]
+                        if self.config.telegram.interactive_controls
+                        else ["message"],
                     },
                 )
                 self.polling_unavailable(False)
                 for update in updates:
-                    message = update.get("message", {})
-                    allowed = (
-                        str(message.get("chat", {}).get("id")) == self.chat
-                        and message.get("from", {}).get("id") in self.users
-                    )
-                    if allowed and time.time() - message.get("date", 0) < 300:
-                        await self.command(message.get("text", ""), str(message["from"]["id"]))
+                    if update["update_id"] < self.store.get("telegram_offset", 0):
+                        continue
+                    await self._update(update)
                     self.store.set("telegram_offset", update["update_id"] + 1)
             except Exception as error:
                 self.polling_unavailable(True)
@@ -228,7 +302,7 @@ class Telegram:
                                 for j in entries[:20]
                             ]
                         }
-                        if entries
+                        if entries and self.config.telegram.interactive_controls
                         else None
                     )
                     reply = "\n".join(f"{j['id']} · {j['incident']} · {j['status']}" for j in entries)
@@ -257,7 +331,7 @@ class Telegram:
                         for r in rows[:30]
                     ]
                 }
-                if rows
+                if rows and self.config.telegram.interactive_controls
                 else None,
             )
         elif command in {"/incident", "/diagnose"}:
@@ -271,7 +345,13 @@ class Telegram:
                 reply = await self.agent.diagnose("Suggest a fix for this incident.", item, user)
                 await self.send(text_message(reply), incident_markup(item, self.config))
         elif command == "/queries":
-            rows = [r for r in self.store.checks() if r["kind"] == "query performance" and r["healthy"] == 0]
+            rows = [
+                r
+                for r in self.store.checks()
+                if r["kind"] == "query performance"
+                and (r["healthy"] == 0 or r["evidence"].get("sample_status") == "no_recent_sample")
+            ]
+            rows.sort(key=lambda r: (r["healthy"] == 0, r["checked"]), reverse=True)
             await self.send(
                 text_message(
                     json.dumps(rows[:8], indent=2)
@@ -301,7 +381,7 @@ class Telegram:
             await self.send(text_message(reply))
         else:
             await self.send(
-                "<b>Opswatch</b>\n/status · /incidents · /queries\n"
+                "<b>OpsWatch</b>\n/status · /incidents · /queries\n"
                 "/incident OW-0001\n/diagnose OW-0001\n/ask Why is my app slow?\n/model MODEL_ID\n\n"
                 "Fixes are suggestions. Scans are blocked only when your policy and firewall allow it."
             )

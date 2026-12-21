@@ -6,9 +6,40 @@ import pytest
 import yaml
 
 from opswatch.agent import Agent, investigation_environment
+from opswatch.codex_runtime import check_codex_access, codex_environment, codex_model
 from opswatch.config import Config, Target
 from opswatch.process import run
 from opswatch.storage import Store
+
+
+@pytest.mark.parametrize("model", ["", " ", "bad\nmodel", "--flag", "provider/model", "gemini-3", "x" * 121])
+def test_codex_model_rejects_non_codex_and_malformed_selection(model):
+    with pytest.raises(ValueError, match="repair.model"):
+        codex_model(Config(repair={"model": model}))
+
+
+async def test_codex_check_is_local_and_does_not_receive_a_secret_alias(tmp_path, monkeypatch):
+    script = tmp_path / "codex"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "assert sys.argv[1:] == ['login', 'status']\n"
+        "assert 'CODEX_API_KEY' not in os.environ\n"
+        "assert os.getcwd() == os.environ['HOME']\n"
+        "assert os.environ['CODEX_HOME'].endswith('/codex-home')\n"
+    )
+    script.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("CODEX_API_KEY", "monitor-only")
+    env = codex_environment(Config(telegram={"token_env": "CODEX_API_KEY"}))
+    assert "CODEX_API_KEY" not in env
+    assert await check_codex_access(env) == "saved login present"
+    with pytest.raises(ValueError, match="whitespace"):
+        await check_codex_access({**env, "CODEX_API_KEY": "invalid key"})
+    script.unlink()
+    with pytest.raises(ValueError, match="installation"):
+        await check_codex_access(env)
 
 
 async def test_explicitly_empty_environment_never_inherits_the_monitor(monkeypatch):

@@ -20,7 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
 
-from .cloud_relay import read_json, read_review
+from .cloud_relay import read_json, read_review, read_scan
 from .cloud_store import RelayError
 from .config import Config
 from .favicons import Favicons
@@ -29,6 +29,7 @@ from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent
 from .redact import sanitize
 from .repair_feedback import check_label
 from .repairs import Repairs, missing_failure_evidence, requires_local_review, reviewable_outcome
+from .repository_scans import RepositoryScans
 from .review_fixes import REVIEW_REF, ReviewFixes, fix_snapshot
 from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
@@ -151,9 +152,9 @@ def incident_record(row, config: Config) -> dict:
     return sanitize(item)
 
 
-def _worker_status(heartbeat, now):
+def _worker_status(heartbeat, now, timeout=REPAIR_TIMEOUT):
     status = "stale" if heartbeat else "not_started"
-    if recent(heartbeat, now, REPAIR_TIMEOUT):
+    if recent(heartbeat, now, timeout):
         status = "running"
     return {"status": status, "last_cycle": heartbeat}
 
@@ -183,7 +184,7 @@ def snapshot(config: Config) -> dict:
                 key: json.loads(value)
                 for key, value in db.execute(
                     "SELECT name,value FROM state WHERE name IN "
-                    "('heartbeat','repair_heartbeat','review_heartbeat',"
+                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat',"
                     "'monitor_restart_required','telegram_unavailable')"
                 )
             }
@@ -387,6 +388,8 @@ def snapshot(config: Config) -> dict:
         },
         "repair_worker": _worker_status(worker_heartbeat, now),
         "review_worker": _worker_status(state.get("review_heartbeat"), now),
+        # The same limit as studio_snapshot, so two pages never disagree.
+        "studio_worker": _worker_status(state.get("studio_heartbeat"), now, 30),
         "summary": summary,
         "services": services,
         "projects": groups,
@@ -543,6 +546,22 @@ def application(config: Config) -> FastAPI:
         except (sqlite3.Error, OSError):
             return JSONResponse({"error": "Review queue is temporarily unavailable."}, status_code=503)
 
+    async def scan(request: Request):
+        if not authorized(request):
+            return JSONResponse({"error": "Reload the dashboard before requesting a scan."}, status_code=403)
+        try:
+            repository = await read_scan(request)
+            refresh_selection(config)
+            with closing(Store(config.data_dir)) as store:
+                job = RepositoryScans(PullRequests(config, store)).enqueue(repository)
+            return JSONResponse(job, status_code=202)
+        except RelayError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        except ValueError as error:
+            return JSONResponse({"error": sanitize(str(error))}, status_code=409)
+        except (sqlite3.Error, OSError):
+            return JSONResponse({"error": "Scan queue is temporarily unavailable."}, status_code=503)
+
     async def monitoring(request: Request):
         if not authorized(request):
             return JSONResponse(
@@ -642,6 +661,7 @@ def application(config: Config) -> FastAPI:
         ("/api/incidents/{ref}/fix", start_fix, ["POST"]),
         ("/api/reviews", review, ["POST"]),
         ("/api/reviews/{ref}/fix", start_review_fix, ["POST"]),
+        ("/api/scans", scan, ["POST"]),
         ("/api/services/{identity}/monitoring", monitoring, ["POST"]),
         ("/api/projects/{identity}/monitoring", monitoring, ["POST"]),
         ("/api/studio", studio_state, ["GET"]),

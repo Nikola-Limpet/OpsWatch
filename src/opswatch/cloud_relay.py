@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
-from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command
+from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command, valid_scan_command
 from .favicons import image_type
 from .studio_api import read_studio_action
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
@@ -91,6 +91,7 @@ def validate_snapshot(snapshot):
         "queries",
         "repairs",
         "pr_reviews",
+        "repository_scans",
         "review_repositories",
         "repair_incidents",
         "investigations",
@@ -98,7 +99,7 @@ def validate_snapshot(snapshot):
         items = snapshot.get(key, [])
         if not isinstance(items, list) or len(items) > 5000 or any(not isinstance(i, dict) for i in items):
             raise ValueError("Invalid snapshot collection")
-    for key in ("monitor", "summary", "automation", "auto_reviews", "review_worker"):
+    for key in ("monitor", "summary", "automation", "auto_reviews", "review_worker", "studio_worker"):
         if key in snapshot and not isinstance(snapshot[key], dict):
             raise ValueError("Invalid snapshot details")
     for service in snapshot.get("services", []):
@@ -222,6 +223,14 @@ async def read_review(request) -> tuple[str, dict]:
     return target, body
 
 
+async def read_scan(request) -> str:
+    body = await read_json(request, 256)
+    target = body.pop("repository", None) if isinstance(body, dict) else None
+    if not valid_scan_command(target, body):
+        raise RelayError(400, "Supply only a configured repository ID.")
+    return target
+
+
 def public_snapshot(snapshot, freshness, now):
     data = (
         copy.deepcopy(snapshot)
@@ -239,6 +248,7 @@ def public_snapshot(snapshot, freshness, now):
             "queries": [],
             "repairs": [],
             "pr_reviews": [],
+            "repository_scans": [],
             "review_repositories": [],
             "automation": {},
         }
@@ -254,6 +264,8 @@ def public_snapshot(snapshot, freshness, now):
             data["repair_worker"]["status"] = "stale"
         if isinstance(data.get("review_worker"), dict):
             data["review_worker"]["status"] = "stale"
+        if isinstance(data.get("studio_worker"), dict):
+            data["studio_worker"]["status"] = "stale"
         if isinstance(data.get("studio"), dict):
             _mark_studio_stale(data["studio"])
         summary = data.setdefault("summary", {})
@@ -368,6 +380,11 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         target, payload = await read_review(request)
         return await enqueue_command(request, "review", target, payload)
 
+    async def scan(request: Request):
+        if not authorized(request):
+            raise RelayError(403, "Reload the dashboard before requesting a scan.")
+        return await enqueue_command(request, "scan", await read_scan(request), {})
+
     async def enqueue_command(request, kind, target, payload):
         identity = request.headers.get("x-opswatch-request-id")
         if identity is not None:
@@ -421,6 +438,7 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         ("/api/incidents/{target}/fix", enqueue, ["POST"]),
         ("/api/reviews", review, ["POST"]),
         ("/api/reviews/{target}/fix", enqueue_fix, ["POST"]),
+        ("/api/scans", scan, ["POST"]),
         ("/api/{kind}/{target}/monitoring", enqueue, ["POST"]),
         ("/api/commands/{identity}", command, ["GET"]),
         ("/api/studio", studio_state, ["GET"]),

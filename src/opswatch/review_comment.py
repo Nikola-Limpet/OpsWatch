@@ -39,6 +39,17 @@ _SENSITIVE = re.compile(
     r"(?i)\b(?:gh[oprsu]_|github_pat_|sk-)[\w-]+|\b[a-z][a-z0-9+.-]{0,31}://\S+|"
     r"(?<![\w./])(?:[A-Z]:[\\/]|[~.]?/|\\\\)\S+"
 )
+_ROUTE = re.compile(
+    r"/(?:healthz?|readyz|livez|graphql)|/(?:api|v[0-9]{1,2})"
+    r"(?:/(?:[a-z][a-z0-9_-]{0,31}|\{[a-z][a-z_]{0,24}\}|:[a-z][a-z_]{0,24})){0,7}/?"
+)
+
+
+def _public_reference(match):
+    # Allow narrow route templates, never arbitrary absolute paths, IDs, hosts or query values.
+    value = match[0]
+    route = value[:-1] if value[-1] in ".,;:!?" else value
+    return value if _ROUTE.fullmatch(route) else "[redacted]"
 
 
 class _Rejected(RuntimeError):
@@ -54,10 +65,10 @@ _FILE_ONLY = re.compile(r"^([\w.-]+(?:/[\w.-]+)*) — ")
 
 
 def _clean(text: str) -> str:
-    clean = _SENSITIVE.sub("[redacted]", safe_report_text(text, 700))
+    clean = _SENSITIVE.sub(_public_reference, safe_report_text(text, 700))
     plain = " ".join(clean.split()).replace("`", "'").replace("@", "[at]").replace("<!--", "[comment]")
     printable = "".join(c for c in plain if c.isprintable())
-    return _SENSITIVE.sub("[redacted]", safe_report_text(printable, len(printable)))
+    return _SENSITIVE.sub(_public_reference, safe_report_text(printable, len(printable)))
 
 
 def _prose(text: str, budget: int = 1400) -> str:
@@ -300,7 +311,7 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
             (
                 "",
                 "> [!WARNING]",
-                "> **Partial review.** Some changes were omitted by the local safety filters. "
+                "> **Partial review.** Some changes were excluded from the review. "
                 "Please inspect those changes manually.",
             )
         )
@@ -319,9 +330,19 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
         if limited:
             coverage.append(f"{_count(progress['omitted_files'], 'file')} excluded")
             coverage.append(f"{_count(progress['masked_lines'], 'line')} masked")
+            if progress.get("generated_files"):
+                coverage.append(f"{_count(progress['generated_files'], 'generated asset')} excluded")
+            if progress.get("lock_files"):
+                coverage.append(f"{_count(progress['lock_files'], 'lockfile')} excluded")
         if progress["batches"] > 1:
             coverage.append(f"all {progress['batches']} batches completed")
         lines.append(f"| Coverage | {'⚠️' if limited else '✅'} {' · '.join(coverage)} |")
+        if progress.get("lock_files"):
+            lines.extend(
+                ("", "Run the repository security scan on this commit to check dependency versions.")
+            )
+        if progress.get("corrections"):
+            lines.extend(("", "One reviewer corrected an invalid line citation."))
 
     if findings:
         items = [

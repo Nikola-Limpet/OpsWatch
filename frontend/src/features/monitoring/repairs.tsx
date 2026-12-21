@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button';
+import { AppLink } from '@/components/app-link';
 import { SelectMenu } from '@/components/select-menu';
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
@@ -50,7 +51,10 @@ export function RepairsPage() {
     })
     .sort(
       (a, b) =>
-        Number(b.active) - Number(a.active) || b.job.updated - a.job.updated,
+        Number(b.active) - Number(a.active) ||
+        // Work that waits on a person should not sink below finished history.
+        Number(b.blocked || b.review) - Number(a.blocked || a.review) ||
+        b.job.updated - a.job.updated,
     );
   const fresh = !query.isError && data.monitor.status === 'running';
   const workerOnline =
@@ -62,7 +66,7 @@ export function RepairsPage() {
         <div>
           <h2>Investigations &amp; repairs</h2>
           <p>
-            {jobs.length} matching attempts ·{' '}
+            {jobs.length} matching {jobs.length === 1 ? 'attempt' : 'attempts'} ·{' '}
             {workerOnline
               ? 'Repair worker heartbeat is current'
               : 'Repair worker is not confirmed online'}{' '}
@@ -103,11 +107,12 @@ export function RepairsPage() {
               <div className="agent-actions">
                 <InvestigationLink job={job} />
                 <Button asChild variant="outline">
-                  <a
+                  <AppLink
                     href={`/incidents?ref=${encodeURIComponent(job.incident)}`}
                   >
-                    Inspect incident <ArrowRight data-icon="inline-end" />
-                  </a>
+                    Inspect incident{' '}
+                    <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                  </AppLink>
                 </Button>
               </div>
             </article>
@@ -141,6 +146,7 @@ export function RepairsPage() {
             </div>
             <RepairOutcome
               job={job}
+              current={current}
               incident={
                 fresh &&
                 current &&
@@ -155,14 +161,16 @@ export function RepairsPage() {
             <RepairProgress job={job} />
             <div className="agent-actions">
               <Button asChild variant="outline">
-                <a href={`/incidents?ref=${encodeURIComponent(job.incident)}`}>
+                <AppLink
+                  href={`/incidents?ref=${encodeURIComponent(job.incident)}`}
+                >
                   Inspect incident
-                  <ArrowRight data-icon="inline-end" />
-                </a>
+                  <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                </AppLink>
               </Button>
               {target ? (
                 <Button asChild variant="outline">
-                  <a href={target}>Open in Agent reviews</a>
+                  <AppLink href={target}>Open in Agent reviews</AppLink>
                 </Button>
               ) : null}
               <PullRequestLink job={job} />

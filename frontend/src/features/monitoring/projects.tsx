@@ -26,7 +26,14 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table';
-import { ArrowRight, ChevronDown, Search, Settings2, X } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Undo2,
+  X,
+} from 'lucide-react';
 import { action, useSnapshot } from '../../api';
 import {
   age,
@@ -46,6 +53,15 @@ type MonitoringChange = {
   id: string;
   enabled: boolean;
 };
+/** What a project-wide change replaced, so Undo restores only those services. */
+type BulkUndo = {
+  project: string;
+  name: string;
+  services: string[];
+  whole: boolean;
+  enabled: boolean;
+};
+type Tab = 'monitored' | 'paused';
 const features = tableFeatures({
   rowPaginationFeature,
   paginatedRowModel: createPaginatedRowModel(),
@@ -64,7 +80,7 @@ export function ProjectsPage() {
   const data = query.data;
   const fresh = !query.isError && data?.monitor.status === 'running';
   const client = useQueryClient();
-  const [tab, setTab] = useState<'monitored' | 'inactive'>('monitored');
+  const [tab, setTab] = useState<Tab>('monitored');
   const [search, setSearch] = useState('');
   const [provider, setProvider] = useState('all');
   const [health, setHealth] = useState('all');
@@ -74,6 +90,8 @@ export function ProjectsPage() {
   const [evidence, setEvidence] = useState<Service | null>(null);
   const [feedback, setFeedback] = useState('');
   const [feedbackError, setFeedbackError] = useState(false);
+  const [undo, setUndo] = useState<BulkUndo | null>(null);
+  const feedbackRef = useRef<HTMLDivElement>(null);
   const selectedTrigger = useRef<HTMLButtonElement | null>(null);
   const detailsRef = useRef<HTMLElement>(null);
   const projects = data?.projects || emptyProjects;
@@ -92,14 +110,14 @@ export function ProjectsPage() {
         ...project,
         visible: project.services.filter(
           (service) =>
-            (tab === 'inactive'
+            (tab === 'paused'
               ? service.enabled === false
               : service.enabled !== false) &&
             `${project.name} ${service.name} ${service.id} ${service.provider}`
               .toLowerCase()
               .includes(term) &&
             (provider === 'all' || service.provider === provider) &&
-            (tab === 'inactive' ||
+            (tab === 'paused' ||
               health === 'all' ||
               (health === 'attention'
                 ? ['warning', 'critical'].includes(
@@ -144,16 +162,33 @@ export function ProjectsPage() {
         `/api/${change.scope}/${encodeURIComponent(change.id)}/monitoring`,
         { enabled: change.enabled },
       ),
-    onMutate: () => {
+    onMutate: (change) => {
       setFeedback('');
       setFeedbackError(false);
+      setUndo(null);
+      const project =
+        change.scope === 'projects' &&
+        projects.find((item) => item.id === change.id);
+      if (!project) return null;
+      // Some services may already be in the requested state. Leave them there.
+      const services = project.services
+        .filter((service) => (service.enabled !== false) !== change.enabled)
+        .map((service) => service.id);
+      return {
+        project: project.id,
+        name: project.name,
+        services,
+        whole: services.length === project.services.length,
+        enabled: !change.enabled,
+      };
     },
-    onSuccess: async (result, change) => {
+    onSuccess: async (result, change, previous) => {
+      if (previous?.services.length) setUndo(previous);
       await client.invalidateQueries({ queryKey: ['snapshot'] });
       const refreshError =
         client.getQueryState(['snapshot'])?.status === 'error';
       setFeedback(
-        `${change.enabled ? 'Enabled' : 'Paused'} monitoring for ${result.targets.length} service${result.targets.length === 1 ? '' : 's'}. ${change.enabled ? "Find enabled services in Monitored. Checks follow each service's configured schedule." : 'Find paused services in Inactive. Recorded evidence is retained.'}${refreshError ? ' The display could not refresh. Press Refresh to reload the saved state.' : ''}`,
+        `${change.enabled ? 'Enabled' : 'Paused'} monitoring for ${result.targets.length} service${result.targets.length === 1 ? '' : 's'}. ${change.enabled ? "Find enabled services in Monitored. Checks follow each service's configured schedule." : 'Find paused services in Paused. Recorded evidence is retained.'}${refreshError ? ' The display could not refresh. Press Refresh to reload the saved state.' : ''}`,
       );
       setFeedbackError(refreshError);
     },
@@ -166,8 +201,41 @@ export function ProjectsPage() {
       );
     },
   });
+  const restore = useMutation({
+    mutationFn: async ({ project, services, whole, enabled }: BulkUndo) => {
+      const paths = whole
+        ? [`/api/projects/${encodeURIComponent(project)}/monitoring`]
+        : services.map(
+            (id) => `/api/services/${encodeURIComponent(id)}/monitoring`,
+          );
+      // Each request rewrites the same saved selection, so keep them in order.
+      for (const path of paths) await action(path, { enabled });
+    },
+    onSuccess: (_result, { services, enabled, name }) => {
+      setUndo(null);
+      setFeedbackError(false);
+      setFeedback(
+        `${enabled ? 'Resumed' : 'Paused'} monitoring again for ${services.length} ${services.length === 1 ? 'service' : 'services'} in ${name}.`,
+      );
+      feedbackRef.current?.focus();
+    },
+    onError: () => {
+      setFeedbackError(true);
+      setFeedback(
+        'Could not undo every change. Check the saved monitoring state, then try Undo again.',
+      );
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: ['snapshot'] }),
+  });
   const unavailable =
-    mutation.isPending || query.isError || !data?.selection_editable;
+    mutation.isPending ||
+    restore.isPending ||
+    query.isError ||
+    !data?.selection_editable;
+  const filtered =
+    search.trim() !== '' ||
+    provider !== 'all' ||
+    (health !== 'all' && tab === 'monitored');
   const monitored = all.filter((service) => service.enabled !== false).length;
   const count = groups.reduce(
     (total, project) => total + project.visible.length,
@@ -181,7 +249,7 @@ export function ProjectsPage() {
   const current =
     selectedProject?.services.find((service) => service.id === selected?.id) ||
     selected;
-  const selectTab = (next: 'monitored' | 'inactive') => {
+  const selectTab = (next: Tab) => {
     setTab(next);
     setPagination({ pageIndex: 0, pageSize: 10 });
     setSelected(null);
@@ -220,8 +288,8 @@ export function ProjectsPage() {
             mutation.mutate({ scope: 'services', id: service.id, enabled })
           }
         />
-        <span aria-hidden="true">
-          {pending ? 'Saving…' : service.enabled !== false ? 'On' : 'Off'}
+        <span className="monitoring-state" aria-hidden="true">
+          {pending ? 'Saving…' : service.enabled !== false ? 'On' : 'Paused'}
         </span>
       </Label>
     );
@@ -232,15 +300,15 @@ export function ProjectsPage() {
       <section className="panel projects-panel" aria-label="Project monitoring">
         <Tabs
           value={tab}
-          onValueChange={(value) => selectTab(value as typeof tab)}
+          onValueChange={(value) => selectTab(value as Tab)}
         >
           <div className="service-tabs-bar">
             <TabsList aria-label="Monitoring status">
               <TabsTrigger value="monitored">
                 Monitored <span>{number(monitored)}</span>
               </TabsTrigger>
-              <TabsTrigger value="inactive">
-                Inactive <span>{number(all.length - monitored)}</span>
+              <TabsTrigger value="paused">
+                Paused <span>{number(all.length - monitored)}</span>
               </TabsTrigger>
             </TabsList>
             <Button
@@ -262,9 +330,9 @@ export function ProjectsPage() {
             </Button>
           </div>
           <p className="service-tab-description">
-            {tab === 'inactive'
-              ? 'Monitoring is off for these services. Enable a service to resume checks.'
-              : 'Paused services are in Inactive.'}
+            {tab === 'paused'
+              ? 'Checks and alerts are paused for these services. Enable a service to resume them.'
+              : 'Paused services are in the Paused tab.'}
           </p>
           <div className="filters service-filters">
             <InputGroup className="search">
@@ -309,11 +377,26 @@ export function ProjectsPage() {
           </div>
           {feedback ? (
             <Alert
+              ref={feedbackRef}
+              tabIndex={-1}
               className="selection-feedback"
               variant={feedbackError ? 'destructive' : 'default'}
               role={feedbackError ? 'alert' : 'status'}
             >
-              <AlertDescription>{feedback}</AlertDescription>
+              <AlertDescription>
+                <span>{feedback}</span>
+                {undo ? (
+                  <Button
+                    variant="outline"
+                    disabled={unavailable}
+                    aria-label={`Undo monitoring change for ${undo.name}`}
+                    onClick={() => restore.mutate(undo)}
+                  >
+                    <Undo2 data-icon="inline-start" aria-hidden="true" />
+                    {restore.isPending ? 'Undoing…' : 'Undo'}
+                  </Button>
+                ) : null}
+              </AlertDescription>
             </Alert>
           ) : null}
           {query.isError || !data.selection_editable ? (
@@ -390,7 +473,7 @@ export function ProjectsPage() {
                                   mutation.mutate({
                                     scope: 'projects',
                                     id: project.id,
-                                    enabled: tab === 'inactive',
+                                    enabled: tab === 'paused',
                                   })
                                 }
                               >
@@ -444,6 +527,11 @@ export function ProjectsPage() {
                                     {service.environment}
                                   </span>
                                 </div>
+                                <ChevronRight
+                                  className="row-arrow"
+                                  size={16}
+                                  aria-hidden="true"
+                                />
                               </div>
                             </TableCell>
                             <TableCell className="provider">
@@ -477,34 +565,13 @@ export function ProjectsPage() {
                               >
                                 <span>
                                   {service.enabled === false
-                                    ? 'Paused'
+                                    ? 'Not scheduled'
                                     : age(service.checked)}
                                 </span>
                               </Hint>
                             </TableCell>
                             <TableCell>
-                              <div className="service-controls">
-                                {toggle(service)}
-                                <Button
-                                  variant="ghost"
-                                  size="icon-lg"
-                                  className="service-settings-button"
-                                  aria-label={`Open details for ${service.name}`}
-                                  aria-expanded={current?.id === service.id}
-                                  aria-controls="service-settings"
-                                  onClick={(event) => {
-                                    selectedTrigger.current =
-                                      event.currentTarget;
-                                    setSelected(service);
-                                    setTimeout(
-                                      () => detailsRef.current?.focus(),
-                                      0,
-                                    );
-                                  }}
-                                >
-                                  <Settings2 />
-                                </Button>
-                              </div>
+                              {toggle(service)}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -516,42 +583,48 @@ export function ProjectsPage() {
                 <>
                   <Empty
                     title={
-                      search ||
-                      provider !== 'all' ||
-                      (health !== 'all' && tab === 'monitored')
+                      filtered
                         ? 'No matching services'
-                        : tab === 'inactive'
-                          ? 'No inactive services'
+                        : tab === 'paused'
+                          ? 'No paused services'
                           : 'No monitored services'
                     }
                   >
-                    {tab === 'inactive'
-                      ? 'All configured services may already be monitored. Try another search or provider.'
-                      : 'Try another search or filter, or enable a service from Inactive.'}
+                    {filtered
+                      ? `Try another search or filter, or check ${tab === 'paused' ? 'Monitored' : 'Paused'}.`
+                      : tab === 'paused'
+                        ? 'Every configured service is monitored.'
+                        : all.length
+                          ? 'Every configured service is paused. Enable one from Paused to resume checks.'
+                          : 'Add a service to the OpsWatch configuration to start monitoring it.'}
                   </Empty>
-                  <div className="service-empty-action">
-                    <Button
-                      variant="outline"
-                      onClick={() => {
-                        setSearch('');
-                        setProvider('all');
-                        setHealth('all');
-                        resetPage();
-                      }}
-                    >
-                      Clear filters
-                    </Button>
-                    <Button
-                      variant="outline"
-                      onClick={() =>
-                        selectTab(
-                          tab === 'monitored' ? 'inactive' : 'monitored',
-                        )
-                      }
-                    >
-                      View {tab === 'monitored' ? 'Inactive' : 'Monitored'}
-                    </Button>
-                  </div>
+                  {filtered || all.length ? (
+                    <div className="service-empty-action">
+                      {filtered ? (
+                        <Button
+                          variant="outline"
+                          onClick={() => {
+                            setSearch('');
+                            setProvider('all');
+                            setHealth('all');
+                            resetPage();
+                          }}
+                        >
+                          Clear filters
+                        </Button>
+                      ) : null}
+                      <Button
+                        variant="outline"
+                        onClick={() =>
+                          selectTab(
+                            tab === 'monitored' ? 'paused' : 'monitored',
+                          )
+                        }
+                      >
+                        View {tab === 'monitored' ? 'Paused' : 'Monitored'}
+                      </Button>
+                    </div>
+                  ) : null}
                 </>
               )}
               <div className="service-list-footer">
@@ -631,13 +704,13 @@ export function ProjectsPage() {
                       size="lg"
                       onClick={() =>
                         selectTab(
-                          current.enabled !== false ? 'monitored' : 'inactive',
+                          current.enabled !== false ? 'monitored' : 'paused',
                         )
                       }
                     >
                       View in{' '}
-                      {current.enabled !== false ? 'Monitored' : 'Inactive'}
-                      <ArrowRight data-icon="inline-end" />
+                      {current.enabled !== false ? 'Monitored' : 'Paused'}
+                      <ArrowRight data-icon="inline-end" aria-hidden="true" />
                     </Button>
                   ) : null}
                 </section>
@@ -712,7 +785,7 @@ export function ProjectsPage() {
                     }
                   >
                     View recorded evidence
-                    <ArrowRight data-icon="inline-end" />
+                    <ArrowRight data-icon="inline-end" aria-hidden="true" />
                   </Button>
                 </section>
               </aside>

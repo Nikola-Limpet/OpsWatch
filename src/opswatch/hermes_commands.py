@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import re
 
 import httpx
 
@@ -46,7 +45,7 @@ async def handle(
         return False
     if command == "opshelp":
         await telegram.send(
-            "<b>Opswatch commands</b>\n"
+            "<b>OpsWatch commands</b>\n"
             "/opsstatus · /incidents · /queries\n"
             "/incident OW-0001 — show evidence\n"
             "/diagnose OW-0001 — suggest a fix\n"
@@ -69,34 +68,11 @@ async def handle(
 async def callback(config, store, client, data, user, chat, query_id):
     """Only fixed actions from the configured owner chat can invoke commands."""
     telegram = Telegram(config, store, client, Agent(config, store))
-    match = re.fullmatch(
-        r"ow:(incident|diagnose|fix):(OW-[0-9]{4,10})|ow:(repair|cancelfix):(RF-[0-9]{4,10})", data
-    )
-    allowed = (
-        config.telegram.enabled
-        and config.telegram.mode == "hermes"
-        and user.isdigit()
-        and int(user) in telegram.users
-        and chat == telegram.chat
-        and match is not None
-    )
-    await telegram.api(
-        "answerCallbackQuery",
-        {
-            "callback_query_id": query_id,
-            "text": "Working on it…" if allowed else "This button is unavailable in this chat.",
-            "show_alert": not allowed,
-        },
-    )
-    if not allowed:
-        return False
-    command, ref = (match[1], match[2]) if match[1] else (match[3], match[4])
     try:
-        await telegram.command(f"/{command} {ref}", user)
+        return await telegram.callback(data, user, chat, query_id, mode="hermes")
     except Exception:
         await telegram.send("That action failed. Use /opshelp or try again shortly.")
         raise
-    return True
 
 
 def main():
@@ -122,7 +98,7 @@ def main():
 
     try:
         if not asyncio.run(execute()):
-            raise SystemExit("Opswatch command denied: owner-only Telegram commands.")
+            raise SystemExit("OpsWatch command denied: owner-only Telegram commands.")
     finally:
         store.close()
 

@@ -65,6 +65,7 @@ async def test_callback_validates_owner_chat_and_fixed_payload(
     from opswatch.telegram import Telegram
 
     cfg, store = setup(monkeypatch, tmp_path)
+    cfg.telegram.interactive_controls = True
     command = AsyncMock()
     monkeypatch.setattr(Telegram, "command", command)
     monkeypatch.setattr(Telegram, "api", AsyncMock())

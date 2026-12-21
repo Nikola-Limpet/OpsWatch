@@ -1,13 +1,29 @@
 import { useState } from 'react';
 import { SelectMenu } from '@/components/select-menu';
+import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  categories,
+  filterReview,
+  noFilters,
+  severities,
+} from './review-triage';
 import { useSnapshot } from '../../api';
 import { age, Empty } from '../../components';
 import type { Snapshot } from '../../types';
-import { PullRequestReviewRow, ReviewForm } from './pull-request-review';
+import {
+  PullRequestReviewRow,
+  ReviewForm,
+  type ReviewSetup,
+} from './pull-request-review';
+import { RepositorySecurity } from './repository-security';
 import {
   reviewDeliveryFailures,
   reviewWork,
   reviewWorkerOnline,
+  scanInProgress,
+  scanWork,
 } from './work-status';
 
 const filters = [
@@ -69,24 +85,115 @@ function ReviewScope({
   );
 }
 
-export function ReviewsPage({
-  initialRepository,
-  initialNumber,
-}: {
+export type ReviewTab = 'reviews' | 'security';
+
+type ReviewProps = {
   readonly initialRepository?: string;
   readonly initialNumber?: number;
-}) {
+  readonly initialScan?: string;
+  /** The route owns the open tab. Without one, the page keeps its own. */
+  readonly tab?: ReviewTab;
+  readonly onTabChange?: (tab: ReviewTab) => void;
+  readonly onScanChange?: (repository: string, scan?: string) => void;
+};
+
+export function ReviewsPage(props: ReviewProps) {
   const query = useSnapshot();
+  const [localTab, setLocalTab] = useState<ReviewTab>(
+    props.initialScan ? 'security' : 'reviews',
+  );
+  const tab = props.tab ?? localTab;
   const data = query.data;
-  const [filter, setFilter] = useState('all');
   if (!data) return null;
   const online = !query.isError && reviewWorkerOnline(data);
   const fresh = !query.isError && (online || data.monitor.status === 'running');
+  const active = data.repository_scans?.filter(scanInProgress).length;
+  const attention = scanWork(data).filter((job) => !scanInProgress(job)).length;
+  return (
+    <Tabs
+      value={tab}
+      onValueChange={(value) => {
+        const next = value as ReviewTab;
+        setLocalTab(next);
+        props.onTabChange?.(next);
+      }}
+      className="min-w-0 gap-3.5"
+    >
+      <TabsList aria-label="Review scope">
+        <TabsTrigger value="reviews" className="px-3">
+          PR reviews
+        </TabsTrigger>
+        <TabsTrigger value="security" className="px-3">
+          Repository security{active ? ` · ${active} active` : ''}
+          {attention ? ` · ${attention} to check` : ''}
+        </TabsTrigger>
+      </TabsList>
+      <TabsContent value="reviews" forceMount hidden={tab !== 'reviews'}>
+        <PullRequests
+          initialRepository={props.initialRepository}
+          initialNumber={props.initialNumber}
+          data={data}
+          online={online}
+          fresh={fresh}
+        />
+      </TabsContent>
+      <TabsContent value="security" forceMount hidden={tab !== 'security'}>
+        <RepositorySecurity
+          data={data}
+          online={online}
+          fresh={fresh}
+          initialRepository={props.initialRepository}
+          initialScan={props.initialScan}
+          onScanChange={props.onScanChange}
+        />
+      </TabsContent>
+    </Tabs>
+  );
+}
+
+function PullRequests({
+  initialRepository,
+  initialNumber,
+  data,
+  online,
+  fresh,
+}: {
+  readonly initialRepository?: string;
+  readonly initialNumber?: number;
+  readonly data: Snapshot;
+  readonly online: boolean;
+  readonly fresh: boolean;
+}) {
+  const [filter, setFilter] = useState('all');
+  const [triage, setTriage] = useState(noFilters);
+  const [setup, setSetup] = useState<ReviewSetup>({
+    repository: initialRepository ?? '',
+    number: String(initialNumber ?? ''),
+    request: 0,
+  });
+  const link = initialNumber ? `${initialRepository} ${initialNumber}` : '';
+  const [applied, setApplied] = useState(link);
+  // Follow a link to another PR without losing filters. Leaving the PR out of
+  // the URL, as a tab change does, keeps the prepared request.
+  if (link !== applied) {
+    setApplied(link);
+    if (link && link !== `${setup.repository} ${setup.number}`)
+      setSetup({
+        repository: initialRepository ?? '',
+        number: String(initialNumber),
+        request: setup.request + 1,
+      });
+  }
+  const filtering =
+    triage.category !== 'all' ||
+    triage.severity !== 'all' ||
+    !!triage.search.trim();
   const reviews = reviewWork(data);
   const { omitted, notice } = reviewDeliveryFailures(data);
   const attentionCount =
     reviews.filter((entry) => entry.attention).length + omitted;
-  const hiddenResults = omitted > 0 && ['all', 'attention'].includes(filter);
+  const hiddenResults =
+    !filtering && omitted > 0 && ['all', 'attention'].includes(filter);
   const jobs = reviews
     .filter(({ job, active, attention, current, settled }) => {
       switch (filter) {
@@ -101,6 +208,13 @@ export function ReviewsPage({
         default:
           return true;
       }
+    })
+    .flatMap((entry) => {
+      if (!filtering) return [entry];
+      if (entry.deliveryOnly && (filter === 'active' || filter === 'attention'))
+        return [];
+      const job = filterReview(entry.job, triage);
+      return job ? [{ ...entry, job }] : [];
     })
     .sort(
       (a, b) =>
@@ -119,11 +233,11 @@ export function ReviewsPage({
               ? 'Review worker online'
               : 'Review worker is not confirmed online'}{' '}
             · {reviews.filter((entry) => entry.active).length} active ·{' '}
-            {attentionCount} need attention
+            {attentionCount} {attentionCount === 1 ? 'needs' : 'need'} attention
           </p>
           <ReviewScope settings={data.auto_reviews} />
           {notice ? (
-            <output className="block text-xs warning">{notice}</output>
+            <output className="callout warning">{notice}</output>
           ) : null}
         </div>
         <SelectMenu
@@ -137,10 +251,57 @@ export function ReviewsPage({
         data={data}
         fresh={fresh}
         online={online}
-        initialRepository={initialRepository}
-        initialNumber={initialNumber}
-        onQueued={() => setFilter('all')}
+        setup={setup}
+        onQueued={() => {
+          setFilter('all');
+          setTriage(noFilters);
+        }}
       />
+      <div
+        className="flex flex-wrap items-center gap-2 border-b px-(--panel-x) py-3"
+        role="group"
+        aria-label="Filter findings"
+      >
+        <Input
+          type="search"
+          aria-label="Search findings"
+          placeholder="Search findings or file paths"
+          className="flex-1 basis-56"
+          value={triage.search}
+          onChange={(event) =>
+            setTriage({ ...triage, search: event.target.value })
+          }
+        />
+        <SelectMenu
+          aria-label="Finding severity"
+          value={triage.severity}
+          onValueChange={(severity) => setTriage({ ...triage, severity })}
+          options={[
+            { value: 'all', label: 'All severities' },
+            ...severities.map((value) => ({ value, label: value })),
+          ]}
+        />
+        <SelectMenu
+          aria-label="Finding category"
+          value={triage.category}
+          onValueChange={(category) => setTriage({ ...triage, category })}
+          options={[
+            { value: 'all', label: 'All categories' },
+            ...categories.map((value) => ({ value, label: value })),
+          ]}
+        />
+        {filtering ? (
+          <>
+            <span className="muted text-xs" role="status">
+              Showing matches in {jobs.length}{' '}
+              {jobs.length === 1 ? 'review' : 'reviews'}
+            </span>
+            <Button variant="outline" onClick={() => setTriage(noFilters)}>
+              Clear finding filters
+            </Button>
+          </>
+        ) : null}
+      </div>
       {jobs.map(({ job, current, settled, linked, deliveryOnly }) => (
         <PullRequestReviewRow
           key={job.id}
@@ -148,18 +309,28 @@ export function ReviewsPage({
           job={job}
           current={current}
           settled={settled}
-          history={filter === 'history'}
+          history={filter === 'history' || filtering}
           deliveryOnly={
             deliveryOnly && (filter === 'active' || filter === 'attention')
           }
           linked={linked}
+          onSetUp={(target) =>
+            setSetup((previous) => ({
+              ...target,
+              request: previous.request + 1,
+            }))
+          }
         />
       ))}
       {!jobs.length && !hiddenResults ? (
         <Empty
-          title={filter === 'all' ? 'No reviews yet' : 'No matching reviews'}
+          title={
+            !filtering && filter === 'all'
+              ? 'No reviews yet'
+              : 'No matching reviews'
+          }
         >
-          {filter === 'all'
+          {!filtering && filter === 'all'
             ? 'Queued reviews and findings from both agents will appear here.'
             : 'Choose another filter to see other reviews.'}
         </Empty>

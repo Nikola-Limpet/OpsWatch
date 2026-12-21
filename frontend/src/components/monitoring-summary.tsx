@@ -79,7 +79,7 @@ function Coverage({ data, health }: SummaryProps) {
     gaps.size === 1 ? data.services.find((s) => gaps.has(s.id)) : undefined;
   return (
     <span>
-      <span className="dot warning" />
+      <span className="dot warning" aria-hidden="true" />
       {number(gaps.size)}{' '}
       {gaps.size === 1 ? 'collection gap' : 'collection gaps'}
       {firstGap ? ' · ' + firstGap.name : ''}
@@ -114,6 +114,7 @@ function WorkerSummary({ data, health }: SummaryProps) {
           <span>
             <span
               className={worker === 'running' ? 'dot healthy' : 'dot warning'}
+              aria-hidden="true"
             />
             {label}
           </span>
@@ -147,16 +148,16 @@ export function HealthStrip({
           </h2>
           <div className="health-values">
             <span>
-              <span className="dot healthy" />
+              <span className="dot healthy" aria-hidden="true" />
               {number(health.healthy)} healthy
             </span>
             <span>
-              <span className="dot critical" />
+              <span className="dot critical" aria-hidden="true" />
               {number(health.attention)}{' '}
               {health.attention === 1 ? 'needs' : 'need'} attention
             </span>
             <span>
-              <span className="dot warning" />
+              <span className="dot warning" aria-hidden="true" />
               {number(health.unknown)} unverified
             </span>
           </div>
@@ -176,7 +177,7 @@ export function HealthStrip({
             const status = fresh ? service.status : 'unknown';
             return (
               <Badge key={service.id} variant="outline" data-health={status}>
-                <span className={`dot ${status}`} />
+                <span className={`dot ${status}`} aria-hidden="true" />
                 <strong>{service.name}</strong>
                 <span>{status === 'unknown' ? 'unverified' : status}</span>
               </Badge>

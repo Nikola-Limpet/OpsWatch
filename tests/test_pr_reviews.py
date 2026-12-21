@@ -1135,3 +1135,42 @@ async def test_citation_retry_never_resends_sensitive_report_text(workspace, com
     assert len(commands.prompts) == 2
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
     assert secret not in str(result) + str(commands.prompts)
+
+
+def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_github():
+    from opswatch.reviewers import _combine
+
+    ordinary = [
+        {
+            "verdict": "changes_requested",
+            "security": CHECKS,
+            "findings": [f"[High][Reliability] app.py:{i * 5 + j} — Lost write" for j in range(1, 6)],
+        }
+        for i in range(4)
+    ]
+    security = {
+        "verdict": "changes_requested",
+        "security": {**CHECKS, "privacy": "finding", "access": "finding"},
+        "findings": [
+            "[Low][Security] data.py:2 — Private field in log",
+            "[Low][Security] data.py:8 — Missing access check",
+        ],
+    }
+    result = _combine([*ordinary, security], 5, 5)
+    assert len(result["findings"]) == 20
+    assert result["findings"][-2:] == security["findings"]
+    shared = {
+        "coverage_limited": False,
+        "review_progress": dict(batches=5, completed=5, files=2, omitted_files=0, masked_lines=0),
+    }
+    body = _body(
+        HEAD,
+        [
+            dict(shared, role="bugs", verdict="pass", summary="Checked", findings=[]),
+            dict(shared, role="quality", **result),
+        ],
+        base_sha="c" * 40,
+    )
+    assert body.count("⚠️ See findings") == 2
+    assert "Private field in log" in body
+    assert "Missing access check" in body

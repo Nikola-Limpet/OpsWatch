@@ -151,6 +151,24 @@ async def test_verified_fast_intervals_recover_and_never_count_a_gap_as_success(
     assert "RECOVERED" in incident_message(db.incident(), db.config)
 
 
+async def test_previously_fast_query_expires_without_reopening_or_reclassifying_recovery(db):
+    await db.poll(calls=10, mean=20)
+    await db.poll(calls=10, mean=25)
+    last = db.query()["checked"]
+    resolved = db.incident()
+    assert resolved["status"] == "resolved"
+    await db.poll()
+    query = db.query()
+    assert query["title"] == "No recent sample"
+    assert query["healthy"] is None
+    assert query["checked"] == last
+    assert query["evidence"]["interval_mean_ms"] == 25
+    assert "quiet" not in query["evidence"]
+    assert "OK" in status_message(db.store.checks(), db.config, db.now)
+    assert db.incident() == resolved
+    assert snapshot(db.config)["services"][0]["status"] == "healthy"
+
+
 @pytest.mark.parametrize("break_at", ["reset", "mid_poll", "individual", "outage", "permissions", "gap"])
 async def test_lost_coverage_or_reset_restarts_the_quiet_period(db, break_at):
     await db.poll()

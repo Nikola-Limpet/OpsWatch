@@ -49,6 +49,21 @@ Configure Production to deploy from `main`. Other branches can produce protected
 
 Vercel's Git integration deploys repository commits. No Vercel API token needs to be stored in GitHub Actions. The included GitHub workflow runs tests, lint, formatting, and UI behavior checks; it does not change production resources.
 
+## Check relay access
+
+For a private dashboard, include production domains in
+[Vercel Deployment Protection](https://vercel.com/docs/deployment-protection).
+Standard Protection excludes production domains. A CSRF token protects a browser action
+only after the viewer has been authenticated.
+
+After configuring `OPSWATCH_RELAY_URL` on the worker, run
+`uv run opswatch safety --check-relay`. This optional check sends separate anonymous
+GET requests to `/` and `/api/snapshot`. It sends no bridge credentials, reads no response
+body and follows no redirects. Both requests must return 401 or 403 for the check to
+report denial. Investigate success responses before sharing the dashboard. Redirects,
+timeouts and other responses leave access unverified. This checks those two URLs from
+the worker only. Verify the authentication settings on each deployment and alias.
+
 ## Initialize the relay
 
 Provision a dedicated PostgreSQL database. Initialize its relay tables once from a trusted local environment with the relay DSN supplied privately:

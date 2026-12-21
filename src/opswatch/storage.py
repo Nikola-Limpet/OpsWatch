@@ -270,35 +270,42 @@ class Store:
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})
             rows = db.execute(
-                """SELECT i.*,c.checked,c.evidence AS measurement FROM incidents i JOIN checks c
-                ON i.key=c.key AND i.target=c.target WHERE i.target=? AND i.status='open'
-                AND i.kind='query performance' AND i.key LIKE 'query:%' AND i.updated<=? AND c.checked<=?""",
+                """SELECT i.*,c.key AS query_key,c.checked,c.evidence AS measurement FROM checks c
+                LEFT JOIN incidents i ON i.key=c.key AND i.target=c.target AND i.status='open'
+                WHERE c.target=? AND c.kind='query performance' AND c.key LIKE 'query:%'
+                AND (i.updated<=? OR (i.id IS NULL AND c.healthy IS NOT NULL)) AND c.checked<=?""",
                 (target.id, started, started),
             ).fetchall()
             for row in rows:
-                if row["key"] in checks:
+                key = row["query_key"]
+                if key in checks:
                     continue
                 # The top-200 sample can omit a still-slow query. Preserve the last measurement
                 # and its time. Absence never contributes to a measured recovery streak.
                 sample = json.loads(row["measurement"])
-                counters = current.get(row["key"][6:])
+                counters = current.get(key[6:])
                 comparable = continuous and not (counters and counters.get("baseline_reset"))
                 since = sample.get("no_sample_since", max(last, row["checked"])) if comparable else started
                 polls = sample.get("no_sample_polls", 0) + 1 if comparable else 1
-                quiet_now = started - since >= QUIET_SECONDS and polls >= max(
-                    2, config.recoveries_before_alert
+                quiet_now = (
+                    row["id"] is not None
+                    and started - since >= QUIET_SECONDS
+                    and polls >= max(2, config.recoveries_before_alert)
                 )
                 sample.update(
                     sample_status="no_recent_sample",
-                    quiet=quiet_now,
                     no_sample_since=since,
                     no_sample_polls=polls,
                     sample_reason="insufficient_interval" if counters else "outside_sample",
                 )
+                # Expire previously fast samples too, without implying a new alert
+                # or reclassifying a measured recovery as a quiet resolution.
+                if row["id"] is not None:
+                    sample["quiet"] = quiet_now
                 db.execute(
                     """UPDATE checks SET healthy=NULL,failures=0,successes=0,title='No recent sample',
                     evidence=? WHERE target=? AND key=?""",
-                    (json.dumps(sample), target.id, row["key"]),
+                    (json.dumps(sample), target.id, key),
                 )
                 if not quiet_now:
                     continue

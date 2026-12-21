@@ -22,6 +22,7 @@ import { action } from '../../api';
 import { Mascot, workPose } from '../../brand';
 import { age, Badge, External } from '../../components';
 import type { PullRequestReview, Repair, Snapshot } from '../../types';
+import { NightlyThreadLinks } from './nightly-threads';
 import { CopyFixBrief } from './copy-fix-brief';
 import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
@@ -478,6 +479,7 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   const limited = job.status === 'partial' || job.coverage_limited;
   return (
     <>
+      <NightlyThreadLinks job={job} />
       <BatchProgress job={job} />
       {job.review_progress?.corrections ? (
         <p className="agent-summary">One additional reviewer call requested to correct a line citation.</p>

@@ -112,6 +112,9 @@ def parser() -> argparse.ArgumentParser:
     )
     safety = commands.add_parser("safety", help="Review local permissions and unattended controls")
     safety.add_argument("--json", action="store_true", help="Print a machine-readable safety report")
+    safety.add_argument(
+        "--check-relay", action="store_true", help="Check that the configured relay denies anonymous reads"
+    )
     commands.add_parser("demo", help="Print sample alerts without contacting services or Telegram")
     commands.add_parser("mcp", help="Expose redacted monitor state over read-only stdio MCP")
     commands.add_parser("install-service", help="Install a Linux systemd user service without starting it")
@@ -471,7 +474,7 @@ def main():
     if args.command == "safety":
         from .safety import safety_command
 
-        raise SystemExit(safety_command(args.config, args.json))
+        raise SystemExit(safety_command(args.config, args.json, check_relay=args.check_relay))
     if args.command == "scan-repo" and args.repo is not None and not args.repo.strip():
         raise SystemExit("Supply a nonempty repository ID for --repo.")
     if args.command == "scan-db" or (args.command == "scan-repo" and args.repo is None):

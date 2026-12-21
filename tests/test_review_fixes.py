@@ -751,3 +751,36 @@ async def test_history_selection_allows_heartbeat_and_limits_lookups(flow, monke
     monkeypatch.setattr("opswatch.reviews.run", view)
     await requests.refresh_states({}, 123)
     assert len(calls) == 4
+
+
+async def test_cancelled_fix_lookup_cannot_settle_reviews(flow, monkeypatch):
+    async def delayed(argv, **options):
+        if argv[:3] == ["gh", "pr", "view"]:
+            flow.jobs.cancel("FX-0001")
+            return json.dumps({**flow.pull, "state": "CLOSED"})
+        return await flow.run(argv, **options)
+
+    monkeypatch.setattr(repairs, "run", delayed)
+    result = await flow.execute()
+    assert result["status"] == "cancelled"
+    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] is None
+    assert not flow.prompts
+    assert not flow.pushed()
+
+
+async def test_fix_reloads_metadata_after_stale_closure(flow, monkeypatch):
+    stale = True
+
+    async def delayed(argv, **options):
+        nonlocal stale
+        if stale and argv[:3] == ["gh", "pr", "view"]:
+            stale = False
+            flow.jobs.requests.record_state("owner/web", 10, "OPEN", time.time_ns())
+            return json.dumps({"url": flow.pull["url"], "state": "CLOSED"})
+        return await flow.run(argv, **options)
+
+    monkeypatch.setattr(repairs, "run", delayed)
+    flow.edits = [("value = 3\n", {})]
+    result = await flow.execute()
+    assert result["status"] == "pushed", result
+    assert not stale

@@ -28,7 +28,7 @@ from .nightly_links import ThreadLinks
 from .nightly_reviews import review_runner
 from .process import run
 from .redact import sanitize
-from .repairs import DailyLimitReached, _github_environment, repair_environment
+from .repairs import RUNNING, DailyLimitReached, _github_environment, repair_environment
 from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
@@ -231,7 +231,22 @@ class PullRequests:
         ).fetchone()
         return tuple(row) if row else (None, None)
 
-    def record_state(self, github, number, state, observed_ns, *, since=None, review_id=None):
+    async def observe_pull(self, github, number, fetch, **guards):
+        """Retry a stale closure once. Only fresh, verified metadata can authorize work."""
+        expected = f"https://github.com/{github}/pull/{number}"
+        for attempt in range(2):
+            observed_ns = time.time_ns()
+            info = json.loads(await fetch())
+            if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
+                return {}, None
+            state = info.get("state")
+            effective = self.record_state(github, number, state, observed_ns, **guards)
+            if state != "CLOSED" or effective != "open":
+                return info, effective
+            if attempt:
+                raise ValueError("Conflicting pull request states. Retry after GitHub refreshes.")
+
+    def record_state(self, github, number, state, observed_ns, *, since=None, review_id=None, fix_id=None):
         """Order observations by request start, including unchanged state and older revisions."""
         if state not in ("OPEN", "MERGED", "CLOSED"):
             return
@@ -247,6 +262,10 @@ class PullRequests:
                 ).fetchone()
             ):
                 return
+            if fix_id is not None:
+                fix = db.execute("SELECT status FROM review_fixes WHERE id=?", (fix_id,)).fetchone()
+                if not fix or fix[0] not in RUNNING or fix[0] == "cancel_requested":
+                    return
             return self._record_locked(github, number, value, observed_ns)
 
     def _record_locked(self, github, number, value, observed_ns):
@@ -561,24 +580,16 @@ class PullRequests:
     async def _revision(self, job, args, env):
         self._check_request(job)
         fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
-        observed_ns = time.time_ns()
-        info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
-        expected = f"https://github.com/{job['github']}/pull/{job['number']}"
-        if isinstance(info, dict) and str(info.get("url")).casefold() == expected.casefold():
-            effective = self.record_state(
-                job["github"],
-                job["number"],
-                info.get("state"),
-                observed_ns,
-                since=job.get("auto_since"),
-                review_id=int(job["id"][3:]),
-            )
-            if info.get("state") == "OPEN" and effective != "open":
-                raise ValueError("The pull request is no longer available for review.")
+        info, effective = await self.observe_pull(
+            job["github"],
+            job["number"],
+            lambda: run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60),
+            since=job.get("auto_since"),
+            review_id=int(job["id"][3:]),
+        )
         if (
-            not isinstance(info, dict)
-            or info.get("state") != "OPEN"
-            or str(info.get("url")).casefold() != expected.casefold()
+            info.get("state") != "OPEN"
+            or effective != "open"
             or not info.get("baseRefName")
             or (job["base"] and info["baseRefName"] != job["base"])
             or type(info.get("changedFiles")) is not int

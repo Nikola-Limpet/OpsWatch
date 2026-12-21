@@ -1160,3 +1160,37 @@ def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_gith
     assert body.count("⚠️ See findings") == 2
     assert "Private field in log" in body
     assert "Missing access check" in body
+
+
+async def test_review_reloads_metadata_after_stale_closure(workspace, commands, monkeypatch):
+    _, _, jobs = workspace
+    stale = True
+
+    async def delayed(argv, **kwargs):
+        nonlocal stale
+        if stale and argv[:3] == ["gh", "pr", "view"]:
+            stale = False
+            jobs.record_state("owner/web", 17, "OPEN", time.time_ns())
+            return json.dumps({"url": PR_URL, "state": "CLOSED"})
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", delayed)
+    result = await run_review(workspace)
+    assert result["status"] == "passed", result
+    assert not stale
+
+
+async def test_repeated_conflicting_closures_stop_after_one_retry(workspace, commands, monkeypatch):
+    _, _, jobs = workspace
+    calls = []
+
+    async def conflicting(argv, **kwargs):
+        calls.append(argv)
+        jobs.record_state("owner/web", 17, "OPEN", time.time_ns())
+        return json.dumps({"url": PR_URL, "state": "CLOSED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", conflicting)
+    result = await run_review(workspace)
+    assert result["status"] == "blocked"
+    assert len(calls) == 2
+    assert not commands.prompts

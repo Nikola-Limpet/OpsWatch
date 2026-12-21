@@ -24,7 +24,7 @@ import yaml
 
 from .agent import Agent
 from .config import Config, load_config
-from .health import monitor_status, recent, recent_sample
+from .health import STUDIO_TIMEOUT, monitor_status, recent, recent_sample
 from .pstack import catalog, incident_playbook, workflow_document
 from .redact import SECRET_KEY, redact_text, sanitize
 from .selection import projects
@@ -719,7 +719,7 @@ def _overview(config, db) -> dict:
         "settings_invalid": settings_invalid,
         "unreadable_records": unreadable,
         "status": "running"
-        if heartbeat and time.time() - heartbeat < 30
+        if recent(heartbeat, time.time(), STUDIO_TIMEOUT)
         else "stale"
         if heartbeat
         else "not_started",

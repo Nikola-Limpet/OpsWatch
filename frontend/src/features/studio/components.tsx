@@ -170,6 +170,7 @@ export function ScopePicker({
       <FieldLabel htmlFor={id}>Scope</FieldLabel>
       <SelectMenu
         id={id}
+        aria-label="Scope"
         value={value}
         disabled={disabled}
         onValueChange={(next) => {

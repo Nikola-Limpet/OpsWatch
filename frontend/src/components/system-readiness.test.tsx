@@ -66,6 +66,45 @@ describe('system readiness', () => {
     });
   });
 
+  it('shows delayed verification separately from the live heartbeat and clears it on recovery', async () => {
+    const user = userEvent.setup();
+    function renderState(delay: number | null | undefined, failed = false) {
+      const current = data();
+      if (delay !== undefined) {
+        current.monitor.verification_deferred = delay === null ? null : true;
+        if (delay !== null) current.monitor.verification_delay_seconds = delay;
+      }
+      return (
+        <SidebarProvider>
+          <TooltipProvider>
+            <SystemReadiness data={current} failed={failed} />
+          </TooltipProvider>
+        </SidebarProvider>
+      );
+    }
+    const { rerender } = render(renderState(125));
+    const trigger = screen.getByRole('button', { name: /System readiness/ });
+    expect(trigger).toHaveTextContent('Verification delayed');
+    await user.click(trigger);
+    const panel = within(await screen.findByRole('dialog', { name: 'System readiness' }));
+    expect(panel.getAllByRole('listitem')[0]).toHaveTextContent('Online');
+    expect(panel.getByRole('status')).toHaveTextContent('Deployment check pending for 2m');
+    rerender(renderState(0));
+    expect(panel.getByRole('status')).toHaveTextContent('Check for a busy database');
+    expect(panel.getByRole('status')).not.toHaveTextContent('0s');
+    rerender(renderState(18));
+    expect(panel.getByRole('status')).toHaveTextContent('pending for 18s');
+    rerender(renderState(null));
+    expect(trigger).toHaveTextContent('Verification unavailable');
+    expect(panel.getByRole('status')).toHaveTextContent('access to its data directory');
+    rerender(renderState(125, true));
+    expect(trigger).toHaveTextContent('Dashboard disconnected');
+    expect(panel.queryByRole('status')).toBeNull();
+    rerender(renderState(undefined));
+    expect(trigger).toHaveTextContent('All systems online');
+    expect(panel.queryByRole('status')).toBeNull();
+  });
+
   it('lists each heartbeat and the command that starts a missing worker', async () => {
     const user = userEvent.setup();
     render(
@@ -87,6 +126,7 @@ describe('system readiness', () => {
     const panel = await screen.findByRole('dialog', {
       name: 'System readiness',
     });
+    expect(panel).toHaveFocus();
     const rows = within(panel).getAllByRole('listitem');
     expect(rows.map((row) => row.querySelector('strong')?.textContent)).toEqual(
       ['Monitor', 'Repair worker', 'Review worker', 'Studio worker'],
@@ -101,5 +141,7 @@ describe('system readiness', () => {
       }),
     ).toBeVisible();
     expect(rows[1]).not.toHaveTextContent('opswatch repair-worker');
+    await user.keyboard('{Escape}');
+    expect(panel).not.toBeInTheDocument();
   });
 });

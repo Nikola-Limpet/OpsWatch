@@ -95,6 +95,7 @@ def summarize(document: dict, tree: Tree, source: Path, updated: float | None) -
         warnings.append(
             "Workflow findings exceeded the reporting limit. Check the remaining workflows locally."
         )
+    findings.extend(tree.assets.findings(_location))
     flagged = set()
     if tree.omitted:
         reasons = ", ".join(f"{count} {key}" for key, count in sorted(tree.skipped.items()))
@@ -175,6 +176,7 @@ def summarize(document: dict, tree: Tree, source: Path, updated: float | None) -
         "omitted_files": tree.omitted,
         "omission_counts": dict(tree.skipped),
         "binary_files": tree.binary,
+        "checked_assets": tree.assets.checked,
         "configs": len(configs),
         "database_updated": updated,
         "manifests": len(expected.union(checked)),

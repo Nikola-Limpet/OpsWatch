@@ -19,6 +19,28 @@ def use_nightly() -> bool:
     return backend == "t3-nightly"
 
 
+def cli_path():
+    return Path.home() / ".t3/bin/t3"
+
+
+def desktop_env():
+    return {key: os.environ[key] for key in ("HOME", "PATH", "USER", "LANG") if key in os.environ}
+
+
+async def check_cli(execute):
+    try:
+        version = await execute([str(cli_path()), "--version"], env=desktop_env(), stdin=None, timeout=10)
+        if "nightly" in version.casefold():
+            return
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ValueError("Open T3 Code Nightly and install its bundled t3 CLI")
+
+
+async def check_coding_ready():
+    await check_cli(run)
+
+
 def thread_title(job: dict, github: str) -> str:
     if job.get("number"):
         task = f"Fix PR #{job['number']}"
@@ -41,13 +63,13 @@ async def _verify_coding_thread(command, tree, thread_id, model, links):
             and row.get("model") == model
         ):
             if links:
-                links.record("coding", row)
+                await links.record("coding", row)
             return
     raise ValueError("Could not verify the full-access Nightly coding thread and model")
 
 
 async def _coding_args(command, tree, title, previous, model, reasoning, links):
-    if "nightly" not in await command("--version"):
+    if "nightly" not in (await command("--version")).casefold():
         raise ValueError("Open T3 Code Nightly and install its bundled t3 CLI")
     if previous:
         await _verify_coding_thread(command, tree, previous, model, links)
@@ -72,7 +94,7 @@ async def _coding_args(command, tree, title, previous, model, reasoning, links):
 
 async def coding_turn(*, job, github, tree, schema, prompt, model, config, env, links=None):
     """Start in the exact checkout, then reuse the same conversation for a correction."""
-    cli = str(Path.home() / ".t3/bin/t3")
+    cli = str(cli_path())
     title = thread_title(job, github)
     tree = tree.resolve(strict=True)
     previous = job.get("t3_thread_id")

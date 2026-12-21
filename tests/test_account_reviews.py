@@ -312,7 +312,7 @@ async def test_limit_rechecked_on_start_after_configuration_change(account, revi
     other = jobs.claim()
     jobs.config.repair.max_reviews_per_day = 1
     with pytest.raises(ValueError, match="Waiting for a review slot"):
-        jobs._start(other, int(other["id"][3:]), Revision(BASE, NEW, 1, "main", 1, 1))
+        jobs._start(other, int(other["id"][3:]), Revision(BASE, NEW, 1, "main", 1, 1), None)
     reviewer.assert_awaited_once()
 
 
@@ -652,6 +652,30 @@ async def test_reactivated_account_cannot_start_withdrawn_manual_request(account
     assert row["started"] is None
 
 
+async def test_withdrawal_between_batches_cannot_record_late_progress_or_a_verdict(account, reviewer):
+    jobs, _, _ = account
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+
+    async def interrupt(*args, before_start, on_progress, **kwargs):
+        before_start()
+        await on_progress({"batches": 2, "completed": 0})
+        jobs.configure_automatic("off")
+        await enable_account(jobs, "owner", True)
+        await on_progress({"batches": 2, "completed": 1}, check_revision=True)
+        pytest.fail("a withdrawn worker continued into the next batch")
+
+    reviewer.side_effect = interrupt
+    await jobs.execute(jobs.claim())
+    reviewer.assert_awaited_once()
+    row = jobs.db.execute("SELECT * FROM pr_reviews").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["started"] is not None
+    assert json.loads(row["review_progress"]) == {"batches": 2, "completed": 0}
+    assert json.loads(row["reviews"]) == []
+    assert row["comment_status"] != "pending"
+
+
 async def test_delivery_never_revives_an_older_verdict_after_snapshot_truncation(account):
     jobs, _, _ = account
     with jobs.db:
@@ -708,6 +732,38 @@ async def test_failed_delivery_details_are_bounded_without_losing_the_total(acco
     assert data["review_failed_deliveries"] == 60
     assert [row["number"] for row in data["pr_reviews"]] == list(range(70, 50, -1))
     assert jobs.db.execute("SELECT count(*) FROM pr_reviews").fetchone()[0] == 60
+
+
+async def test_busy_account_scan_commits_heads_reservations_and_receipt_together(account, transient_writer):
+    jobs, repos, query = account
+    set_head(repos)
+    transient_writer(jobs.store)
+    await asyncio.wait_for(scan(jobs), 4)
+    assert query.await_count == 2  # activation plus a single inventory
+    assert jobs.store.get("review_heads")[FIRST + "#10"][0] == NEW
+    assert jobs.store.get("auto_review_scan")["queued"] == 1
+    assert jobs.claim()["expected_head"] == NEW
+
+
+async def test_scan_receipt_failure_rolls_back_heads_and_queue(account, monkeypatch):
+    import sqlite3
+
+    from opswatch import account_reviews
+
+    jobs, repos, _ = account
+    set_head(repos)
+    write = account_reviews._write
+
+    def fail(db, name, value):
+        if name == account_reviews.SCAN:
+            raise sqlite3.OperationalError("disk full")
+        write(db, name, value)
+
+    monkeypatch.setattr(account_reviews, "_write", fail)
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        await scan(jobs)
+    assert jobs.store.get("review_heads")[FIRST + "#10"][0] == OLD
+    assert jobs.claim() is None
 
 
 async def test_withdrawn_manual_lookup_cannot_update_pr_state(account, monkeypatch):

@@ -7,6 +7,7 @@ import pytest
 
 from opswatch import nightly_reviews
 from opswatch.config import Config
+from opswatch.review_metrics import ReviewMetrics
 from opswatch.reviewers import review_patch, review_status
 
 PATCH = """diff --git a/cart.py b/cart.py
@@ -31,6 +32,9 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         assert "GH_TOKEN" not in env
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            assert argv[3:] == ["--project", "review-project", "--json"]
+            return "[]"
         if failure == "offline":
             raise RuntimeError("private")
         if argv[2] == "show":
@@ -59,16 +63,17 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         if argv[2] == "start":
             title = argv[argv.index("--title") + 1]
             starts.append(title)
-            identity = "bugs" if title.startswith("Bug review") else "quality"
+            identity = ("bugs" if title.startswith("Bug review") else "quality") + str(len(starts))
         else:
             assert argv[2] == "send"
             identity = argv[3]
             sends.append(identity)
-        assert stdin.startswith(f"OpsWatch {identity} review · owner/cart PR #4\n")
+        role = "bugs" if identity.startswith("bugs") else "quality"
+        assert stdin.startswith(f"OpsWatch {role} review · owner/cart PR #4\n")
         schema = json.loads(next(line for line in stdin.splitlines() if line.startswith('{"$defs"')))
-        assert ("security" in schema["required"]) == (identity == "quality")
+        assert ("security" in schema["required"]) == (role == "quality")
         output = {"verdict": "pass", "summary": "OK", "findings": []}
-        if identity == "quality" and failure != "malformed report":
+        if identity.startswith("quality") and failure != "malformed report":
             output["security"] = dict.fromkeys(["access", "privacy", "delivery"], "unaffected")
         completed[identity] = argv[2], output
         return json.dumps({"threadId": identity, "status": "completed", "runId": argv[2]})
@@ -79,89 +84,52 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         assert review_status(results) == ("blocked" if failure else "passed")
         assert "private" not in str(results)
     if not failure:
-        assert len(set(starts)) == len(starts) == 2
+        assert len(set(starts)) == len(starts) == 4
         assert all("owner/cart PR #4" in title for title in starts)
-        assert sorted(sends) == ["bugs", "quality"]
+        assert not sends
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "changed before send",
-        "repeated receipt",
-        "older receipt",
-        "malformed reply",
-        "lookup timeout",
-        "changed after timeout",
-    ],
-)
-async def test_reuse_checks_fresh_receipts_and_recovers_after_failed_lookup(monkeypatch, tmp_path, scenario):
+@pytest.mark.parametrize("scenario", ["replayed receipt", "malformed reply", "lookup timeout", "stale reply"])
+async def test_new_call_never_reuses_a_thread_after_bad_receipt(monkeypatch, tmp_path, scenario):
     schema = tmp_path / "schema.json"
     schema.write_text("{}")
-    thread = {
-        "threadId": "bugs",
-        "projectId": "project",
-        "runtimeMode": "full-access",
-        "providerInstanceId": "codex",
-        "model": "model",
-        "status": "completed",
-    }
     calls = []
 
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         if argv[2] == "show":
-            run_id = thread["latestRunId"]
-            if argv[argv.index("--messages") + 1] == "0":
-                return json.dumps({"thread": thread})
-            if scenario in ("lookup timeout", "changed after timeout") and len(calls) == 2:
+            item = argv[3]
+            if item == "2" and scenario == "lookup timeout":
                 raise TimeoutError
-            text = "{" if scenario == "malformed reply" and len(calls) == 2 else json.dumps({"run": run_id})
-            message = {"role": "assistant", "runId": run_id, "text": text}
+            thread = {
+                "threadId": item,
+                "projectId": "project",
+                "runtimeMode": "full-access",
+                "providerInstanceId": "codex",
+                "model": "model",
+                "status": "completed",
+                "latestRunId": item,
+            }
+            run = "1" if scenario == "stale reply" and item == "2" else item
+            text = "{" if scenario == "malformed reply" and item == "2" else json.dumps({"run": run})
+            message = {"role": "assistant", "runId": run, "text": text}
             return json.dumps({"thread": thread, "messages": [message]})
+        assert argv[2] == "start"
         calls.append(argv[2])
-        if scenario == "older receipt" and len(calls) == 3:
-            # Replay the first receipt while the desktop still shows the second run.
-            return json.dumps({"status": "completed", "threadId": "bugs", "runId": "1"})
-        run_id = "1" if scenario == "repeated receipt" else str(len(calls))
-        thread["latestRunId"] = run_id
-        return json.dumps({"status": "completed", "threadId": "bugs", "runId": run_id})
+        item = "1" if scenario == "replayed receipt" and len(calls) == 2 else str(len(calls))
+        return json.dumps({"status": "completed", "threadId": item, "runId": item})
 
     monkeypatch.setattr(nightly_reviews, "run", desktop)
     runner = nightly_reviews.NightlyReviews("project", "owner/cart PR #4")
     args = ("bugs", PATCH, schema, "model", Config())
     assert await runner.review(*args) == {"run": "1"}
-    if scenario == "changed before send":
-        thread["latestRunId"] = "unrelated"
-        with pytest.raises(ValueError, match="run changed"):
-            await runner.review(*args)
-        assert calls == ["start"]
-    elif scenario == "repeated receipt":
-        with pytest.raises(ValueError, match="receipt"):
-            await runner.review(*args)
-        assert calls == ["start", "send"]
-    elif scenario == "older receipt":
-        assert await runner.review(*args) == {"run": "2"}
-        with pytest.raises(ValueError, match="receipt"):
-            await runner.review(*args)
-        assert await runner.review(*args) == {"run": "4"}
-        assert calls == ["start", "send", "send", "send"]
-    else:
-        if scenario == "malformed reply":
-            with pytest.raises(ValueError, match="Invalid Nightly report JSON"):
-                await runner.review(*args)
-        else:
-            with pytest.raises(TimeoutError):
-                await runner.review(*args)
-        if scenario == "changed after timeout":
-            thread["latestRunId"] = "unrelated"
-            with pytest.raises(ValueError, match="run changed"):
-                await runner.review(*args)
-            assert calls == ["start", "send"]
-            return
-        assert await runner.review(*args) == {"run": "3"}
-        assert calls == ["start", "send", "send"]
+    with pytest.raises(TimeoutError if scenario == "lookup timeout" else ValueError):
+        await runner.review(*args)
+    assert await runner.review(*args) == {"run": "3"}
+    assert calls == ["start", "start", "start"]
 
 
 async def test_concurrent_roles_cannot_claim_the_same_thread(monkeypatch, tmp_path):
@@ -181,6 +149,8 @@ async def test_concurrent_roles_cannot_claim_the_same_thread(monkeypatch, tmp_pa
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         if argv[2] == "show":
             # Let both starts return before either state lookup finishes.
             await asyncio.sleep(0)
@@ -216,6 +186,8 @@ async def test_echoed_review_evidence_is_not_a_provider_rejection(monkeypatch, d
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         raise RuntimeError(kwargs["failure_summary"](detail))
 
     monkeypatch.setattr(nightly_reviews, "run", desktop)
@@ -223,7 +195,7 @@ async def test_echoed_review_evidence_is_not_a_provider_rejection(monkeypatch, d
     results = await review_patch(Config(), "model", PATCH, {}, runner=runner, allow_partial=True)
     assert review_status(results) == "blocked"
     for result in results:
-        assert "could not run. Check T3 Code Nightly" in result["summary"]
+        assert "could not complete the Nightly review" in result["summary"]
         assert detail not in str(result)
 
 
@@ -240,12 +212,19 @@ async def test_rejected_prompt_blocks_without_leaking_diagnostics(monkeypatch, d
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         raise RuntimeError(kwargs["failure_summary"](diagnostic))
 
     monkeypatch.setattr(nightly_reviews, "run", desktop)
     runner = nightly_reviews.NightlyReviews("review-project", "owner/cart PR #4")
-    results = await review_patch(Config(), "model", PATCH, {}, runner=runner, allow_partial=True)
+    metrics = ReviewMetrics()
+    results = await review_patch(
+        Config(), "model", PATCH, {}, runner=runner, allow_partial=True, metrics=metrics
+    )
     assert review_status(results) == "blocked"
+    assert metrics.stop_reason == "rejected"
+    assert metrics.nightly_calls == 2
     assert "provider rejected" in str(results)
     assert "private evidence" not in str(results)
 
@@ -317,6 +296,8 @@ async def test_use_only_the_verified_final_reply(monkeypatch, failure):
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         if argv[2] == "show":
             assert argv[argv.index("--messages") + 1] == "1"
             return json.dumps(state)
@@ -347,6 +328,8 @@ async def test_provider_rejection_stops_large_reviews_without_retry(monkeypatch,
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
         if argv[2] == "show":
             return json.dumps({"error": error, "thread": {"status": "failed"}})
         assert argv[2] == "start"

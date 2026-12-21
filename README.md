@@ -132,11 +132,19 @@ not refresh this heartbeat. Collection and processing results expire after three
 intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
 coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
 Vercel health URLs and unavailable query statistics. It expects a heartbeat in the last
-60 seconds for enabled repairs, automatic PR reviews and queued or running PR reviews,
-repository scans or Studio work.
+60 seconds for enabled repairs, automatic PR reviews and queued or running PR reviews
+or repository scans. Studio work uses a 30-second limit.
 It flags saved monitor settings that need a restart, unavailable standalone Telegram
 commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
+
+If a database writer delays deployment verification after checks are saved,
+`health` flags `verification` as `deferred` after two minutes in the monitor
+or immediately after a one-shot check. Open **System readiness** in the dashboard
+to see how long verification has been waiting, even if the monitor is online.
+If the delay is unavailable, check access to the data directory. Empty owner-only markers in the data
+directory preserve the warning across restarts. A successful full verification
+clears it. Let the monitor retry or run `opswatch check` after contention subsides.
 
 If the monitor's machine sleeps or loses power, a local command cannot alert you. To use
 an independent missing-heartbeat alert, set `heartbeat_url_env: OPSWATCH_HEARTBEAT_URL`
@@ -221,13 +229,26 @@ reference and check count. Review the detailed summary and command list locally 
 
 On the local dashboard, open **Agent work** or **Agent reviews** and choose **Coding**,
 **Bug review** or **Quality & security** under **Open in T3 Code Nightly**. The browser
-may ask to open the desktop app. Each reviewer keeps one thread across batches. A new
-review round has its own links. Jobs without a recorded thread have no links.
+may ask to open the desktop app. Each batch and citation retry opens a new thread.
+The latest links appear by role and round. Expand **Earlier calls** for previous
+threads. Only calls with a recorded destination have a link.
 
 For desktop routing, install Nightly’s bundled CLI at `~/.t3/bin/t3` and keep the app
 running. Set `OPSWATCH_CODING_BACKEND=t3-nightly` on the repair worker for coding.
 Set `OPSWATCH_NIGHTLY_REVIEW_PROJECT` to the ID of a dedicated empty Nightly project
-on both workers for reviews. Restart the affected workers when idle.
+on both workers for reviews. Nightly requires a same-repository PR authored by
+the signed-in GitHub account. Every commit, including the head, must list only
+that account as author. Missing or potentially truncated history (100 or more commits)
+blocks the desktop review before a review slot is charged. These checks use GitHub
+attribution and do not establish the authenticity of an unsigned commit. For
+collaborator PRs, leave the project variable unset to use the read-only Codex
+reviewer. Restart affected workers when idle.
+
+For stronger protection, set `repair.require_signed_commits: true` in the local YAML
+and check the mode with `opswatch doctor`. This requires every commit sent to a Nightly
+PR review or checked out for a PR fix to have a personal signature verified by GitHub
+for the signed-in account. The default is author attribution only.
+See [signature requirements and unsigned follow-ups](docs/workflows.md#require-signed-pr-inputs).
 
 Nightly runs with full desktop access and retains prompts in thread history. The
 diff-only review instructions do not enforce a read-only sandbox. A worker timeout
@@ -277,11 +298,74 @@ uv run opswatch reviews
 Activation records existing PRs without reviewing them. The worker checks every two
 minutes while online. By default, manual and automatic requests share four PR reviews
 per rolling 24 hours. One PR revision uses one slot and two Codex calls per batch.
-A diff near the 32 MiB input limit can use hundreds of calls. Excess automatic requests
+By default a request can use 16 batches and one extra call to correct an invalid citation,
+up to 33 calls in total. Larger requests stop before inference. Excess automatic requests
 wait for capacity. Run
 `uv run opswatch auto-reviews off` to stop discovery and pending comments. See the
 [review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
 drafts, revision checks and delivery retries.
+
+### Compare local outcomes
+
+Open **Compare local outcomes** in Agent reviews or run `opswatch outcomes --days 7`
+to compare the last week with the previous week. Use `--days 30` for two 30-day
+windows or `--json` for the numbers. **Review time and usage** shows the breakdown
+for each measured request.
+
+- Queue time runs from request to final claim, including quota waits and earlier
+  GitHub read retries. Runtime covers the last attempt. Request to findings ends
+  at the revision-checked verdict, before GitHub delivery. Request to GitHub
+  receipt measures the time from queueing to recording a confirmed post, including
+  retries. It also works with older outbox records that have consistent timestamps.
+- **Why reviews stopped** counts each blocked or interrupted request once.
+  `reviews.stopped_by_reason` uses fixed categories such as `timeout`, `rejected`,
+  `superseded` and `over_budget`. Older rows can identify some worker messages.
+  A started review that was blocked without an error is inconclusive. The
+  comparison never reads the reviewer replies to guess a reason.
+- In **Filter agent reviews**, use **Stopped** for blocked or interrupted requests,
+  **Limited coverage** for finished reviews with omissions or masked lines, or
+  **Lockfiles omitted** to find dependency changes that need a scan. **Files
+  omitted** in the comparison counts each file once per finished review that
+  recorded file totals. A file included in several revisions counts each time.
+  Older omissions without a recorded reason are unclassified.
+- **Calls by requested model** groups measured calls and their reported tokens
+  in `reviews.by_model`. Private aliases and older calls with no recorded model
+  share the unattributed group. A request stopped before the first call adds
+  no model usage.
+- Each timed call measures how long the worker waited for one reviewer, including
+  setup, validation and failed attempts. Use the mean and slowest call to spot
+  delays even when Nightly has no token receipts. Reviewers run in parallel, so
+  their times can overlap. The mean excludes calls without timing data.
+  **Calls on stopped reviews** counts every call on a blocked or interrupted
+  request, including calls that succeeded before the review stopped.
+- Token counts come from [Codex CLI completion events](https://developers.openai.com/codex/noninteractive).
+  Cached input is part of total input. Missing or ambiguous receipts, including
+  Nightly calls, stay unmeasured. Check the number of reporting calls before
+  comparing totals. Tokens per review include input plus output once for each
+  finished review where every call reported usage. Prompt bytes describe input
+  size only. No billing estimate is made.
+- Choose **Needs rating** under **Finding rating** to work through the local
+  findings that still need a decision. Mark each one **Confirmed** or **False
+  positive**. Select the same rating again to clear it. **Copy fix brief** uses
+  the visible findings. **Fix and push to PR** checks the entire review.
+  Ratings never change the verdict or start a fix.
+- Precision is the fraction of rated findings you confirmed. Check the sample
+  size before comparing periods. Unrated findings are excluded, and corrections
+  update the original review period. In JSON, `ratings.rated` is the sample size
+  and `ratings.precision` is a fraction or `null` when nothing is rated.
+- Counts reflect retained records. Jobs use the request date and scans use their
+  last update. A merge only counts as a verified recovery after deployment and
+  observation. Time saved and real-world accuracy require separate evidence.
+
+`opswatch health --json` includes `review_metrics` once
+a PR review finishes. Totals cover up to 1,000 recent requests, including blocked
+requests. Divide `elapsed_ms` by `reviews` for mean worker time including GitHub
+reads. `batches` and `calls` count attempts, including failed reviewer calls.
+`citation_retries`, `citation_successes` and `over_budget` count extra attempts,
+accepted corrections and batch-limit rejections. `timed_queue` and `usage_calls`
+are the sample counts for queue time and tokens. Review measurements and ratings
+stay in local SQLite and are omitted from comments and the cloud relay. No CLI
+event logs or prompts are saved with the measurements.
 
 ## Repository security
 
@@ -305,6 +389,16 @@ run these commands to check the latest local commit.
 uv run opswatch scan-db
 uv run opswatch scan-repo .
 ```
+
+For optional daily updates on Linux, run `opswatch install-scan-db-timer`, then
+`systemctl --user daemon-reload` and `systemctl --user enable --now opswatch-scan-db.timer`.
+The installer only writes the user units.
+
+When a PR review omits a lockfile, **Copy scan command** gives you
+`opswatch scan-repo . --commit FULL_SHA`. Run it in a local clone containing that commit.
+It reads the exact committed files without fetching, switching branches or touching your edits.
+The command fails if the commit is missing. A queued scan uses the configured branch
+or default HEAD and may check a different revision.
 
 Local path scans print a report without needing a monitor configuration. For machine-readable
 results use `opswatch scan-repo /path/to/repo --json`. Exit status 0 means no findings in the
@@ -424,6 +518,17 @@ uv run pytest -q
 uv run ruff check src scripts tests api
 uv run ruff format --check src scripts tests api
 ```
+
+After building, run `npm run smoke --prefix frontend` with Chrome installed. If Chrome
+is absent, the test uses a matching Playwright Chromium installation. To provision
+that fallback, run `cd frontend && npx --no-install playwright-core install chromium`.
+The test exercises all nine routes with empty data, populated data and disconnected
+workers, in light and dark themes at desktop and phone widths. The 108 journeys
+check keyboard focus, text contrast, overflow, browser errors, unexpected requests
+and the production content security policy. They run axe-core on pages and open
+panels, failing on serious or critical violations. These automated checks complement
+manual keyboard and screen reader testing. All responses come from temporary fixtures. CI also runs
+the staged relay in a fresh Python environment with only the pinned runtime packages.
 
 Tests use temporary data and isolated fixtures. PostgreSQL relay integration tests are skipped unless `OPSWATCH_TEST_DATABASE_URL` points to a dedicated test database. Do not use a production database for tests.
 

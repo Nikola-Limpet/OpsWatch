@@ -2,6 +2,7 @@ import base64
 import copy
 import gzip
 import json
+import re
 from uuid import uuid4
 
 import httpx
@@ -82,6 +83,23 @@ async def test_bridge_bearer_auth_is_separate_from_browser_csrf(client):
     page = await http.get("/")
     assert 'content="stable-secret"' in page.text
     assert "bridge-secret" not in page.text
+
+
+async def test_style_nonce_is_fresh_per_relay_page_and_does_not_enable_inline_scripts(client):
+    http, _ = client
+    seen = set()
+    for _ in range(2):
+        page = await http.get("/reviews")
+        nonce = re.search(r'property="csp-nonce" nonce="([A-Za-z0-9_-]{32})"', page.text)[1]
+        policy = page.headers["content-security-policy"]
+        assert nonce not in seen
+        assert "stable-secret" not in policy
+        seen.add(nonce)
+        assert f"style-src 'self' 'nonce-{nonce}';" in policy
+        assert "unsafe-inline" not in policy
+        assert "script-src 'self';" in policy
+        assert "no-store" in page.headers["cache-control"]
+    assert "nonce-" not in (await http.get("/api/snapshot")).headers["content-security-policy"]
 
 
 async def test_retained_repair_evidence_is_reachable_outside_recent_history(client):
@@ -166,6 +184,19 @@ async def test_disconnected_bridge_makes_all_enabled_health_stale_and_rejects_ac
     assert (await http.get("/api/snapshot")).json()["monitor"]["status"] == "stale"
 
 
+async def test_relay_only_reports_verification_delay_on_a_fresh_snapshot(client):
+    http, store = client
+    monitor = {"status": "running", "verification_deferred": True, "verification_delay_seconds": 0}
+    response = await http.post(
+        "/api/bridge/sync", json={"snapshot": {**SNAPSHOT, "monitor": monitor}}, headers=AUTH
+    )
+    assert response.status_code == 200
+    assert (await http.get("/api/snapshot")).json()["monitor"] == monitor
+    store.now += 61
+    assert (await http.get("/api/snapshot")).json()["monitor"] == {"status": "stale"}
+    assert store.read_snapshot()[0]["monitor"] == monitor
+
+
 async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_history(client):
     http, store = client
     worker = {"status": "running", "last_cycle": store.clock()}
@@ -175,13 +206,17 @@ async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_his
         "sessions": [{"id": str(uuid4()), "title": "Saved result"}],
     }
     workers = dict.fromkeys(("repair_worker", "review_worker", "studio_worker"), worker)
+    workers["review_worker"] = {**worker, "advisories": {"status": "current", "updated_at": store.clock()}}
     store.sync({"snapshot": {**SNAPSHOT, "studio": studio, **workers}})
     assert (await http.get("/reviews")).status_code == 200
+    assert (await http.get("/api/snapshot")).json()["review_worker"]["advisories"]["status"] == "current"
     store.now += 61
     snapshot = (await http.get("/api/snapshot")).json()
     state = (await http.get("/api/studio")).json()
     assert snapshot["repair_worker"]["status"] == "stale"
     assert snapshot["review_worker"]["status"] == "stale"
+    assert "advisories" not in snapshot["review_worker"]
+    assert store.read_snapshot()[0]["review_worker"]["advisories"]["status"] == "current"
     assert snapshot["studio_worker"]["status"] == "stale"
     assert snapshot["studio"] == state
     assert state["worker"] == {**worker, "status": "stale", "queued": 2}
@@ -206,6 +241,11 @@ def test_relay_without_a_snapshot_waits_instead_of_reporting_an_outdated_worker(
         [],
         {"extra": True},
         {"snapshot": []},
+        {"snapshot": {"monitor": {"verification_deferred": 1}}},
+        {"snapshot": {"monitor": {"verification_deferred": True}}},
+        {"snapshot": {"monitor": {"verification_deferred": True, "verification_delay_seconds": -1}}},
+        {"snapshot": {"monitor": {"verification_deferred": True, "verification_delay_seconds": True}}},
+        {"snapshot": {"monitor": {"verification_deferred": False, "verification_delay_seconds": 0}}},
         {"icons": {}},
         {"results": [{"id": "not-a-uuid", "result": {}, "error": None}]},
         {"results": [{"id": str(uuid4()), "result": {}, "error": "both"}]},

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from contextlib import closing
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from opswatch import verification
 from opswatch.agent import Agent
 from opswatch.cloud_bridge import relay_snapshot
 from opswatch.cloud_relay import validate_sync
@@ -15,9 +19,10 @@ from opswatch.config import Config
 from opswatch.connectors import Collector
 from opswatch.dashboard import application, snapshot
 from opswatch.formatting import incident_message
+from opswatch.health import health_report, health_text
 from opswatch.repairs import Repairs, RepairWorker
 from opswatch.service import Service
-from opswatch.storage import Store
+from opswatch.storage import Store, retry_write
 from opswatch.telegram import Telegram
 from opswatch.types import Observation
 from opswatch.verification import VerificationTracker
@@ -886,6 +891,186 @@ def test_recurring_application_error_pauses_automatic_repairs_while_allowing_man
     assert tl2["repair_ref"] == manual_job["id"]
     assert tl2["prior_incident_ref"] == incident1["ref"]
     assert tl2["recurrence"]["prior_repair_ref"] == job1["id"]
+    store.close()
+
+
+async def test_target_poll_retries_only_verification_and_never_initializes_schema(
+    tmp_path, monkeypatch, transient_writer
+):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    _create_merged_repair(cfg, store, now=now - 120)
+    store.set("heartbeat", now)
+    _observe_probes_and_coverage(store, cfg, now)
+    _observe_deployment(
+        store, cfg, deployment_id="candidate", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+    )
+    # Scope must be applied in SQL, before decoding unrelated JSON.
+    with store.db as db:
+        db.execute("INSERT INTO checks(target,key,evidence) VALUES('other','http','malformed')")
+        db.execute("INSERT INTO checks(target,key,evidence) VALUES('web','log:retired','malformed')")
+        db.execute("INSERT INTO state VALUES('log-poll:other:http-logs','malformed')")
+    calls, statements = [], []
+
+    async def collect(target):
+        calls.append(target.id)
+        return [], []
+
+    async with httpx.AsyncClient() as client:
+        service = Service(cfg, store, client)
+        monkeypatch.setattr(service.collector, "collect", collect)
+        original = service._confirm_quiet
+
+        def contend(*args):
+            original(*args)
+            transient_writer(store)
+
+        monkeypatch.setattr(service, "_confirm_quiet", contend)
+        store.db.set_trace_callback(statements.append)
+        await service.cycle()
+        await service.cycle()
+        assert calls == ["web"]
+        assert service.next_check["web"] > time.monotonic()
+    assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 75
+    assert not any("CREATE " in sql.upper() for sql in statements)
+    reads = [sql for sql in statements if sql.startswith("SELECT * FROM checks")]
+    assert len(reads) > 1
+    assert all("WHERE target='web'" in sql for sql in reads)
+    tracker = VerificationTracker(cfg, store)
+    assert tracker.get("RF-0001")["status"] == "verified"
+    assert tracker.reconcile(target_id="removed") == []
+    assert not store.db.in_transaction
+    store.close()
+
+
+async def test_busy_verification_after_collection_does_not_create_a_false_incident(
+    tmp_path, monkeypatch, caplog
+):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir, timeout=0)) as store, closing(Store(cfg.data_dir)) as writer:
+        now = time.time()
+        _create_merged_repair(cfg, store, now=now - 120)
+        store.set("heartbeat", now)
+        _observe_probes_and_coverage(store, cfg, now)
+        _observe_deployment(
+            store, cfg, deployment_id="current", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+        )
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            collect = AsyncMock(return_value=([], []))
+            monkeypatch.setattr(service.collector, "collect", collect)
+            service.telegram = Mock(deliver=AsyncMock())
+            original = service._confirm_quiet
+
+            def lock_after_collection(*args):
+                original(*args)
+                writer.db.execute("BEGIN IMMEDIATE")
+
+            monkeypatch.setattr(service, "_confirm_quiet", lock_after_collection)
+            await service.cycle(all_targets=True)
+            assert service.verification_deferred == {"web"}
+            assert "verification_deferred" in caplog.text
+            # Health opens a different read-only connection while the original writer is still busy.
+            health = health_report(cfg)
+            warning = next(p for p in health["problems"] if p["check"] == "verification")
+            assert warning["status"] == "deferred"
+            assert "opswatch check" in health_text(health)
+            assert service.telegram.deliver.await_count >= 1
+            assert not any(i["kind"] == "monitoring" for i in store.incidents(status="open"))
+            assert not store.db.in_transaction
+            writer.db.rollback()
+            await service._verify_changes()
+            assert not service.verification_deferred
+            assert all(p["check"] != "verification" for p in health_report(cfg)["problems"])
+            assert VerificationTracker(cfg, store).get("RF-0001")["status"] == "verified"
+            collect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("daemon", [True, False])
+async def test_global_busy_delay_survives_restart_and_recovers_without_a_new_poll(tmp_path, daemon):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir, timeout=0)) as store, closing(Store(cfg.data_dir)) as writer:
+        now = time.time()
+        _create_merged_repair(cfg, store, now=now - 120)
+        store.set("heartbeat", now)
+        _observe_probes_and_coverage(store, cfg, now)
+        _observe_deployment(
+            store, cfg, deployment_id="current", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+        )
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            service.daemon = daemon
+            writer.db.execute("BEGIN IMMEDIATE")
+            if daemon:
+                with pytest.raises(sqlite3.OperationalError):
+                    await service._verify_changes()
+            else:
+                await service._verify_changes()
+            assert not store.db.in_transaction
+            writer.db.rollback()
+        assert any(p["check"] == "verification" for p in health_report(cfg)["problems"]) is not daemon
+        (marker,) = tmp_path.glob("verification-*.pending")
+        assert marker.read_bytes() == b""
+        assert marker.stat().st_mode & 0o077 == 0
+    with closing(Store(cfg.data_dir)) as restarted:
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, restarted, client)
+            service.collector.collect = AsyncMock()
+            await service._verify_changes()
+            service.collector.collect.assert_not_awaited()
+            assert not marker.exists()
+            assert VerificationTracker(cfg, restarted).get("RF-0001")["status"] == "verified"
+
+
+async def test_global_verification_follows_external_writes_expiry_and_failed_refresh(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir)) as store, closing(Store(cfg.data_dir)) as writer:
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            refresh = Mock()
+            monkeypatch.setattr(service, "_verify", refresh)
+            await service._verify_changes()
+            store.set("heartbeat", time.time())
+            await service._verify_changes()
+            refresh.assert_called_once_with()
+            writer.set("external", 1)
+            refresh.side_effect = sqlite3.OperationalError("unexpected error")
+            with pytest.raises(sqlite3.OperationalError, match="unexpected error"):
+                await service._verify_changes()
+            refresh.side_effect = None
+            await service._verify_changes()
+            assert refresh.call_count == 3
+            service._next_verification = 0
+            await service._verify_changes()
+            assert refresh.call_count == 4
+
+
+def test_upgrade_can_index_merges_with_unreadable_legacy_rows(tmp_path):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir)) as store:
+        _create_merged_repair(cfg, store, now=time.time() - 120)
+        with store.db as db:
+            db.execute("DROP INDEX merged_repair_conditions")
+            db.execute(
+                "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+                "VALUES('OW-0002','web','merged',1,1,'bad JSON')"
+            )
+    with closing(Store(cfg.data_dir)) as reopened:
+        assert "merged_repair_conditions" in {
+            r["name"] for r in reopened.db.execute("PRAGMA index_list(repair_jobs)")
+        }
+        (valid,) = VerificationTracker(cfg, reopened).reconcile()
+        assert valid["repair_ref"] == "RF-0001"
+
+
+def test_tracker_construction_does_not_commit_its_callers_transaction(tmp_path):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    store.db.execute("INSERT INTO state VALUES('temporary', '1')")
+    assert VerificationTracker(cfg, store).list() == []
+    store.db.rollback()
+    assert store.get("temporary") is None
     store.close()
 
 
@@ -2391,8 +2576,9 @@ def test_working_revision_prefers_newer_healthy_b_over_older_verified_a(tmp_path
     store.close()
 
 
-def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path):
-    """After clearing a recurrence pause, subsequent reconciliation reflects unpaused status in summary."""
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path, monkeypatch, concurrent):
+    """An owner acknowledgement survives even a simultaneous refresh of an older record."""
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
     now = time.time()
@@ -2415,9 +2601,32 @@ def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path):
     assert paused["recurrence"]["auto_repair_paused"] is True
     assert "paused while you review" in paused["summary"].lower()
 
-    tracker.clear_recurrence_pause(job["id"])
     store.set("heartbeat", now)
-    unpaused = tracker.reconcile(now=now)[0]
+    # A record with an outdated summary needs a write even if the checks are unchanged.
+    with store.db as db:
+        db.execute("UPDATE repair_verifications SET payload=json_remove(payload,'$.summary')")
+    with closing(Store(cfg.data_dir, timeout=0)) as owner_store:
+        owner = VerificationTracker(cfg, owner_store)
+        original = verification.recorded_repair_environment
+        acknowledged = False
+
+        def acknowledge_after_read(job, prior, target):
+            nonlocal acknowledged
+            if prior and not acknowledged:
+                assert prior["recurrence"]["auto_repair_paused"]
+                owner.clear_recurrence_pause(job["id"])
+                acknowledged = True
+            return original(job, prior, target)
+
+        if concurrent:
+            monkeypatch.setattr(verification, "recorded_repair_environment", acknowledge_after_read)
+        else:
+            owner.clear_recurrence_pause(job["id"])
+        unpaused = (await retry_write(tracker.reconcile, now=now, max_attempts=3))[0]
+        assert acknowledged is concurrent
+    assert not store.db.in_transaction
+    assert tracker.get(job["id"]) == unpaused
+    assert unpaused["recurrence"]["alerted_at"] == paused["recurrence"]["alerted_at"]
     assert unpaused["status"] == "recurred"
     assert unpaused["recurrence"]["auto_repair_paused"] is False
     assert "paused while you review" not in unpaused["summary"].lower()
@@ -2519,12 +2728,235 @@ def test_reviewed_sha_alone_without_merge_or_merged_head_stays_unknown(tmp_path)
     store.close()
 
 
-def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path):
+def test_prune_respects_merge_order_active_work_and_owner_decisions(tmp_path):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    old = int(time.time()) - 10 * 86400
+    with store.db as db:
+        for number, env, status, merged in (
+            (1, "production", "verified", 6),
+            (2, "production", "rolled_back", 8),
+            (3, "production", "recurred", 8),
+            (4, "production", "verified", 7),
+            (5, "production", "awaiting_deployment", 3),
+            (6, "staging", "verified", 1),
+            (7, "production", "recurred", 1),
+            (8, "production", "recurred", 2),
+        ):
+            repair, incident = f"RF-{number:04d}", f"OW-{number:04d}"
+            payload = {"merged_at": old + merged}
+            if status == "recurred":
+                payload["recurrence"] = {"incident_ref": incident, "auto_repair_paused": number != 8}
+                db.execute("INSERT INTO state VALUES (?,?)", (f"recurrence_alert:{repair}:{incident}", old))
+            db.execute(
+                "INSERT INTO repair_verifications VALUES (?,?, 'web',?,'http','availability',?,?,?)",
+                (repair, incident, env, status, old + number, json.dumps(payload)),
+            )
+        db.executemany(
+            "INSERT INTO known_working_revisions(target,environment,deployment_id,source,observed_at) "
+            "VALUES('web',?,?,'healthy_checks',?)",
+            [(env, f"dep-{i}", old + i) for i in range(30) for env in ("staging", "production")],
+        )
+    store.set("recurrence_alert:RF-0001:OW-4444", old)
+    store.set("deploy-first-seen:web:production", {"first_seen": old})
+    store.set("deploy-first-seen:web:staging", {"first_seen": old})
+    store.set("deploy-first-seen:retired:production", {"first_seen": old})
+    store.prune(1, targets=cfg.targets)
+    assert {row[0] for row in db.execute("SELECT repair_id FROM repair_verifications")} == {
+        "RF-0003",
+        "RF-0005",
+        "RF-0006",
+        "RF-0007",
+    }
+    assert store.get("recurrence_alert:RF-0003:OW-0003") == old
+    assert store.get("recurrence_alert:RF-0007:OW-0007") == old
+    assert not store.get("recurrence_alert:RF-0008:OW-0008")
+    assert not store.get("recurrence_alert:RF-0001:OW-4444")
+    assert store.get("deploy-first-seen:web:production")
+    assert not store.get("deploy-first-seen:web:staging")
+    assert not store.get("deploy-first-seen:retired:production")
+    assert db.execute("SELECT COUNT(*) FROM known_working_revisions").fetchone()[0] == 20
+    for env in ("production", "staging"):
+        assert [
+            r["deployment_id"] for r in VerificationTracker(cfg, store).working_revisions("web", env)
+        ] == [f"dep-{i}" for i in reversed(range(20, 30))]
+    store.close()
+
+
+def test_recovery_before_rollout_requires_manual_evidence_even_after_fresh_probes(tmp_path):
+    cfg = _config(tmp_path)
+    now = time.time()
+    with closing(Store(cfg.data_dir)) as store:
+        incident, job = _create_merged_repair(cfg, store, now=now - 120)
+        _observe_probes_and_coverage(store, cfg, now - 90)
+        assert store.incident(incident["ref"])["status"] == "resolved"
+        for checked in (now, now + 60):
+            store.set("heartbeat", checked)
+            _observe_deployment(
+                store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=checked, deployed_at=now - 30
+            )
+            _observe_probes_and_coverage(store, cfg, checked)
+            (record,) = VerificationTracker(cfg, store).reconcile(now=checked)
+            assert record["status"] == "manual_verification_required"
+            assert record["verified_at"] is None
+            assert record["manual_verification_required"]
+            assert "before deployment" in record["manual_verification_reason"]
+            _, saved = verification.load_read_only_timelines(
+                store.db, cfg, [], checked, repair_ids=[job["id"]]
+            )
+            assert saved[job["id"]]["status"] == record["status"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_retired_incident_preserves_only_proven_recovery_with_fresh_evidence(tmp_path, verified):
+    cfg = _config(tmp_path)
+    now = time.time()
+    then = now - 8 * 86400
+    with closing(Store(cfg.data_dir)) as store:
+        incident, job = _create_merged_repair(cfg, store, now=then - 120)
+        store.set("heartbeat", then)
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=then, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, then)
+        if verified:
+            assert VerificationTracker(cfg, store).reconcile(now=then)[0]["status"] == "verified"
+        store.prune(1, targets=cfg.targets)
+        assert not store.incident(incident["ref"])
+
+    with closing(Store(cfg.data_dir)) as store:
+        tracker = VerificationTracker(cfg, store)
+        assert tracker.reconcile(now=now)[0]["status"] == "monitor_stopped"
+        store.set("heartbeat", now)
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=now, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, now)
+        expected = "verified" if verified else "manual_verification_required"
+        _, saved = verification.load_read_only_timelines(store.db, cfg, [], now, repair_ids=[job["id"]])
+        assert saved[job["id"]]["status"] == expected
+        (record,) = tracker.reconcile(now=now)
+        assert record["status"] == expected
+        assert record["verified_at"] == (then if verified else None)
+        # A live provider signal or a new incident must still win over the old receipt.
+        _observe_deployment(store, cfg, deployment_id="old", commit_sha=SHA_OLD, now=now + 1, rollback=True)
+        assert tracker.reconcile(now=now + 1)[0]["status"] == "rolled_back"
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=now + 2, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, now + 2)
+        (restored,) = tracker.reconcile(now=now + 2)
+        assert restored["status"] == "manual_verification_required"
+        assert restored["verified_at"] is None
+
+
+def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    tracker = VerificationTracker(cfg, store)
+    now = time.time() - 7 * 86400
+    for i in range(3):
+        when = now + i * 1000
+        _create_merged_repair(cfg, store, now=when - 120)
+        store.set("heartbeat", when)
+        _observe_deployment(
+            store, cfg, deployment_id=f"dep-{i}", commit_sha=SHA_MERGED, now=when - 20, deployed_at=when - 20
+        )
+        _observe_probes_and_coverage(store, cfg, when)
+        assert tracker.reconcile(now=when)[0]["status"] == "verified"
+    assert len(tracker.list()) == 3
+    store.prune(1, targets=cfg.targets)
+    assert len(tracker.list()) == 1
+    store.close()
+    store = Store(cfg.data_dir)
+    tracker = VerificationTracker(cfg, store)
+    decoded = []
+    original = verification._decode_repair_row
+
+    def capture(row):
+        decoded.append(row["id"])
+        return original(row)
+
+    monkeypatch.setattr(verification, "_decode_repair_row", capture)
+    tracker.reconcile(target_id="web")
+    store.set("heartbeat", time.time())
+    tracker.reconcile()
+    assert decoded == [3, 3]
+    assert [row["repair_ref"] for row in tracker.list()] == ["RF-0003"]
+    assert store.db.execute("SELECT count(*) FROM repair_jobs").fetchone()[0] == 3
+    # A previously unseen merge can be older than the retention period. It
+    # still needs a first assessment, even if it belongs to a different target.
+    with store.db as db:
+        db.execute(
+            "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+            "SELECT 'OW-0004',repository,status,created,updated,"
+            "json_set(payload,'$.evidence.target','other','$.evidence.id',4,'$.evidence.ref','OW-0004') "
+            "FROM repair_jobs WHERE id=1"
+        )
+    assert tracker.reconcile(target_id="web")[0]["repair_ref"] == "RF-0003"
+    assert db.execute("SELECT job_id FROM unverified_merges").fetchone()[0] == 4
+    cfg.targets.append(cfg.targets[0].model_copy(update={"id": "other"}))
+    (delayed,) = tracker.reconcile(target_id="other")
+    assert delayed["repair_ref"] == "RF-0004"
+    assert db.execute("SELECT job_id FROM unverified_merges").fetchone() is None
+    store.close()
+
+
+def test_upgrade_tracks_only_unassessed_merges_and_preserves_atomicity(tmp_path):
+    cfg = _config(tmp_path)
+    now = time.time()
+    with closing(Store(cfg.data_dir)) as store:
+        _create_merged_repair(cfg, store, now=now - 120)
+        VerificationTracker(cfg, store).reconcile(now=now)
+        # Reproduce the pre-upgrade tables with one assessed and one waiting merge.
+        with store.db as db:
+            for name in ("merge_created", "merge_changed", "merge_removed", "merge_assessed"):
+                db.execute(f"DROP TRIGGER {name}")
+            db.execute("DROP TABLE unverified_merges")
+            db.execute(
+                "INSERT INTO repair_jobs(incident,repository,status,created,updated,payload) "
+                "SELECT 'OW-0002',repository,status,created,updated,payload FROM repair_jobs WHERE id=1"
+            )
+    with closing(Store(cfg.data_dir)) as store:
+        db = store.db
+
+        def waiting():
+            return [r[0] for r in db.execute("SELECT job_id FROM unverified_merges")]
+
+        assert waiting() == [2]
+        db.execute("UPDATE repair_jobs SET status='closed' WHERE id=2")
+        assert not waiting()
+        db.rollback()
+        assert waiting() == [2]
+        db.execute("DELETE FROM repair_jobs WHERE id=2")
+        assert not waiting()
+        db.rollback()
+        with db:
+            db.execute("UPDATE repair_jobs SET payload='bad JSON' WHERE id=2")
+            assert not waiting()
+            db.execute(
+                "UPDATE repair_jobs SET payload=(SELECT payload FROM repair_jobs WHERE id=1) WHERE id=2"
+            )
+        assert waiting() == [2]
+        with db:
+            db.execute(
+                "INSERT INTO repair_verifications SELECT 'RF-0002',incident_ref,target,"
+                "environment,condition_key,incident_kind,status,updated,payload "
+                "FROM repair_verifications WHERE repair_id='RF-0001'"
+            )
+            assert not waiting()
+            db.rollback()
+        assert waiting() == [2]
+        VerificationTracker(cfg, store).reconcile(now=now + 10)
+        assert not waiting()
+
+
+def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path, monkeypatch):
     """Large history (>1000 merges) reconciles in bounded batches and skips unchanged writes."""
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
     Repairs(cfg, store)
-    now = time.time()
+    now = int(time.time())
 
     # Seed 1050 historical merged jobs (> SQLite's default 999 parameter limit) across environments.
     rows_inc = []
@@ -2570,15 +3002,67 @@ def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_
         )
 
     tracker = VerificationTracker(cfg, store)
-    first = tracker.reconcile(now=now)
-    assert len(first) == 1050
+    # Simulate a corrected GitHub merge timestamp committed by another worker
+    # just after the first batch. The remaining work must use the new ordering.
+    starts = []
+    with closing(Store(cfg.data_dir, timeout=0)) as worker:
 
-    # Second reconcile evaluates only the latest per condition (5 keys * 2 envs = 10),
-    # and skips rewriting unchanged rows!
+        def between_batches(statement):
+            if statement == "BEGIN":
+                starts.append(statement)
+                if len(starts) == 2:
+                    with worker.db as db:
+                        db.execute(
+                            "UPDATE repair_jobs SET payload=json_set(payload,'$.merged_at',?) WHERE id=501",
+                            (now - 10,),
+                        )
+
+        store.db.set_trace_callback(between_batches)
+        try:
+            first = tracker.reconcile(now=now)
+        finally:
+            store.db.set_trace_callback(None)
+    assert len(first) == 1050
+    assert len(starts) > 1
+    assert tracker.get("RF-0501")["merged_at"] == now - 10
+
+    # Only the latest payload per condition (5 keys * 2 envs) needs to be decoded again.
+    original = verification._decode_repair_row
+    decoded = []
+
+    def count(row):
+        decoded.append(row["id"])
+        return original(row)
+
+    monkeypatch.setattr(verification, "_decode_repair_row", count)
     before_changes = store.db.total_changes
     second = tracker.reconcile(now=now + 5)
-    assert len(second) <= 20
+    assert len(second) == len(decoded) == 10
+    assert 501 in decoded
+    assert 1041 not in decoded
     assert store.db.total_changes == before_changes
+
+    # Both local and external writes invalidate the cached IDs. An unchanged
+    # refresh still reads evidence but never ranks the history again.
+    queries = []
+    store.db.set_trace_callback(queries.append)
+    try:
+        tracker.reconcile(now=now + 6)
+        assert not any("WITH scope AS" in sql for sql in queries)
+        for local, number, merged_at in ((False, 511, now - 5), (True, 521, now - 4)):
+            with closing(Store(cfg.data_dir)) as other:
+                with store.db if local else other.db as db:
+                    db.execute(
+                        "UPDATE repair_jobs SET payload=json_set(payload,'$.merged_at',?) WHERE id=?",
+                        (merged_at, number),
+                    )
+            decoded.clear()
+            tracker.reconcile(now=now + 7)
+            assert len(decoded) == 10
+            assert number in decoded
+            assert 501 not in decoded
+    finally:
+        store.db.set_trace_callback(None)
 
     # _recurrence_paused stays bounded and selects the latest matching environment merge.
     probe_inc = store.observe(

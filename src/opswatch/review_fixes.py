@@ -12,6 +12,8 @@ from functools import partial
 from types import SimpleNamespace
 
 from .account_reviews import ACCOUNT, AUTO_SINCE
+from .github_pulls import authored_by, github_account, require_signatures
+from .nightly_reviews import nightly_review_project
 from .repair_feedback import actionable_findings
 from .repairs import (
     GITHUB_GIT,
@@ -23,7 +25,8 @@ from .repairs import (
     _commit_patch,
     repair_environment,
 )
-from .reviews import PullRequests, review_snapshot
+from .reviews import PullRequests, review_history
+from .storage import retry_write
 
 REVIEW_REF = re.compile(r"PR-[0-9]{4,17}", re.ASCII)
 FIX_LIMIT = "Daily PR fix limit reached"
@@ -40,33 +43,6 @@ FIX_REJECTED = (
     "The validated commit remains in the local worktree."
 )
 _SHA = re.compile(r"[a-f0-9]{40}")
-
-
-def _authored_by(info: dict, login: str) -> bool:
-    """Require affirmative author evidence for the PR and every commit, including the tip."""
-
-    def matches(author):
-        return (
-            isinstance(author, dict)
-            and isinstance(author.get("login"), str)
-            and author["login"].casefold() == login
-        )
-
-    commits = info.get("commits")
-    # gh lists at most 100 commits. A longer list may hide another author.
-    if not matches(info.get("author")) or not isinstance(commits, list) or not 0 < len(commits) < 100:
-        return False
-    verified = set()
-    for commit in commits:
-        if not isinstance(commit, dict):
-            return False
-        oid, authors = commit.get("oid"), commit.get("authors")
-        if not isinstance(oid, str) or not _SHA.fullmatch(oid) or oid in verified:
-            return False
-        if not isinstance(authors, list) or not authors or not all(map(matches, authors)):
-            return False
-        verified.add(oid)
-    return info["headRefOid"] in verified
 
 
 def configured_steps(config, github: str, base: str | None = None):
@@ -125,6 +101,11 @@ class ReviewFixes(Repairs):
     def __init__(self, config, store):
         super().__init__(config, store)
         self.requests = PullRequests(config, store)
+        self.store.db.execute(
+            "CREATE INDEX IF NOT EXISTS published_review_fix ON review_fixes("
+            "json_extract(payload,'$.commit_sha')) WHERE status IN ('publishing','pushed') "
+            "AND json_valid(payload)"
+        )
 
     def enqueue(self, ref: str, user: str, repository=None):
         if not self.config.repair.enabled:
@@ -137,7 +118,7 @@ class ReviewFixes(Repairs):
             config = self._execution_config()
             if config is None or not config.repair.enabled:
                 raise ValueError("Cannot verify saved repair settings or repairs are disabled")
-            reviews = review_snapshot(config, db)["pr_reviews"]
+            _, reviews, _ = review_history(config, db)
             review = next((item for item in reviews if item["id"] == ref), None)
             if not review:
                 raise ValueError(FIX_MISSING)
@@ -208,7 +189,15 @@ class ReviewFixes(Repairs):
             return "The repository is outside the current review scope"
         if repo.github.casefold() != job["github"].casefold():
             return "The repository is outside the current review scope"
+        _, current, _ = review_history(config, self.store.db, pull=(job["github"], job["number"]))
+        if not current or current[0]["id"] != job["incident"]:
+            return FIX_OUTDATED
         return None
+
+    def checkpoint(self, job, **kwargs):
+        if job.get("_signed_input") is False and self.requests.signatures_required():
+            raise ValueError("Signature policy changed. Request a new PR fix.")
+        return super().checkpoint(job, **kwargs)
 
 
 class ReviewFixWorker(RepairWorker):
@@ -242,7 +231,9 @@ class ReviewFixWorker(RepairWorker):
 
     async def _pull(self, job, repo, command, github_env) -> dict:
         """Confirm the PR is open, in this repository, and still at the reviewed commit."""
-        fields = "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,author,commits"
+        fields = (
+            "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,author,commits"
+        )
         info, effective = await self.jobs.requests.observe_pull(
             repo.github,
             job["number"],
@@ -262,8 +253,8 @@ class ReviewFixWorker(RepairWorker):
             raise ValueError(f"The pull request has newer commits. Review it again. {self.UNPUBLISHED}")
         # Setup and checks run the branch's code on this machine. Only run code the
         # signed-in account wrote: another collaborator's PR is fixed locally by hand.
-        login = (await self._account(command, github_env))[0].casefold()
-        if not _authored_by(info, login):
+        viewer = await self._account(command, github_env)
+        if not authored_by(info, viewer[0]):
             raise ValueError(
                 f"Only pull requests whose commits are all by the signed-in account can be fixed here. "
                 f"{self.UNPUBLISHED}"
@@ -272,6 +263,17 @@ class ReviewFixWorker(RepairWorker):
             raise ValueError(f"The pull request now targets another branch. {self.UNPUBLISHED}")
         if not info.get("headRefName") or info["headRefName"] == info.get("baseRefName"):
             raise ValueError(f"Could not verify the pull request branch. {self.UNPUBLISHED}")
+        if self.jobs.requests.signatures_required() or job.get("_signed_input"):
+            await require_signatures(
+                repo.github,
+                job["number"],
+                info,
+                viewer,
+                lambda argv: command(argv, 30, environment=github_env),
+            )
+            job["_signed_input"] = True
+        else:
+            job["_signed_input"] = False
         return info
 
     async def _checkout(self, job, repo, command, tree, github_env, remote):
@@ -288,7 +290,7 @@ class ReviewFixWorker(RepairWorker):
         # A push here can deploy. Only a feature branch may receive an agent's commit.
         if not default or head in configured | {default}:
             raise ValueError(f"The pull request branch is a main branch. {self.UNPUBLISHED}")
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return None
         await command(
             [*GITHUB_GIT, "clone", "--bare", "--single-branch", "--branch", head, remote, str(gitdir)],
@@ -299,24 +301,21 @@ class ReviewFixWorker(RepairWorker):
         tip = (await command([*git, "rev-parse", f"refs/heads/{head}"])).strip()
         if tip != job["head_sha"]:
             raise ValueError(f"The pull request has newer commits. Review it again. {self.UNPUBLISHED}")
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return None
         await command([*git, "worktree", "add", "-b", job["branch"], str(tree), tip])
         job["head_ref"] = head
-        self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=tip, head_ref=head)
+        await retry_write(
+            self.jobs.update, job["id"], "preparing", worktree=str(tree), base_sha=tip, head_ref=head
+        )
         return tip
 
     async def _account(self, command, github_env) -> tuple[str, int]:
         user = json.loads(await command(["gh", "api", "user"], environment=github_env))
-        login, number = (user.get("login"), user.get("id")) if isinstance(user, dict) else (None, None)
-        if (
-            type(number) is not int
-            or number <= 0
-            or not isinstance(login, str)
-            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
-        ):
+        identity = github_account(user)
+        if not identity:
             raise ValueError(f"Could not verify the signed-in GitHub account. {self.UNPUBLISHED}")
-        return login, number
+        return identity
 
     async def _identity(self, command, github_env) -> dict[str, str]:
         # The operator's Git email can be private. Publish GitHub's no-reply address instead.
@@ -348,7 +347,7 @@ class ReviewFixWorker(RepairWorker):
             "commit_sha": commit,
             "reviewed_tree": staged,
         }
-        if not self.jobs.checkpoint(job, publish=publication):
+        if not await retry_write(self.jobs.checkpoint, job, publish=publication):
             return
         branch = f"refs/heads/{job['head_ref']}"
         # The commit's only parent is the reviewed head. The lease rejects the push if the
@@ -362,24 +361,32 @@ class ReviewFixWorker(RepairWorker):
             # If this read fails too, the job stays interrupted during publication.
             listed = await command([*GITHUB_GIT, "ls-remote", remote, branch], environment=github_env)
             if listed.split("\t")[0] != commit:
-                self.jobs.update(job["id"], "blocked", error=FIX_REJECTED)
+                await retry_write(self.jobs.update, job["id"], "blocked", error=FIX_REJECTED)
                 return
-        self.jobs.update(job["id"], "pushed", pr_url=pull["url"])
-        self._request_review(job, pull)
+        await retry_write(self.jobs.update, job["id"], "pushed", pr_url=pull["url"])
+        await self._request_review(job, pull)
 
-    def _request_review(self, job, pull):
+    async def _request_review(self, job, pull):
         """Check the whole PR again, unless account coverage already reviews new commits."""
-        automatic = self.store.get(ACCOUNT) and self.store.get(AUTO_SINCE) is not None
-        if automatic and pull.get("isDraft") is False:
-            note = "An automatic review of the new commit follows."
-        else:
-            try:
-                request = self.jobs.requests.enqueue(job["repository"], job["number"])
+        try:
+            if nightly_review_project() and self.jobs.requests.signatures_required():
+                note = (
+                    "This fix commit is unsigned. Strict Nightly review was skipped. "
+                    "Request a read-only Codex review or sign the fix locally and push the signed revision."
+                )
+            elif (
+                self.store.get(ACCOUNT)
+                and self.store.get(AUTO_SINCE) is not None
+                and pull.get("isDraft") is False
+            ):
+                note = "An automatic review of the new commit follows."
+            else:
+                request = await retry_write(self.jobs.requests.enqueue, job["repository"], job["number"])
                 note = f"Review {request['id']} of the new commit is queued."
-            except (ValueError, sqlite3.Error):
-                note = "Request another review to check the new commit."
+        except (ValueError, sqlite3.Error):
+            note = "Request another review to check the new commit."
         # The commit is already public. A failure to save this note must not change the outcome.
         try:
-            self.jobs.update(job["id"], "pushed", review_note=note)
+            await retry_write(self.jobs.update, job["id"], "pushed", review_note=note)
         except sqlite3.Error:
             pass

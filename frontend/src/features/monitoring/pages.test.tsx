@@ -466,6 +466,9 @@ describe('incident evidence and recorded queries', () => {
     mount(<QueriesPage />, data);
     await user.click(screen.getByRole('button', { name: 'Tracked 1' }));
     await user.click(screen.getByText('View SQL'));
+    const sql = screen.getByRole('textbox', { name: 'SQL text' });
+    expect(sql).toHaveValue(query.evidence.query);
+    expect(sql).toHaveAttribute('readonly');
     expect(
       screen.getByText('View incident report →').closest('a'),
     ).toHaveAttribute('href', '/incidents?ref=OW-0001');
@@ -917,10 +920,13 @@ describe('Local code reviews', () => {
     expect(row.queryByText(/passed/i)).toBeNull();
   });
 
-  it('distinguishes generated assets and lockfiles and shows a citation correction', () => {
+  it('distinguishes omitted lockfiles and offers the exact local scan without starting a job', async () => {
+    const user = userEvent.setup();
+    const head = 'e'.repeat(40);
     const data = snapshotFixture();
     data.pr_reviews = [{
       ...request,
+      head_sha: head,
       status: 'partial',
       coverage_limited: true,
       review_progress: {
@@ -933,6 +939,41 @@ describe('Local code reviews', () => {
       'Scan the reviewed commit locally',
     );
     expect(row.getByText(/correct a line citation/)).toBeVisible();
+    expect(row.queryByText(/3 files omitted/)).toBeNull();
+    await user.click(row.getByRole('button', { name: 'Copy scan command' }));
+    expect(await navigator.clipboard.readText()).toBe(`opswatch scan-repo . --commit ${head}`);
+  });
+
+  it.each([undefined, 'main', 'a'.repeat(40) + ' extra', 'a'.repeat(39)])(
+    'never offers a command for an unverified commit value %s',
+    (head) => {
+      const data = snapshotFixture();
+      data.pr_reviews = [{
+        ...request,
+        head_sha: head,
+        status: 'partial',
+        coverage_limited: true,
+        review_progress: { ...reviewProgress, completed: 4, omitted_files: 1, lock_files: 1 },
+      }];
+      mount(<ReviewsPage />, data);
+      expect(screen.getByText(/1 lockfile omitted/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Copy scan command' })).toBeNull();
+    },
+  );
+
+  it('separates binary changes from files excluded by local filtering', () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [{
+      ...request,
+      status: 'partial',
+      coverage_limited: true,
+      review_progress: {
+        ...reviewProgress, completed: 4, omitted_files: 3, binary_files: 2, filtered_files: 1,
+      },
+    }];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText(/2 binary files omitted and 1 file filtered locally/)).toBeVisible();
     expect(row.queryByText(/3 files omitted/)).toBeNull();
   });
 
@@ -999,6 +1040,32 @@ describe('Local code reviews', () => {
     await choose(filter, 'All reviews');
     expect(screen.getAllByRole('article')).toHaveLength(2);
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
+  });
+
+  it('separates stopped reviews, completed partial reviews and omitted lockfiles', async () => {
+    const data = snapshotFixture();
+    const entries = ['passed', 'changes_requested', 'partial', 'blocked', 'interrupted', 'reviewing'] as const;
+    data.pr_reviews = entries.map((status, index) => ({
+      ...request,
+      id: `PR-000${index + 1}`,
+      number: index + 1,
+      pr_url: `https://github.com/owner/cart/pull/${index + 1}`,
+      status,
+      review_progress: index === 1 || index === 3
+        ? { batches: 1, completed: 1, files: 4, omitted_files: 1, masked_lines: 0, lock_files: 1 }
+        : null,
+    }));
+    mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    const ids = () => screen.getAllByText(/^PR-000\d$/).map(node => node.textContent).sort();
+    await choose(filter, 'Limited coverage');
+    expect(ids()).toEqual(['PR-0002', 'PR-0003']);
+    await choose(filter, 'Lockfiles omitted');
+    expect(ids()).toEqual(['PR-0002', 'PR-0004']);
+    await choose(filter, 'Stopped');
+    expect(ids()).toEqual(['PR-0004', 'PR-0005']);
+    await choose(filter, 'All reviews');
+    expect(ids()).toHaveLength(entries.length);
   });
 
   it.each([

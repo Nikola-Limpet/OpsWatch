@@ -1,9 +1,13 @@
 import { Disclosure } from '@/components/disclosure';
+import { Button } from '@/components/ui/button';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Check } from 'lucide-react';
+import { request } from '../../api';
 import { Badge } from '../../components';
 import { keyed, severityTone } from '../../severity';
-import type { CodeReview } from '../../types';
+import type { CodeReview, FindingAssessment } from '../../types';
 import { ReviewSecurity } from './review-security';
-import { rankedFindings } from './review-triage';
+import { groupFindings } from './review-triage';
 
 const verdicts = {
   pass: { status: 'healthy', label: 'Passed' },
@@ -15,16 +19,69 @@ const visibleOnly = {
   label: 'No findings in visible changes',
 };
 
-type RankedFinding = ReturnType<typeof rankedFindings>[number];
+type RankedFinding = ReturnType<typeof groupFindings>[number]['primary'];
+
+function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
+  const client = useQueryClient();
+  const save = useMutation({
+    mutationFn: (next: FindingAssessment['decision']) =>
+      request('/api/reviews/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, previous: decision, decision: next }),
+      }),
+    retry: false,
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ['snapshot'] }),
+        client.invalidateQueries({ queryKey: ['outcomes'] }),
+      ]),
+  });
+  const choices = [
+    ['confirmed', 'Confirmed'],
+    ['false_positive', 'False positive'],
+  ] as const;
+  return (
+    <fieldset
+      className="mt-3 flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground"
+      aria-label="Local rating"
+    >
+      <span className="mr-1">{save.isPending ? 'Saving…' : 'Local only'}</span>
+      {choices.map(([value, label]) => (
+        <Button
+          type="button"
+          key={value}
+          variant={decision === value ? 'secondary' : 'ghost'}
+          aria-pressed={decision === value}
+          disabled={save.isPending}
+          onClick={() => save.mutate(decision === value ? null : value)}
+        >
+          {decision === value ? <Check aria-hidden="true" /> : null}
+          {label}
+        </Button>
+      ))}
+      {save.error ? (
+        <p role="alert" className="callout warning">
+          {save.error.message}
+        </p>
+      ) : null}
+    </fieldset>
+  );
+}
 
 function Finding({
   finding,
   expanded,
+  sameLine = false,
 }: {
   readonly finding: RankedFinding;
   readonly expanded: boolean;
+  readonly sameLine?: boolean;
 }) {
   const { raw, severity, category, detail, roles } = finding;
+  const rating = finding.assessment ? (
+    <LocalRating key={finding.assessment.id} {...finding.assessment} />
+  ) : null;
   // Older reports have no structure to lay out. Show exactly what was recorded.
   const attribution =
     roles.size > 1
@@ -34,10 +91,11 @@ function Finding({
         : 'Code quality';
   if (severity === 'Unrated')
     return (
-      <li>
+      <>
         <span>{attribution}</span>
         <p>{raw}</p>
-      </li>
+        {rating}
+      </>
     );
   const location =
     /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9][\d,–-]*)?) (?:— |(?=\[redacted\]))/.exec(
@@ -46,12 +104,12 @@ function Finding({
   const text = detail.slice(location?.[0].length ?? 0);
   const parts = /^(.*?) Fix: (.*?) Verify: (.+)$/.exec(text);
   return (
-    <li>
+    <>
       <div className="finding-meta">
         <strong className={severityTone(severity)}>
           {severity} · {category}
         </strong>
-        {location ? <code>{location[1]}</code> : null}
+        {location && !sameLine ? <code>{location[1]}</code> : null}
         <span>{attribution}</span>
       </div>
       <p className="finding-problem">{parts ? parts[1] : text}</p>
@@ -69,7 +127,8 @@ function Finding({
           </dl>
         </Disclosure>
       ) : null}
-    </li>
+      {rating}
+    </>
   );
 }
 
@@ -80,7 +139,7 @@ function Findings({
   readonly reviews: readonly CodeReview[];
   readonly limited: boolean;
 }) {
-  const items = keyed(rankedFindings(reviews), (finding) => finding.raw);
+  const items = keyed(groupFindings(reviews), ({ primary }) => primary.raw);
   return (
     <div className="review-findings">
       {reviews.map((review) => (
@@ -101,8 +160,15 @@ function Findings({
       ))}
       {items.length ? (
         <ul>
-          {items.map(({ key, item }, index) => (
-            <Finding key={key} finding={item} expanded={index === 0} />
+          {items.map(({ key, item: { primary, related } }, index) => (
+            <li key={key}>
+              <Finding finding={primary} expanded={index === 0} />
+              {related ? (
+                <div className="mt-4 border-l-2 border-border pl-3">
+                  <Finding finding={related} expanded={false} sameLine />
+                </div>
+              ) : null}
+            </li>
           ))}
         </ul>
       ) : null}

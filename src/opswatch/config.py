@@ -11,6 +11,7 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .codex_models import DEFAULT_CODEX_MODEL
 from .redact import register_private_names
 
 
@@ -50,7 +51,7 @@ class Telegram(Model):
 class Agent(Model):
     backend: Literal["hermes", "codex"] = "hermes"
     provider: str = "openai-codex"
-    model: str = "gpt-6.1-sol"
+    model: str = DEFAULT_CODEX_MODEL
     reasoning: str = "medium"
     timeout_seconds: int = Field(180, ge=10, le=900)
     auto_diagnose: bool = False
@@ -92,7 +93,12 @@ class Repair(Model):
     max_batches_per_review: int = Field(16, ge=1, le=64)
     review_timeout_seconds: int = Field(1800, ge=60, le=7200)
     retry_review_citation: bool = True
+    require_signed_commits: bool = Field(False, strict=True)
     repositories: list[RepairRepository] = Field(default_factory=list)
+
+    @property
+    def nightly_trust(self) -> str:
+        return "author_and_verified_personal_signatures" if self.require_signed_commits else "author_only"
 
 
 class Policy(Model):

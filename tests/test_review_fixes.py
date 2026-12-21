@@ -175,6 +175,102 @@ def flow(tmp_path, monkeypatch):
     value.store.close()
 
 
+@pytest.mark.parametrize("failure", ["checkout", "publication", None])
+async def test_signature_policy_blocks_unverified_branch_before_code_or_push(
+    flow, monkeypatch, signature_response, failure
+):
+    flow.config.repair.require_signed_commits = True
+    flow.pull["baseRefOid"] = flow.git("rev-parse", "main")
+    flow.edits = [("value = 3\n", {})]
+    verified = []
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            response = signature_response(flow.pull, 10, "octo", 42)
+            stage = "publication" if verified else "checkout"
+            verified.append(stage)
+            if failure == stage:
+                response["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"][
+                    "signature"
+                ] = None
+            return json.dumps(response)
+        return await flow.run(argv, **kwargs)
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    if failure:
+        assert result["status"] == "blocked"
+        assert "signature" in result["error"]
+        assert flow.tip() == flow.head
+        assert not flow.pushed()
+        assert bool(flow.prompts) is (failure == "publication")
+    else:
+        assert result["status"] == "pushed"
+        assert len(flow.pushed()) == 1
+    if failure == "checkout":
+        assert not any("clone" in call for call in flow.calls)
+    else:
+        assert verified == ["checkout", "publication"]
+
+
+@pytest.mark.parametrize("nightly", [False, True])
+async def test_strict_follow_up_skips_only_the_unsigned_fix_on_nightly(
+    flow, monkeypatch, signature_response, nightly
+):
+    if nightly:
+        monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "fixture")
+    flow.config.repair.require_signed_commits = True
+    flow.pull["baseRefOid"] = flow.git("rev-parse", "main")
+    flow.edits = [("value = 3\n", {})]
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            return json.dumps(signature_response(flow.pull, 10, "octo", 42))
+        return await flow.run(argv, **kwargs)
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    assert result["status"] == "pushed"
+    assert result["commit_sha"] == flow.tip()
+    queued = flow.store.db.execute("SELECT count(*) FROM pr_reviews WHERE status='queued'").fetchone()[0]
+    if not nightly:
+        assert queued == 1
+        assert "queued" in result["review_note"]
+        return
+    assert queued == 0
+    assert "unsigned" in result["review_note"]
+    assert "read-only Codex" in result["review_note"]
+    requests = flow.jobs.requests
+    head = flow.tip()
+    assert requests.recorded("OWNER/Web", 10, head)
+    assert not requests.recorded("other/web", 10, head)
+    assert not requests.recorded("owner/web", 11, head)
+    assert not requests.recorded("owner/web", 10, "f" * 40)
+    flow.config.repair.require_signed_commits = False
+    assert not requests.recorded("owner/web", 10, head)
+    flow.config.repair.require_signed_commits = True
+    flow.store.set(AUTO_SINCE, 123)
+    assert requests.enqueue("web", 10, auto_since=123, expected_head=head) is None
+    monkeypatch.delenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+    assert requests.enqueue("web", 10, auto_since=123, expected_head=head)["status"] == "queued"
+
+
+async def test_tightened_signature_policy_stops_before_setup_or_coding(flow, monkeypatch):
+    async def read(argv, **kwargs):
+        result = await flow.run(argv, **kwargs)
+        if "clone" in argv:
+            flow.config.repair.require_signed_commits = True
+        return result
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    assert result["status"] == "blocked"
+    assert "Signature policy changed" in result["error"]
+    assert not flow.prompts
+    assert not flow.pushed()
+    assert not any("worktree" in call for call in flow.calls)
+
+
 async def test_fix_pushes_one_reviewed_commit_to_the_pr_branch_and_requests_a_new_review(flow):
     flow.edits = [("value = 3\n", {})]
     result = await flow.execute()
@@ -373,6 +469,38 @@ def test_queue_is_idempotent_limited_and_only_accepts_current_findings(flow):
         flow.jobs.enqueue(flow.save_review("web", 14), "owner")
 
 
+def test_superseded_queued_fix_cancels_before_claim_without_spending_a_slot(flow):
+    job = flow.jobs.enqueue(flow.review_id, "owner")
+    flow.save_review("web", status="passed")
+    assert flow.jobs.claim() is None
+    saved = flow.jobs.get(job["id"])
+    assert saved["status"] == "cancelled"
+    assert "out of date" in saved["summary"]
+    assert not flow.prompts
+    assert not flow.pushed()
+
+
+async def test_newer_verdict_while_coding_prevents_a_stale_push(flow):
+    async def replace(tree):
+        (tree / "app.py").write_text("value = 3\n")
+        flow.save_review("web", status="passed")
+
+    flow.edits = [(replace, {})]
+    result = await flow.execute()
+    assert result["status"] == "cancelled"
+    assert "out of date" in result["summary"]
+    assert len(flow.prompts) == 1
+    assert not flow.pushed()
+    assert flow.tip() == flow.head
+
+
+def test_unrelated_history_does_not_invalidate_an_active_fix(flow):
+    queued = flow.jobs.enqueue(flow.review_id, "owner")
+    for i in range(40):
+        flow.save_review("web", number=100 + i)
+    assert flow.jobs.claim()["id"] == queued["id"]
+
+
 async def test_repair_worker_runs_queued_review_fixes(flow):
     flow.edits = [("value = 3\n", {})]
     flow.jobs.enqueue(flow.review_id, "owner")
@@ -432,6 +560,7 @@ async def test_cloud_fix_round_trip_names_only_a_fixable_review(flow):
             clock=relay.clock,
             url="http://localhost",
             token="bridge-secret-test",
+            anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
             publish_icons=False,
         )
         assert await bridge.sync_once()
@@ -457,6 +586,15 @@ def test_interrupted_fix_is_recorded_and_can_be_requested_again(flow):
     assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == "FX-0002"
     assert PullRequests(flow.config, flow.store).claim() is None
     assert time.time() - flow.jobs.get("FX-0002")["created"] < 60
+
+
+async def test_transient_lock_on_push_receipt_keeps_one_commit_and_one_followup(flow, transient_writer):
+    flow.edits = [("value = 3\n", {})]
+    flow.before_push = lambda: transient_writer(flow.store)
+    result = await flow.execute()
+    assert result["status"] == "pushed", result
+    assert len(flow.pushed()) == len(flow.prompts) == len(flow.reviewed) == 1
+    assert flow.store.db.execute("SELECT count(*) FROM pr_reviews WHERE status='queued'").fetchone()[0] == 1
 
 
 async def test_refresh_states_verifies_github_and_keeps_review_history(flow, monkeypatch):

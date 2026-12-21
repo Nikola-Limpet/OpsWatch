@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
 
 from .config import Config, Target
+from .review_metrics import recent_totals
+from .verification_delay import verification_problem
 
 # The monitor runs its loop even between infrequent target checks.
 MONITOR_TIMEOUT = 180
 REPAIR_TIMEOUT = 60
-STUDIO_TIMEOUT = 60
+STUDIO_TIMEOUT = 30
+BRIDGE_TIMEOUT = 90
 
 
 def recent(timestamp: float | None, now: float, limit: int) -> bool:
@@ -22,6 +26,25 @@ def recent(timestamp: float | None, now: float, limit: int) -> bool:
 
 def recent_sample(checked: float | None, now: float, interval: int) -> bool:
     return recent(checked, now, interval * 3 + 30)
+
+
+def worker_advisories(state, now):
+    """Never carry forward a positive result from an offline worker or raw state into a relay."""
+    from .security_scan import advisory_age
+
+    data = state.get("scan_advisories")
+    if not recent(state.get("review_heartbeat"), now, REPAIR_TIMEOUT) or not isinstance(data, dict):
+        return None
+    updated = data.get("updated_at")
+    if data.get("status") == "missing" and updated is None:
+        return advisory_age(None, now)
+    if (
+        data.get("status") in ("current", "stale")
+        and type(updated) in (float, int)
+        and 0 < updated < 253402300800
+    ):
+        return advisory_age(updated, now)
+    return {"status": "unavailable", "updated_at": None}
 
 
 def periodic(check: dict) -> bool:
@@ -89,7 +112,8 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 for name, value in db.execute(
                     "SELECT name, value FROM state WHERE name IN "
                     "('heartbeat', 'repair_heartbeat', 'review_heartbeat', 'auto_review_since', "
-                    "'studio_heartbeat', 'last_external_heartbeat', "
+                    "'studio_heartbeat', 'last_external_heartbeat', 'auto_review_scan', 'scan_advisories', "
+                    "'cloud_bridge_heartbeat', 'cloud_bridge_last_error', "
                     "'telegram_unavailable', 'monitor_restart_required')"
                 )
             }
@@ -112,6 +136,12 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 if not columns:
                     continue
+                if table == "pr_reviews" and "metrics" in columns:
+                    state["review_metrics"] = recent_totals(db)
+                if table == "pr_reviews" and "comment_status" in columns:
+                    state["failed_comments"] = db.execute(
+                        "SELECT count(*) FROM pr_reviews WHERE comment_status='failed'"
+                    ).fetchone()[0]
                 extra = " OR comment_status='pending'" if "comment_status" in columns else ""
                 if db.execute(f"SELECT 1 FROM {table} WHERE status IN {statuses}{extra} LIMIT 1").fetchone():
                     state["review_work"] = True
@@ -163,6 +193,8 @@ def health_report(config: Config) -> dict:
     if not targets:
         problems.append({"check": "targets", "status": "none_enabled"})
     problems.extend(_coverage_problems(targets, checks, now))
+    if delayed := verification_problem(Path(config.data_dir), now):
+        problems.append(delayed)
     for key, enabled, limit in (
         ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
         ("review_heartbeat", state.get("auto_review_since") or state.get("review_work"), REPAIR_TIMEOUT),
@@ -170,13 +202,32 @@ def health_report(config: Config) -> dict:
     ):
         if enabled and not recent(state.get(key), now, limit):
             problems.append({"check": key, "status": "stale" if state.get(key) else "missing"})
+    if os.getenv("OPSWATCH_RELAY_URL") or "cloud_bridge_heartbeat" in state:
+        heartbeat = state.get("cloud_bridge_heartbeat")
+        if not recent(heartbeat, now, BRIDGE_TIMEOUT):
+            problems.append({"check": "cloud_bridge", "status": "stale" if heartbeat else "missing"})
+        if error := state.get("cloud_bridge_last_error"):
+            from .safety import RELAY_ACCESS_PROBLEMS
+
+            code = error.get("code") if isinstance(error, dict) else None
+            reason = code if isinstance(code, str) and code in RELAY_ACCESS_PROBLEMS else "sync_failed"
+            problems.append({"check": "cloud_bridge", "status": reason})
+    if failures := state.get("failed_comments"):
+        problems.append({"check": "review_delivery", "status": "failed", "count": failures})
+    scan = state.get("auto_review_scan")
+    if isinstance(scan, dict) and scan.get("since") == state.get("auto_review_since"):
+        failed = scan.get("failed")
+        if type(failed) is int and failed > 0:
+            problems.append({"check": "auto_reviews", "status": "failed", "count": failed})
     if studio_work and not recent(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT):
         status = "stale" if state.get("studio_heartbeat") else "missing"
         problems.append({"check": "studio_heartbeat", "status": status, "count": studio_work})
     if state.get("scans_used"):
         from .security_scan import advisory_status
 
-        if (status := advisory_status()) != "current":
+        worker = worker_advisories(state, now)
+        status = worker["status"] if worker else advisory_status()
+        if status != "current":
             problems.append({"check": "scan-db", "status": status})
     if state.get("monitor_restart_required"):
         problems.append({"check": "monitor_settings", "status": "restart_required"})
@@ -189,6 +240,7 @@ def health_report(config: Config) -> dict:
         "monitor": monitor,
         "enabled_targets": len(targets),
         "problems": problems,
+        **({"review_metrics": state["review_metrics"]} if state.get("review_metrics") else {}),
     }
 
 
@@ -198,4 +250,9 @@ def health_text(report: dict) -> str:
         name = " / ".join(filter(None, (problem.get("target"), problem["check"])))
         count = f" ({problem['count']})" if "count" in problem else ""
         lines.append(f"- {name} · {problem['status'].replace('_', ' ')}{count}")
+        if problem["check"] == "verification" and problem["status"] == "deferred":
+            lines.append(
+                f"  Checks saved. Verification pending for {problem['seconds']}s. "
+                "Check database contention and let the monitor retry or run opswatch check."
+            )
     return "\n".join(lines)

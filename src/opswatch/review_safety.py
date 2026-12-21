@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import ast
 import mmap
 import re
+import warnings
 from heapq import merge
 from io import StringIO
 from pathlib import Path
 from typing import NamedTuple
 
+from .redact import _DATABASE_URL, _JWT, SECRET_KEY, diff_redactor, redact_text
 from .redact import KEY_BOUNDARY as _KEY_BOUNDARY
 from .redact import PROVIDER_TOKEN as _TOKEN
-from .redact import SECRET_KEY, redact_diff, redact_text
 from .review_batches import HUNK, MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
 
 _PROVIDER_TOKEN = re.compile(_TOKEN.pattern.encode())
@@ -35,7 +37,7 @@ def credential_lines(path: Path):
                 yield line
 
 
-_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?[ \t]*[=:][ \t]*""")
+_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)(?:["'](?:[ \t]*\])?)?\??[ \t]*[=:][ \t]*""")
 # Only a self-contained, single-line value may be hidden one line at a time.
 _SCALAR = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*'|[\w./+~-]+)[,;]?[ \t]*""")
 _PATH = re.compile(
@@ -45,6 +47,7 @@ _PATH = re.compile(
 )
 _LOCATION = re.compile(r"^[\w./-]+\.\w{1,12}:\d+\b")
 _FILE = re.compile(r"^diff --git ", re.MULTILINE)
+_BINARY = re.compile(r"^(?:Binary files |GIT binary patch)", re.M)
 _HEADER = re.compile(r"diff --git a/([^\s\"\\]+) b/([^\s\"\\]+)")
 _OMITTED = "[line omitted]"
 _GENERATED_LOCKS = {
@@ -114,7 +117,9 @@ def _has_unpaired_minified_line(block):
     return bool(pending_minus)
 
 
-def _generated_kind(block):
+def _excluded_kind(block):
+    if _BINARY.search(block):
+        return "binary_files"
     header = _HEADER.fullmatch(block.partition("\n")[0])
     if not header:
         return None
@@ -132,24 +137,54 @@ def _generated_kind(block):
 
 _YAML = re.compile(r"\.ya?ml(?:[.\s]|$)", re.I)
 _IDENT = r"[A-Za-z_]\w*"
-_TYPE = r"(?:str|bytes|int|bool|float|None)(?: *\| *None)?"
-_PARAM = rf"{_IDENT}(?: *: *{_TYPE})?"
+_PY_NAME = r"(?:str|bytes|int|bool|float|list|dict|tuple|(?:[a-z_]\w*\.)*[A-Z]\w*)"
+_PY_TYPE = rf"{_PY_NAME}(?:\[{_PY_NAME}(?: *, *{_PY_NAME})*\])?"
+_TYPE = rf"{_PY_TYPE}(?: *\| *{_PY_TYPE})*"
+_PARAM = rf"{_IDENT}(?: *: *{_TYPE})?(?: *= *None)?"
+_ATTR = rf"{_IDENT}(?:\.{_IDENT})*"
+_TEST = rf"(?:not +)?{_ATTR}"
 _REFERENCE = re.compile(
     rf"(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *\)(?: *-> *{_TYPE})? *:"
-    rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?"
+    rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?,?"
+    rf"|(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *,"
     rf"|(?:if|elif) +{_IDENT} *[!=]= *{_IDENT} *:"
+    rf"|(?:if|elif) +{_TEST}(?: +(?:and|or) +{_TEST})+ *:"
+    rf"""|(?:if|elif) +{_IDENT}\[(?:'kind'|"kind")\] *[!=]= *(?:'credentials?'|"credentials?") *:"""
+    rf"|{_IDENT} *= *{_ATTR} +if +{_TEST} +else +{_ATTR}"
     rf"""|{_IDENT} *= *{_IDENT}\.headers\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)"""
     rf"""|cookie *= *f(['"])sid=\{{{_IDENT}\}}\2"""
 )
 
 
-def _python_reference(line):
-    # Exact shapes only. Never exempt a freely chosen literal, comment, default argument,
+_JS_NAME = r"(?:string|number|boolean|unknown|void|null|undefined|[A-Z]\w*)"
+_JS_UNION = rf"{_JS_NAME}(?: *\| *{_JS_NAME}){{0,7}}"
+_JS_ATOM = rf"{_JS_NAME}(?:< *{_JS_UNION}(?: *, *{_JS_UNION}){{0,3}} *>)?(?:\[\])?"
+_JS_TYPE = rf"{_JS_ATOM}(?: *\| *{_JS_ATOM}){{0,7}}"
+_JS_FIELD = rf"{_IDENT}\?? *: *{_JS_TYPE}"
+_JS_PARAMS = rf"{_JS_FIELD}(?: *, *{_JS_FIELD})*"
+_JS_REFERENCE = re.compile(
+    rf"(?:export +)?(?:async +)?function +{_IDENT}\( *{_JS_PARAMS} *\)(?: *: *{_JS_TYPE})? *[{{;]"
+    rf"|(?:export +)?(?:const|let) +{_IDENT} *= *(?:async +)?\( *{_JS_PARAMS} *\) *=> *\{{"
+    rf"|(?:export +)?(?:interface +{_IDENT}|type +{_IDENT} *=) *\{{ *"
+    rf"{_JS_FIELD}(?: *[;,] *{_JS_FIELD})* *[;,]? *\}};?"
+    rf"|(?:readonly +)?{_JS_FIELD}[;,]?"
+    rf"|(?:(?:const|let|var) +)?{_IDENT}(?: *: *{_JS_TYPE})? *= *(?:{_IDENT}\.)?headers"
+    r"""(?:\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)|"""
+    r"""\[(['"])(?i:authorization|cookie|x-api-key)\2\]|\.authorization);?"""
+)
+
+
+def _code_reference(line, pattern, redact_diff):
+    # Exact shapes only. Never exempt a freely chosen literal, comment, non-null default,
     # expression continuation or anything matched by a separate credential detector.
     code = line[1:].strip() if line.startswith(("+", "-", " ")) else line.partition("@@ ")[2]
     if line.startswith("@@"):
         code = code.partition("@@ ")[2].strip()
-    return len(code) <= 512 and _REFERENCE.fullmatch(code) and redact_diff(line, fields=False) == line
+        # Git truncates optional function context. An arrow directly after a complete
+        # signature contributes no value and is never accepted on an actual source line.
+        if pattern is _REFERENCE and code.endswith("->"):
+            code = code[:-2].rstrip() + ":"
+    return len(code) <= 512 and pattern.fullmatch(code) and redact_diff(line, fields=False) == line
 
 
 class ReviewInput(NamedTuple):
@@ -160,6 +195,7 @@ class ReviewInput(NamedTuple):
     flagged_files: int = 0
     generated_files: int = 0
     lock_files: int = 0
+    binary_files: int = 0
     elided: bool = False
 
     @property
@@ -167,6 +203,7 @@ class ReviewInput(NamedTuple):
         return bool(self.omitted_files or self.masked_lines)
 
     def progress(self, completed: int, corrections: int = 0):
+        filtered = self.omitted_files - self.generated_files - self.lock_files - self.binary_files
         return {
             "batches": len(self.batches),
             "completed": completed,
@@ -176,6 +213,8 @@ class ReviewInput(NamedTuple):
             **({"flagged_files": self.flagged_files} if self.flagged_files else {}),
             **({"generated_files": self.generated_files} if self.generated_files else {}),
             **({"lock_files": self.lock_files} if self.lock_files else {}),
+            **({"binary_files": self.binary_files} if self.binary_files else {}),
+            **({"filtered_files": filtered} if filtered else {}),
             **({"corrections": corrections} if corrections else {}),
         }
 
@@ -214,7 +253,7 @@ def _unsafe_file(block):
     header = _HEADER.fullmatch(block.partition("\n")[0])
     if not header or any(_PATH.search(path) for path in header.groups()):
         return True
-    if _KEY_BOUNDARY.search(block) or re.search(r"^(?:Binary files |GIT binary patch)", block, re.M):
+    if _KEY_BOUNDARY.search(block) or _BINARY.search(block):
         return True
     # Check both sides of a rename. Never try to decode ambiguous Git path quoting.
     for path in re.findall(r"^(?:---|\+\+\+) (.+)$", block, re.M):
@@ -234,6 +273,81 @@ def _ambiguous_value(content, yaml_file):
     return False
 
 
+_JS_LITERAL = r"""(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|\d{1,9})"""
+_JS_COUNT = rf"{_IDENT} *: *\d{{1,9}}"
+_JS_CLOSED = re.compile(
+    rf"{_IDENT} *: *(?:\[ *{_JS_LITERAL}(?: *, *{_JS_LITERAL})* *\]"
+    rf"|\{{ *{_JS_COUNT}(?: *, *{_JS_COUNT})* *\}}) *,?"
+    rf"|(?:(?:const|let) +)?{_IDENT} *= *{_IDENT}\.{_IDENT}\( *{_JS_LITERAL} *\) *;"
+    rf"|const +{_IDENT} *= *\d{{1,5}}(?: *\* *\d{{1,5}}){{1,5}};"
+)
+# Parsing an isolated line cannot prove that a surrounding expression ended.
+# Guard adjacent Python strings, operators, calls, indexing and JS/TS chaining.
+_CONTINUATION = re.compile(
+    r"""[+.(\[|%*/@&^<>!=?:~`\\-]|"""
+    r"(?:and|or|in|is|not|as|satisfies|instanceof)\b",
+    re.I,
+)
+_NEXT_LITERAL = re.compile(r"""[rubft]{0,2}['"]""", re.I)
+_MAPPING_KEY = re.compile(r"""(?:"[\w.-]+"|'[\w.-]+')\s*:""")
+_PYTHON_SOURCE = (".py", ".pyi")
+_JS_SOURCE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def _continues_value(code, *, literal):
+    if _NEXT_LITERAL.match(code):
+        # A quoted mapping key cannot extend a closed call or collection.
+        # A preceding string can itself be part of that key.
+        return literal or not _MAPPING_KEY.match(code)
+    if code.startswith(("if ", "else ", "for ")) and not code.rstrip().endswith(":"):
+        return True
+    return bool(_CONTINUATION.match(code))
+
+
+def _closed_source_line(content, *, python, js):
+    """Is it safe to hide the whole line instead of the file? Never reveal a value here."""
+    if len(content) > 512 or not (python or js):
+        return False
+    code = content[1:].strip()
+    if js:
+        return bool(_JS_CLOSED.fullmatch(code))
+    return _closed_python_statement(code)
+
+
+def _closed_python_statement(code):
+    # Only structurally complete statements or delimited list, dict or call entries.
+    # No open-ended string, implicit literal concatenation, comment or line continuation.
+    if any(x in code for x in ('"""', "'''", "\r")):
+        return False
+    if not code.startswith("assert ") and not code.endswith((")", "]", "}", ",", "'", '"')):
+        return False
+    if code.startswith("else {"):
+        code = code[5:]
+    if code.endswith(",") and code.startswith(("'", '"')):
+        code = "{" + code + "}"
+    with warnings.catch_warnings():
+        # Parser diagnostics may quote the source. Do not print any portion of the line.
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError, RecursionError, OverflowError):
+            return False
+    if len(tree.body) != 1:
+        return False
+    statement = tree.body[0]
+    if statement.end_col_offset != len(code.encode()):
+        return False  # e.g. a trailing comment with a second assignment
+    if isinstance(statement, ast.Assert):
+        return True
+    if code.endswith(("'", '"')):
+        # A plain key= or bare string inside a container could silently concatenate
+        # a following literal. An attribute assignment must be a standalone statement.
+        return isinstance(statement, ast.Assign) and isinstance(
+            statement.targets[0], (ast.Attribute, ast.Subscript)
+        )
+    return isinstance(statement, (ast.Assign, ast.Expr, ast.Return))
+
+
 _JS_ENV_CONTEXT = re.compile(
     r" [ \t]*const[ \t]+[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*process\.env\.[A-Z_][A-Z0-9_]*"
     r"""(?:[ \t]*(?:\|\||\?\?)[ \t]*(?:""|''))?;[ \t]*\n?"""
@@ -242,7 +356,7 @@ _DSN_ENV = r"[A-Za-z_][A-Za-z0-9_]*\.dsn_env"
 _PY_ENV_CONTEXT = re.compile(rf" [ \t]*(?:if[ \t]+{_DSN_ENV}:|dsn[ \t]*=[ \t]*secret\({_DSN_ENV}\))[ \t]*\n?")
 
 
-def _env_context(line, clean, pattern):
+def _env_context(line, clean, pattern, redact_diff):
     # Only unchanged references without a literal value. Keep independent
     # redactions, including configured secrets and whole-file matches, in force.
     return (
@@ -253,49 +367,132 @@ def _env_context(line, clean, pattern):
     )
 
 
-def _safe_file(block):
+class _FileScreen:
+    """Keep reference and continuation state scoped to one already-redacted diff."""
+
+    def __init__(self, header, paths, redact_diff):
+        self.redact_diff = redact_diff
+        self.yaml = bool(_YAML.search(header))
+        self.python = all(path.endswith(_PYTHON_SOURCE) for path in paths)
+        self.js = all(path.endswith(_JS_SOURCE) for path in paths)
+        self.source = any(path.endswith(_PYTHON_SOURCE + _JS_SOURCE) for path in paths)
+        self.context = self.reference = None
+        if self.python:
+            self.context, self.reference = _PY_ENV_CONTEXT, _REFERENCE
+        elif self.js:
+            self.context, self.reference = _JS_ENV_CONTEXT, _JS_REFERENCE
+        self.hidden = 0
+        self.pending_expression: dict[str, bool] = {}
+        self.previous_reference = False
+        self.added = False
+        self.visible = set()
+
+    def _continues_expression(self, content):
+        # Comments and blank lines do not close the expression. Never use an
+        # addition to clear a pending deletion, or vice versa.
+        next_code = content[1:].lstrip()
+        if (
+            not next_code
+            or (self.python and next_code.startswith("#"))
+            or (self.js and next_code.startswith("//"))
+        ):
+            return False
+        sides = "+-" if content[0] == " " else content[0]
+        for side in sides:
+            literal = self.pending_expression.pop(side, None)
+            if literal is not None and _continues_value(next_code, literal=literal):
+                return True
+        return False
+
+    def _mask(self, line, content):
+        if self.source and not (self.python or self.js):
+            # A cross-language rename has no single set of comment and continuation rules.
+            return None
+        if _ambiguous_value(content, self.yaml) and not _closed_source_line(
+            content, python=self.python, js=self.js
+        ):
+            return None
+        self.hidden += 1
+        code = content.rstrip()
+        # A generic email or URL redaction need not be a source expression.
+        # Track all credential fields, plus hidden literals, calls and indices.
+        literal = code.endswith(("'", '"', "`"))
+        if (
+            self.source
+            and not code.endswith((",", ";"))
+            and (literal or code.endswith((")", "]")) or _sensitive(content))
+        ):
+            for side in "+-" if content[0] == " " else content[0]:
+                self.pending_expression[side] = literal
+        return content[0] + _OMITTED + ("\n" if line.endswith("\n") else "")
+
+    def _sensitive_value(self, line, clean, content):
+        if line == clean and not _sensitive(content):
+            return False
+        if self.reference and _code_reference(line, self.reference, self.redact_diff):
+            self.previous_reference = True
+            return False
+        return True
+
+    def screen(self, line: str, clean: str) -> str | None:
+        """Return a safe line or None when the entire file must be withheld."""
+        if self.previous_reference and line.startswith(("+", "-")) and clean == '"[redacted]"' + line[1:]:
+            # The generic quoted-field detector consumed only Git's marker after a
+            # verified comparison ending in a colon. Screen the following line again.
+            clean = self.redact_diff(line)
+        self.previous_reference = False
+        if self.context and _env_context(line, clean, self.context, self.redact_diff):
+            return line
+        content = line.removesuffix("\n")
+        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
+        if self.pending_expression and change and self._continues_expression(content):
+            return None
+        if change and content.startswith("+"):
+            self.added = True
+        if self._sensitive_value(line, clean, content):
+            return self._mask(line, content) if change else None
+        if change and content[1:].strip():
+            self.visible.add(content[0])
+        return line
+
+    def reviewable(self, block):
+        # Do not misrepresent a hidden replacement as a deletion.
+        required = "+" if self.added else "-"
+        if self.hidden and required not in self.visible:
+            return False
+        return self.added or "-" in self.visible or bool(_METADATA_CHANGE.search(block))
+
+
+def _safe_file(block, redact_diff):
     if _unsafe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
     # name and value or the ends of a private key in separate reviewer prompts.
-    paths = _HEADER.fullmatch(block.partition("\n")[0]).groups()
+    header = block.partition("\n")[0]
+    paths = _HEADER.fullmatch(header).groups()
     masked = redact_diff(block, test_fixture=all(_test_path(path) for path in paths))
     if block.count("\n") != masked.count("\n"):
         return "", 0
+    screen = _FileScreen(header, paths, redact_diff)
     lines = StringIO()
-    yaml_file = _YAML.search(block.partition("\n")[0])
-    python_file = all(path.endswith((".py", ".pyi")) for path in paths)
-    reference = None
-    if python_file:
-        reference = _PY_ENV_CONTEXT
-    elif all(path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths):
-        reference = _JS_ENV_CONTEXT
-    hidden = 0
-    added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
-        if reference and _env_context(line, clean, reference):
-            lines.write(line)
-            continue
-        content = line.removesuffix("\n")
-        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
-        if change and content.startswith("+"):
-            added = True
-        if (line != clean or _sensitive(content)) and not (python_file and _python_reference(line)):
-            if not change or _ambiguous_value(content, yaml_file):
-                return "", 0
-            lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
-            hidden += 1
-        else:
-            lines.write(line)
-            if change and content[1:].strip():
-                visible_addition |= content[0] == "+"
-                visible_deletion |= content[0] == "-"
-    # Do not misrepresent a hidden replacement as a deletion.
-    if hidden and not (visible_addition if added else visible_deletion):
+        safe = screen.screen(line, clean)
+        if safe is None:
+            return "", 0
+        lines.write(safe)
+    if not screen.reviewable(block):
         return "", 0
-    if not added and not visible_deletion and not _METADATA_CHANGE.search(block):
-        return "", 0
-    return lines.getvalue(), hidden
+    return lines.getvalue(), screen.hidden
+
+
+def _credential_indicator(line):
+    if _TOKEN.search(line) or _KEY_BOUNDARY.search(line) or _JWT.search(line):
+        return True
+    for match in _DATABASE_URL.finditer(line):
+        authority = match[0].partition("://")[2].partition("/")[0]
+        if "@" in authority or re.search(r"(?i)[?&](?:password|passwd|token)=", match[0]):
+            return True
+    return False
 
 
 def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
@@ -310,20 +507,21 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
     starts = [match.start() for match in _FILE.finditer(patch)]
     included = []
     masked_lines = flagged_files = 0
-    excluded = {"generated_files": 0, "lock_files": 0}
+    excluded = {"generated_files": 0, "lock_files": 0, "binary_files": 0}
+    redact_diff = diff_redactor()
     for start, end in zip(starts, [*starts[1:], len(patch)], strict=True):
         block = patch[start:end]
-        if allow_partial and (kind := _generated_kind(block)):
+        if allow_partial and (kind := _excluded_kind(block)):
             # Full coverage stays mandatory for repair publication. Standalone
             # reviews report generated inputs separately without sending raw bytes.
             excluded[kind] += 1
             safe, hidden = "", 0
         else:
-            safe, hidden = _safe_file(block)
+            safe, hidden = _safe_file(block, redact_diff)
         if not safe or hidden:
             # Only count strong indicators in additions. Never expose the file, line or value.
             flagged_files += any(
-                line.startswith("+") and (_TOKEN.search(line) or _KEY_BOUNDARY.search(line))
+                line.startswith("+") and _credential_indicator(line)
                 for line in diff_lines(block)
                 if not line.startswith("+++ ")
             )

@@ -28,6 +28,7 @@ import { CopyFixBrief } from './copy-fix-brief';
 import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
+import { ReviewTiming } from './review-outcomes';
 import { awaitingSnapshot, RepositorySetup } from './review-setup';
 import { automaticReviewWarnings, fixInProgress, workActive } from './work-status';
 
@@ -281,6 +282,7 @@ export function ReviewForm({
               <FieldLabel htmlFor="review-repository">Repository</FieldLabel>
               <SelectMenu
                 id="review-repository"
+                aria-label="Repository"
                 value={selected}
                 disabled={!repositories.length}
                 placeholder={
@@ -464,10 +466,14 @@ function coverageNotice(progress: PullRequestReview['review_progress']) {
   const masked = progress?.masked_lines ?? 0;
   const generated = progress?.generated_files ?? 0;
   const locks = progress?.lock_files ?? 0;
-  const other = Math.max(0, omitted - generated - locks);
+  const binary = progress?.binary_files ?? 0;
+  const filtered = progress?.filtered_files ?? 0;
+  const other = Math.max(0, omitted - generated - locks - binary - filtered);
   const details = [
     generated && `${generated} generated ${generated === 1 ? 'asset' : 'assets'} omitted`,
     locks && `${locks} ${locks === 1 ? 'lockfile' : 'lockfiles'} omitted`,
+    binary && `${binary} binary ${binary === 1 ? 'file' : 'files'} omitted`,
+    filtered && `${filtered} ${filtered === 1 ? 'file' : 'files'} filtered locally`,
     other && `${other} ${other === 1 ? 'file' : 'files'} omitted`,
     masked && `${masked} ${masked === 1 ? 'line' : 'lines'} masked`,
   ].filter(Boolean);
@@ -478,6 +484,11 @@ function coverageNotice(progress: PullRequestReview['review_progress']) {
 
 function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   const limited = job.status === 'partial' || job.coverage_limited;
+  const head = job.head_sha;
+  const scanCommit =
+    job.review_progress?.lock_files && head && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(head)
+      ? `opswatch scan-repo . --commit ${head}`
+      : null;
   return (
     <>
       <NightlyThreadLinks job={job} />
@@ -505,6 +516,14 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
           </span>
         </p>
       ) : null}
+      {scanCommit ? (
+        <p className="agent-summary">
+          In a local copy of this repository that has the commit, run{' '}
+          <CopyableCode text={scanCommit} label="Copy scan command">
+            <code className="wrap-anywhere">{scanCommit}</code>
+          </CopyableCode>
+        </p>
+      ) : null}
       {job.error ? (
         <p className="agent-summary">
           <span className="warning">{job.error}</span>
@@ -517,6 +536,7 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
           job.status === 'reviewing' && (job.review_progress?.batches ?? 1) <= 1
         }
       />
+      {job.local_metrics && <ReviewTiming metrics={job.local_metrics} />}
     </>
   );
 }

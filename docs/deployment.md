@@ -56,13 +56,38 @@ For a private dashboard, include production domains in
 Standard Protection excludes production domains. A CSRF token protects a browser action
 only after the viewer has been authenticated.
 
-After configuring `OPSWATCH_RELAY_URL` on the worker, run
-`uv run opswatch safety --check-relay`. This optional check sends separate anonymous
-GET requests to `/` and `/api/snapshot`. It sends no bridge credentials, reads no response
-body and follows no redirects. Both requests must return 401 or 403 for the check to
-report denial. Investigate success responses before sharing the dashboard. Redirects,
-timeouts and other responses leave access unverified. This checks those two URLs from
-the worker only. Verify the authentication settings on each deployment and alias.
+Before starting the bridge or changing its destination, configure `OPSWATCH_RELAY_URL`
+and run `uv run opswatch safety --check-relay`. The bridge checks the same two paths
+before its first upload and again when the last successful check reaches 60 seconds.
+Each anonymous GET to `/` and `/api/snapshot` uses an independent client without cookies,
+bridge credentials, environment proxies or the [automation bypass header](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation).
+It follows no redirects and reads no response body.
+
+Both paths must return **401 or 403**. If an HTTPS gateway redirects to a recognized
+absolute HTTPS sign-in path, OpsWatch makes one fresh anonymous request to the **original path** with
+`Accept: application/json`. It never visits the sign-in URL or sends the challenge cookie.
+Vercel's SSO endpoint requires a 302, the exact host and path, a matching return URL
+and a single nonempty nonce. The second request must itself return 401 or 403.
+The report shows the initial redirect status
+in `relay_dashboard_challenge` or `relay_snapshot_challenge` when that happens.
+For any other result the bridge pauses uploads and command
+polling. Check `uv run opswatch health --json` locally for the reason. Run
+`uv run opswatch safety --check-relay --json` to see the separate HTTP status codes in
+`controls.relay_dashboard` and `controls.relay_snapshot`. Repeat with
+`OPSWATCH_RELAY_URL` set to the preview origin before promoting a deployment. The report
+omits origins, cookies, headers, redirects and response bodies.
+
+| Status | What to do |
+| --- | --- |
+| `relay_access` | An anonymous request succeeded. Protect the affected deployment and check for unintended access to previous snapshots. |
+| `relay_login_redirect` | Configure the sign-in gateway to return a denial to unauthenticated bridge probes. A redirect alone cannot establish access control. |
+| `relay_unverified` | Check the destination, TLS, network and response status. The bridge retries on the next poll. |
+
+After anonymous success, the bridge rejects commands whose expiry could place them
+in the exposure window, including after restart. Allow for 30 seconds of clock skew
+when retrying a fresh action after protection returns. Check the local result first.
+Pausing sync cannot retract an existing snapshot. Check every production and preview
+domain separately. The bridge only tests its configured origin from the worker.
 
 ## Initialize the relay
 

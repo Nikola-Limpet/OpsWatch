@@ -8,7 +8,7 @@ import logging
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from itertools import batched, islice
 
 import yaml
@@ -24,15 +24,17 @@ from .account_reviews import (
 )
 from .codex_runtime import codex_model
 from .config import Config
+from .github_pulls import authored_by, github_account, require_signatures
 from .nightly_links import ThreadLinks
-from .nightly_reviews import review_runner
+from .nightly_reviews import NightlyReviews, nightly_review_project, review_runner
 from .process import run
 from .redact import sanitize
 from .repairs import RUNNING, DailyLimitReached, _github_environment, repair_environment
 from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
+from .review_metrics import ReviewMetrics
 from .reviewers import review_patch, review_preferences, review_status
-from .storage import Store, write_row
+from .storage import Store, retry_write, write_row
 
 SCAN_INTERVAL = 120
 STATE_LOOKUPS_PER_SCAN = 4
@@ -42,6 +44,32 @@ MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turne
 
 class _DraftPull(ValueError):
     """An automatic candidate moved back to draft while it was queued."""
+
+
+def _check_revision(job, info, effective, desktop_viewer):
+    if (
+        info.get("state") != "OPEN"
+        or effective != "open"
+        or not info.get("baseRefName")
+        or (job["base"] and info["baseRefName"] != job["base"])
+        or type(info.get("changedFiles")) is not int
+        or info["changedFiles"] < 1
+        or any(type(info.get(k)) is not int or info[k] < 0 for k in ("additions", "deletions"))
+        or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
+    ):
+        raise ValueError("Expected an open PR targeting the configured base branch")
+    if desktop_viewer:
+        if info.get("isCrossRepository") is not False:
+            raise ValueError("Nightly reviews require a verified same-repository PR. Forks are unsupported.")
+        if not authored_by(info, desktop_viewer[0]):
+            raise ValueError(
+                "Nightly requires the signed-in account to author the PR and every commit. "
+                "Use the read-only Codex reviewer for other contributors."
+            )
+    if job["auto_since"] is not None and info.get("isDraft") is not False:
+        raise _DraftPull("Automatic reviews require a PR ready for review.")
+    if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
+        raise ValueError("A new push superseded this revision.")
 
 
 def _repositories(config):
@@ -100,7 +128,9 @@ def _public(row):
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": [{k: v for k, v in report.items() if k != "anchors"} for report in reports],
+            "reviews": [
+                {k: v for k, v in report.items() if k not in {"anchors", "assessments"}} for report in reports
+            ],
             "review_progress": progress,
             "coverage_limited": any(r.get("coverage_limited") for r in reports)
             or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),
@@ -124,7 +154,7 @@ def auto_status(config, db):
     }
 
 
-def _visible_reviews(db, repos, scope):
+def _visible_reviews(db, repos, scope, *, pull=None):
     if db is None:
         return [], 0
     columns = {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}
@@ -147,6 +177,10 @@ def _visible_reviews(db, repos, scope):
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
+    # A fix can outlive the dashboard history window. Rank just its PR with the
+    # same force-push and scope rules as the dashboard, before applying any limits.
+    restrict = "AND r.github=? COLLATE NOCASE AND r.number=?" if pull else ""
+    only_current = "WHERE s.id=s.latest_id" if pull else ""
     # Rank against the observed commit before limiting history. A force push
     # can make an earlier verdict current again without another Codex call.
     rows = db.execute(
@@ -161,7 +195,7 @@ def _visible_reviews(db, repos, scope):
               FROM pr_reviews r {lifecycle_join} LEFT JOIN mapped m
               ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                   (m.repository=r.repository AND m.base=r.base))
-              WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
+              WHERE (m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)) {restrict}
             ), ranked AS (
               SELECT *, max(id) OVER pr AS newest_id,
                      max(id) FILTER (WHERE observed IS NULL OR revision=observed
@@ -176,16 +210,21 @@ def _visible_reviews(db, repos, scope):
             )
             SELECT r.*, s.mapped_repository, s.latest_id, s.pull_state, s.pull_observed_ns,
                    (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
-            FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
-        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
+            FROM selected s JOIN pr_reviews r ON s.id=r.id {only_current} ORDER BY s.id DESC""",
+        (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None, *(pull or ())),
     ).fetchall()
     return [_public(row) for row in rows], rows[0]["failures"] if rows else 0
 
 
-def review_snapshot(config, db):
+def review_history(config, db, *, pull=None):
     scope = read_state(db, ACCOUNT)
     repos = account_targets(scope) if scope else _repositories(config)
-    jobs, failures = _visible_reviews(db, repos, scope)
+    jobs, failures = _visible_reviews(db, repos, scope, pull=pull)
+    return repos, jobs, failures
+
+
+def review_snapshot(config, db):
+    repos, jobs, failures = review_history(config, db)
     return {
         "auto_reviews": auto_status(config, db),
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],
@@ -215,6 +254,7 @@ class PullRequests:
                 "pr_state": "TEXT",
                 "pr_observed_ns": "INTEGER",
                 "review_progress": "TEXT",
+                "metrics": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
                 "comment_url": "TEXT",
@@ -266,7 +306,7 @@ class PullRequests:
             if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
                 return {}, None
             state = info.get("state")
-            effective = self.record_state(github, number, state, observed_ns, **guards)
+            effective = await retry_write(self.record_state, github, number, state, observed_ns, **guards)
             if effective != "stale_open":
                 return info, effective
             if attempt:
@@ -402,16 +442,21 @@ class PullRequests:
                     candidates.setdefault(key, mapping)
             yield from sorted(candidates.items())
 
+    def _save_inventory_batch(self, batch, open_keys, since):
+        with self.db as db:
+            db.execute(BEGIN_IMMEDIATE)
+            if read_state(db, AUTO_SINCE) != since:
+                return False
+            current = self.current_mappings()
+            for key, mapping in batch:
+                if mapping in current:
+                    self._record_locked(*key, None, open_keys[key])
+            return True
+
     async def _apply_inventory(self, matches, open_keys, since):
         for batch in batched(matches, STATE_BATCH_SIZE):
-            with self.db as db:
-                db.execute(BEGIN_IMMEDIATE)
-                if read_state(db, AUTO_SINCE) != since:
-                    return
-                current = self.current_mappings()
-                for key, mapping in batch:
-                    if mapping in current:
-                        self._record_locked(*key, None, open_keys[key])
+            if not await retry_write(self._save_inventory_batch, batch, open_keys, since):
+                return
             # Let cancellation and heartbeats run only after releasing the write lock.
             await asyncio.sleep(0)
 
@@ -432,7 +477,9 @@ class PullRequests:
             raise ValueError("Unexpected PR identity")
         if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
             raise ValueError("Unexpected PR state")
-        self.record_state(github, number, info["state"], lookup_ns, since=since, mapping=mapping)
+        await retry_write(
+            self.record_state, github, number, info["state"], lookup_ns, since=since, mapping=mapping
+        )
 
     async def refresh_states(self, open_keys, since):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
@@ -517,16 +564,26 @@ class PullRequests:
         }
 
     def recorded(self, github, number, head):
-        return (
-            self.db.execute(
-                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-                "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
-                "AND (status!='interrupted' OR started IS NOT NULL))) "
-                "LIMIT 1",
-                (github, number, head, head),
-            ).fetchone()
-            is not None
-        )
+        if self.db.execute(
+            "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+            "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
+            "AND (status!='interrupted' OR started IS NOT NULL))) LIMIT 1",
+            (github, number, head, head),
+        ).fetchone():
+            return True
+        # Discovery can see a pushed fix before its worker records the receipt.
+        # Only suppress that exact unsigned head while strict Nightly is active.
+        if not head or not nightly_review_project():
+            return False
+        if not self.db.execute("PRAGMA table_info(review_fixes)").fetchone():
+            return False
+        own_fix = self.db.execute(
+            "SELECT 1 FROM review_fixes WHERE status IN ('publishing','pushed') AND json_valid(payload) "
+            "AND json_extract(payload,'$.commit_sha')=? AND json_extract(payload,'$.number')=? "
+            "AND json_extract(payload,'$.github')=? COLLATE NOCASE LIMIT 1",
+            (head, number, github),
+        ).fetchone()
+        return bool(own_fix) and self.signatures_required()
 
     def _reserve_existing(self, values, since, head):
         repository, github, base, number = values
@@ -557,8 +614,11 @@ class PullRequests:
         if not isinstance(repository, str) or type(number) is not int or not 1 <= number <= 999999999:
             raise ValueError("Choose a repository and a valid pull request number")
         now = time.time()
-        with self.db as db:
-            db.execute(BEGIN_IMMEDIATE)
+        # Discovery owns the entire inventory, reservations and scan receipt transaction.
+        nested = self.db.in_transaction
+        with nullcontext(self.db) if nested else self.db as db:
+            if not nested:
+                db.execute(BEGIN_IMMEDIATE)
             repo, limit = self.destination(repository)
             publish = bool(
                 auto_since is not None
@@ -624,6 +684,10 @@ class PullRequests:
             raise ValueError("Automatic reviews were disabled.")
         return limit
 
+    def signatures_required(self):
+        # A worker must honor both the startup policy and a newly tightened saved policy.
+        return self.config.repair.require_signed_commits or self._settings().repair.require_signed_commits
+
     def _review_config(self):
         # A running worker should honor a newly lowered ceiling without raising
         # the ceiling it started with. Higher budgets require a worker restart.
@@ -635,7 +699,13 @@ class PullRequests:
         limits["retry_review_citation"] = active.retry_review_citation and saved.retry_review_citation
         return self.config.model_copy(update={"repair": active.model_copy(update=limits)})
 
-    def _start(self, job, identity, revision):
+    def _start(self, job, identity, revision, desktop_viewer):
+        if (
+            desktop_viewer
+            and self.signatures_required()
+            and job.get("_signed_revision") != (revision.base, revision.head)
+        ):
+            raise ValueError("Signature policy changed. Request a new review.")
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
             limit = self._check_request(job)
@@ -653,9 +723,14 @@ class PullRequests:
             if not claimed:
                 raise ValueError("This review request is no longer active.")
 
-    async def _revision(self, job, args, env):
+    async def _revision(self, job, args, env, desktop_viewer):
         self._check_request(job)
-        fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
+        fields = (
+            "url,state,isDraft,baseRefName,baseRefOid,headRefOid,"
+            "changedFiles,additions,deletions,isCrossRepository"
+        )
+        if desktop_viewer:
+            fields += ",author,commits"
         info, effective = await self.observe_pull(
             job["github"],
             job["number"],
@@ -663,21 +738,17 @@ class PullRequests:
             since=job.get("auto_since"),
             review_id=int(job["id"][3:]),
         )
-        if (
-            info.get("state") != "OPEN"
-            or effective != "open"
-            or not info.get("baseRefName")
-            or (job["base"] and info["baseRefName"] != job["base"])
-            or type(info.get("changedFiles")) is not int
-            or info["changedFiles"] < 1
-            or any(type(info.get(k)) is not int or info[k] < 0 for k in ("additions", "deletions"))
-            or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
-        ):
-            raise ValueError("Expected an open PR targeting the configured base branch")
-        if job["auto_since"] is not None and info.get("isDraft") is not False:
-            raise _DraftPull("Automatic reviews require a PR ready for review.")
-        if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
-            raise ValueError("A new push superseded this revision.")
+        _check_revision(job, info, effective, desktop_viewer)
+        if desktop_viewer and self.signatures_required():
+            await require_signatures(
+                job["github"],
+                job["number"],
+                info,
+                desktop_viewer,
+                lambda argv: run(argv, env=env, timeout=30),
+            )
+            job["_signed_revision"] = (info["baseRefOid"], info["headRefOid"])
+            self._check_request(job)
         return Revision(
             info["baseRefOid"],
             info["headRefOid"],
@@ -687,12 +758,40 @@ class PullRequests:
             info["deletions"],
         )
 
-    async def _fetch_patch(self, job, args, env):
-        revision = await self._revision(job, args, env)
+    async def _fetch_patch(self, job, args, env, desktop_viewer):
+        revision = await self._revision(job, args, env, desktop_viewer)
         patch = await fetch_diff(job, args, env, revision, runner=run)
-        if await self._revision(job, args, env) != revision:
+        if await self._revision(job, args, env, desktop_viewer) != revision:
             raise ValueError("PR changed while fetching the diff. Request a new review.")
         return revision, patch
+
+    async def _review_runner(self, job, env):
+        # Bind the selected runner and viewer once. Recheck authorship on the exact
+        # fetched head before authorizing desktop access and between every batch.
+        runner = review_runner(
+            run,
+            f"{job['github']} PR #{job['number']} · {job['id']}",
+            ThreadLinks(self.store, job["id"]),
+        )
+        desktop_viewer = None
+        if isinstance(runner, NightlyReviews):
+            self._check_request(job)
+            viewer = github_account(
+                json.loads(await run(["gh", "api", "user", "--jq", "{login,id}"], env=env, timeout=30))
+            )
+            if not viewer:
+                raise ValueError("Could not verify the signed-in GitHub account for Nightly.")
+            desktop_viewer = viewer
+        return runner, desktop_viewer
+
+    async def _record_progress(self, identity, counts):
+        active = await write_row(
+            self.db,
+            "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
+            (json.dumps(counts), time.time(), identity),
+        )
+        if not active:
+            raise ValueError("This review request is no longer active.")
 
     async def execute(self, job):
         args = [str(job["number"]), "--repo", job["github"]]
@@ -700,24 +799,21 @@ class PullRequests:
         identity = int(job["id"][3:])
         error, status, reviews = None, "blocked", []
         started = False
+        metrics = ReviewMetrics()
+        began = time.monotonic()
         try:
-            revision, patch = await self._fetch_patch(job, args, env)
+            runner, desktop_viewer = await self._review_runner(job, env)
+            revision, patch = await self._fetch_patch(job, args, env, desktop_viewer)
             model = codex_model(self.config, self.store)
 
             def begin_review():
                 nonlocal started
-                self._start(job, identity, revision)
+                self._start(job, identity, revision, desktop_viewer)
                 started = True
 
             async def progress(counts, *, check_revision=False):
-                active = await write_row(
-                    self.db,
-                    "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
-                    (json.dumps(counts), time.time(), identity),
-                )
-                if not active:
-                    raise ValueError("This review request is no longer active.")
-                if check_revision and await self._revision(job, args, env) != revision:
+                await self._record_progress(identity, counts)
+                if check_revision and await self._revision(job, args, env, desktop_viewer) != revision:
                     raise ValueError("PR changed between review batches. Request a new review.")
 
             # Published reviews never include private workspace preferences or incident context.
@@ -727,16 +823,13 @@ class PullRequests:
                 model,
                 patch,
                 context,
-                runner=review_runner(
-                    run,
-                    f"{job['github']} PR #{job['number']} · {job['id']}",
-                    ThreadLinks(self.store, job["id"]),
-                ),
+                runner=runner,
                 before_start=begin_review,
                 allow_partial=True,
                 on_progress=progress,
+                metrics=metrics,
             )
-            if await self._revision(job, args, env) != revision:
+            if await self._revision(job, args, env, desktop_viewer) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
             reviews, status = results, review_status(results)
         except asyncio.CancelledError:
@@ -746,6 +839,8 @@ class PullRequests:
             raise
         except (ValueError, OSError, RuntimeError) as exc:
             status, error = self._failure(job, started, exc)
+            if isinstance(exc, TimeoutError):
+                metrics.note_stop("timeout")
         except (LookupError, TypeError, AttributeError, OverflowError, ExceptionGroup):
             # A malformed response from one reviewer must not cancel a concurrent scan
             # or trigger another paid run. Diagnostics may include private source.
@@ -753,10 +848,18 @@ class PullRequests:
         finally:
             await write_row(
                 self.db,
-                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
+                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,metrics=?,"
                 "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
                 "WHERE id=? AND status='reviewing'",
-                (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
+                (
+                    status,
+                    time.time(),
+                    json.dumps(reviews),
+                    error,
+                    metrics.record(status, job["created"], began, job["updated"], error=error),
+                    _delivery(job, status),
+                    identity,
+                ),
             )
 
     def _failure(self, job, started, exc):

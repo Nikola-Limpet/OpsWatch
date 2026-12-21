@@ -141,6 +141,56 @@ def test_private_key_blocks_and_clipped_fragments_are_scrubbed_before_truncation
     assert redact_text(f"{material}\n{end} after") == "[redacted] after"
 
 
+def test_secret_snapshot_is_local_to_each_operation_and_longer_values_win(monkeypatch):
+    from opswatch import redact
+
+    collect = redact._private_values
+    calls = 0
+
+    def snapshot():
+        nonlocal calls
+        calls += 1
+        return collect()
+
+    monkeypatch.setattr(redact, "_private_values", snapshot)
+    prefix = "example-first-part"
+    monkeypatch.setenv("ONE_TEST_SECRET", prefix)
+    for suffix in ("-first-private-ending", "-rotated-private-ending"):
+        long = prefix + suffix
+        monkeypatch.setenv("TWO_TEST_SECRET", long)
+        data = {"items": [{"x": f"{long} {prefix}"}] * 20}
+        assert sanitize(data) == {"items": [{"x": "[redacted] [redacted]"}] * 20}
+        assert redact.redact_diff(f"+{long}\n") == "+[redacted]\n"
+    assert calls == 4
+
+
+def test_sanitizing_batch_forgets_credentials_and_mutable_state_even_on_failure(monkeypatch):
+    from opswatch import redact
+
+    first = "synthetic-first-secret"
+    second = "synthetic-rotated-secret"
+    monkeypatch.setenv("TEST_SECRET", first)
+
+    def interrupt_batch():
+        with redact.sanitizing_batch():
+            assert sanitize(first) == "[redacted]"
+            assert sanitize(second) == second
+            assert sanitize(second, depth=7) == "[truncated]"
+            sample = {"detail": first}
+            sanitize(sample)["detail"] = "changed"
+            assert sanitize(sample) == {"detail": "[redacted]"}
+            raise RuntimeError("interrupted batch")
+
+    with pytest.raises(RuntimeError, match="interrupted batch"):
+        interrupt_batch()
+
+    monkeypatch.setenv("TEST_SECRET", second)
+    assert sanitize(second) == "[redacted]"
+    with redact.sanitizing_batch():
+        assert sanitize(second) == "[redacted]"
+        assert sanitize(first) == first
+
+
 def test_custom_config_names_and_individual_probe_headers_are_redacted(tmp_path, monkeypatch):
     from opswatch.config import load_config
 
@@ -158,3 +208,15 @@ def test_custom_config_names_and_individual_probe_headers_are_redacted(tmp_path,
     assert redact_text(f"failure example-header-value at {url}") == "failure [redacted] at [redacted]"
     monkeypatch.setenv(name, '{"X-Probe": "other-test-value"}')
     assert redact_text("other-test-value") == "[redacted]"
+
+
+@pytest.mark.parametrize("invalid", ['{"missing-brace": 1', '["demo-header-entry"]'])
+def test_invalid_header_configuration_remains_private_and_does_not_disable_other_masks(monkeypatch, invalid):
+    from opswatch import redact
+
+    monkeypatch.setattr(redact, "_HEADER_NAMES", {"PROBE_ONE", "PROBE_TWO"})
+    monkeypatch.setenv("PROBE_ONE", invalid)
+    monkeypatch.setenv("PROBE_TWO", '{"X-Probe": "other-probe-entry"}')
+    assert redact_text(f"configuration {invalid} and other-probe-entry") == (
+        "configuration [redacted] and [redacted]"
+    )

@@ -18,6 +18,7 @@ import {
   type ReviewSetup,
 } from './pull-request-review';
 import { RepositorySecurity } from './repository-security';
+import { ReviewOutcomes } from './review-outcomes';
 import {
   reviewDeliveryFailures,
   reviewWork,
@@ -30,6 +31,9 @@ const filters = [
   { value: 'all', label: 'All reviews' },
   { value: 'active', label: 'Active' },
   { value: 'attention', label: 'Needs attention' },
+  { value: 'limited', label: 'Limited coverage' },
+  { value: 'locks', label: 'Lockfiles omitted' },
+  { value: 'stopped', label: 'Stopped' },
   { value: 'passed', label: 'Passed' },
   { value: 'history', label: 'Earlier reviews' },
 ];
@@ -197,6 +201,7 @@ function PullRequests({
   const filtering =
     triage.category !== 'all' ||
     triage.severity !== 'all' ||
+    triage.rating !== 'all' ||
     !!triage.search.trim();
   const reviews = reviewWork(data);
   const { omitted, notice } = reviewDeliveryFailures(data);
@@ -211,6 +216,13 @@ function PullRequests({
           return active;
         case 'attention':
           return attention;
+        case 'limited':
+          return job.status === 'partial' ||
+            (job.status === 'changes_requested' && job.coverage_limited);
+        case 'locks':
+          return !!job.review_progress?.lock_files;
+        case 'stopped':
+          return job.status === 'blocked' || job.status === 'interrupted';
         case 'passed':
           return job.status === 'passed';
         case 'history':
@@ -257,6 +269,7 @@ function PullRequests({
           options={filters}
         />
       </div>
+      {data.local_outcomes ? <ReviewOutcomes /> : null}
       <ReviewForm
         data={data}
         fresh={fresh}
@@ -300,6 +313,19 @@ function PullRequests({
             ...categories.map((value) => ({ value, label: value })),
           ]}
         />
+        {data.local_outcomes ? (
+          <SelectMenu
+            aria-label="Finding rating"
+            value={triage.rating}
+            onValueChange={(rating) => setTriage({ ...triage, rating })}
+            options={[
+              { value: 'all', label: 'All ratings' },
+              { value: 'pending', label: 'Needs rating' },
+              { value: 'confirmed', label: 'Confirmed findings' },
+              { value: 'false_positive', label: 'False positives' },
+            ]}
+          />
+        ) : null}
         {filtering ? (
           <>
             <span className="muted text-xs" role="status">
@@ -309,6 +335,12 @@ function PullRequests({
             <Button variant="outline" onClick={() => setTriage(noFilters)}>
               Clear finding filters
             </Button>
+            {jobs.some(({ job }) => job.fix?.available) ? (
+              <p className="muted basis-full text-xs">
+                Copy fix brief includes only visible findings. Fix and push
+                checks the entire review, including hidden findings.
+              </p>
+            ) : null}
           </>
         ) : null}
       </div>

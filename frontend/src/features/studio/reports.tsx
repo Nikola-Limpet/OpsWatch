@@ -120,6 +120,7 @@ function ReportComposer({
               <FieldLabel htmlFor="report-period">Reporting period</FieldLabel>
               <SelectMenu
                 id="report-period"
+                aria-label="Reporting period"
                 value={period}
                 onValueChange={(value) => setPeriod(value as typeof period)}
                 options={[

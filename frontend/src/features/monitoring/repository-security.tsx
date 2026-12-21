@@ -31,16 +31,25 @@ const kinds = {
   dependency: 'Dependency',
   configuration: 'Configuration',
   workflow: 'Workflow',
+  asset: 'Image or font',
 };
 const kindCounts = {
   credential: ['possible credential', 'possible credentials'],
   dependency: ['dependency', 'dependencies'],
   configuration: ['configuration', 'configuration'],
   workflow: ['workflow', 'workflow'],
+  asset: ['asset', 'assets'],
 } as const;
 
 function findingKey(item: ScanFinding) {
-  return [item.kind, item.rule, item.path, item.line, item.package, item.installed]
+  return [
+    item.kind,
+    item.rule,
+    item.path,
+    item.line,
+    item.package,
+    item.installed,
+  ]
     .map((part) => part ?? '')
     .join('\n');
 }
@@ -211,6 +220,34 @@ function KindCounts({ scan }: { readonly scan: RepositoryScan }) {
   );
 }
 
+function DependencyInventory({ scan }: { readonly scan: RepositoryScan }) {
+  if (!scan.inventory?.length) return null;
+  return (
+    <Disclosure
+      label="Dependency coverage"
+      className="disclosure-panel dependency-coverage"
+    >
+      <ul>
+        {keyed(
+          scan.inventory,
+          (file) => `${file.path}\n${file.packages}`,
+        ).map(({ key, item: file }) => (
+          <li key={key}>
+            <code>{file.path}</code>
+            <span>
+              {file.packages} package{' '}
+              {file.packages === 1 ? 'entry' : 'entries'}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {scan.inventory.length < (scan.checked_manifests ?? 0) ? (
+        <p>Showing the first {scan.inventory.length} inputs.</p>
+      ) : null}
+    </Disclosure>
+  );
+}
+
 function Coverage({ scan }: { readonly scan: RepositoryScan }) {
   const files = scan.files ?? 0;
   const omitted = scan.omitted_files ?? 0;
@@ -234,6 +271,13 @@ function Coverage({ scan }: { readonly scan: RepositoryScan }) {
           {files - omitted} of {files} tracked entries submitted ·{' '}
           {scan.binary_files} binary · {scan.configs} configuration targets
         </p>
+        {scan.checked_assets ? (
+          <p className="muted">
+            {scan.checked_assets} image and font{' '}
+            {scan.checked_assets === 1 ? 'file' : 'files'} checked for header,
+            size and Git mode
+          </p>
+        ) : null}
         <p>
           {scan.packages} package entries · {scan.checked_manifests} of{' '}
           {scan.manifests} dependency inputs returned versions
@@ -274,30 +318,7 @@ function Coverage({ scan }: { readonly scan: RepositoryScan }) {
             there for file and package details.
           </p>
         ) : null}
-        {scan.inventory?.length ? (
-          <Disclosure
-            label="Dependency coverage"
-            className="disclosure-panel dependency-coverage"
-          >
-            <ul>
-              {keyed(
-                scan.inventory,
-                (file) => `${file.path}\n${file.packages}`,
-              ).map(({ key, item: file }) => (
-                <li key={key}>
-                  <code>{file.path}</code>
-                  <span>
-                    {file.packages} package{' '}
-                    {file.packages === 1 ? 'entry' : 'entries'}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            {scan.inventory.length < (scan.checked_manifests ?? 0) ? (
-              <p>Showing the first {scan.inventory.length} inputs.</p>
-            ) : null}
-          </Disclosure>
-        ) : null}
+        <DependencyInventory scan={scan} />
       </div>
       <Findings scan={scan} />
     </>
@@ -337,6 +358,56 @@ function scanNotice({
   if (active)
     return { text: `Wait for ${active.id} to finish before scanning again.` };
   return null;
+}
+
+function AdvisoryNotice({
+  worker,
+  online,
+}: {
+  readonly worker: Snapshot['review_worker'];
+  readonly online: boolean;
+}) {
+  const info = worker?.advisories;
+  if (!online || worker?.status !== 'running') {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs callout warning">
+        Dependency advisory freshness is unknown until the review worker
+        reconnects.
+      </p>
+    );
+  }
+  if (!info) {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs callout warning">
+        The worker hasn’t reported the age of its dependency advisories.
+      </p>
+    );
+  }
+  const seconds =
+    typeof info.updated_at === 'number'
+      ? Date.now() / 1000 - info.updated_at
+      : Number.NaN;
+  if (
+    info.status === 'current' &&
+    info.updated_at &&
+    seconds >= -300 &&
+    seconds <= 48 * 3600
+  ) {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs muted">
+        Dependency advisories updated {age(info.updated_at)}.
+      </p>
+    );
+  }
+  return (
+    <p id="scan-advisories" className="basis-full text-xs callout warning">
+      {info.status === 'stale' || info.status === 'current'
+        ? 'Dependency advisories are out of date or the worker clock is incorrect.'
+        : 'Dependency advisories are unavailable.'}{' '}
+      Dependency coverage will be incomplete. Run <code>opswatch scan-db</code>{' '}
+      on the review worker to refresh them.
+    </p>
+  );
 }
 
 export function RepositorySecurity({
@@ -412,6 +483,10 @@ export function RepositorySecurity({
   const notice = scanNotice({ data, online, fresh, selected, active });
   const blocked =
     !fresh || !selected || !!active || data.repository_scans === undefined;
+  const showAdvisories =
+    !awaitingSnapshot(data) &&
+    data.repository_scans !== undefined &&
+    repositories.length > 0;
   return (
     <section
       className="panel agent-workspace"
@@ -460,12 +535,19 @@ export function RepositorySecurity({
         />
         <Button
           disabled={blocked || pending}
-          aria-describedby={blocked ? 'scan-notice' : undefined}
+          aria-describedby={
+            [blocked && 'scan-notice', showAdvisories && 'scan-advisories']
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
           onClick={() => queue.mutate(selected)}
         >
           <ShieldCheck data-icon="inline-start" aria-hidden="true" />
           {pending ? 'Queuing…' : 'Scan repository'}
         </Button>
+        {showAdvisories ? (
+          <AdvisoryNotice online={online} worker={data.review_worker} />
+        ) : null}
         {!repositories.length && !awaitingSnapshot(data) ? (
           <RepositorySetup id="scan-notice" />
         ) : notice ? (
@@ -499,7 +581,10 @@ export function RepositorySecurity({
                   <>
                     {' '}
                     ·{' '}
-                    <CopyableCode text={scan.head_sha} label="Copy scanned commit SHA">
+                    <CopyableCode
+                      text={scan.head_sha}
+                      label="Copy scanned commit SHA"
+                    >
                       <code>{scan.head_sha.slice(0, 12)}</code>
                     </CopyableCode>
                   </>

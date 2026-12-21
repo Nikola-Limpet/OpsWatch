@@ -1,4 +1,5 @@
 import { AppLink } from '@/components/app-link';
+import { Textarea } from '@/components/ui/textarea';
 import { useState } from 'react';
 import { AlertTriangle, Copy, Search, Star, X } from 'lucide-react';
 import { useSnapshot } from '../../api';
@@ -173,7 +174,14 @@ function Inspector({
           </button>
         )}
       </div>
-      <pre>{sql(q)}</pre>
+      <Textarea
+        aria-label="SQL text"
+        value={sql(q)}
+        readOnly
+        spellCheck={false}
+        wrap="off"
+        className="mt-3 max-h-60 overflow-auto font-mono text-xs leading-relaxed"
+      />
       {q.evidence.sample_status === 'no_recent_sample' && (
         <p>No recent sample. Current speed is unverified.</p>
       )}
@@ -463,7 +471,8 @@ export function QueriesPage() {
                     reset();
                   }}
                 >
-                  View {groups.Stale.length} stale queries →
+                  View {groups.Stale.length} stale{' '}
+                  {groups.Stale.length === 1 ? 'query' : 'queries'} →
                 </button>
               </Empty>
             ) : (
@@ -484,7 +493,9 @@ export function QueriesPage() {
               <table>
                 <thead>
                   <tr>
-                    <th aria-label="Tracking" />
+                    <th scope="col">
+                      <span className="sr-only">Tracking</span>
+                    </th>
                     <th>SQL pattern</th>
                     {heading('Avg time')}
                     {heading('Calls')}

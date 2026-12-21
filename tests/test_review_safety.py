@@ -3,7 +3,7 @@
 import pytest
 
 from opswatch.redact import redact_text
-from opswatch.review_safety import MAX_PATCH_BYTES, prepare_review, safe_report_text
+from opswatch.review_safety import MAX_PATCH_BYTES, NoVisibleChanges, prepare_review, safe_report_text
 
 SECRET = "sensitive-sample-not-for-inference"
 
@@ -16,6 +16,43 @@ def patch(name, change, *, old=None):
 
 
 VISIBLE = patch("logic.py", "+def total(price, n):\n+    return price + n")
+
+
+def test_exclusions_separate_binary_and_locally_filtered_files_without_disclosing_names():
+    binary = "diff --git a/asset.bin b/asset.bin\nBinary files a/asset.bin and b/asset.bin differ\n"
+    raw = VISIBLE + patch(".env", "+hidden()") + binary
+    output = prepare_review(raw, allow_partial=True)
+    counts = output.progress(1)
+    assert counts["binary_files"] == counts["filtered_files"] == 1
+    assert counts["omitted_files"] == 2
+    assert output.batches == (VISIBLE,)
+    assert "asset.bin" not in str(counts)
+    assert ".env" not in str(counts)
+    with pytest.raises(ValueError, match="safe complete review"):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_each_patch_uses_one_fresh_set_of_private_values(monkeypatch):
+    from opswatch import redact
+
+    collect = redact._private_values
+    captured = 0
+
+    def snapshot():
+        nonlocal captured
+        captured += 1
+        return collect()
+
+    monkeypatch.setattr(redact, "_private_values", snapshot)
+    for value in ("demo-synthetic-value-first", "another-synthetic-value"):
+        monkeypatch.setenv("EXAMPLE_TEST_SECRET", value)
+        raw = "".join(patch(f"part_{i}.py", f'+name = "{value}"\n+safe()') for i in range(60))
+        result = prepare_review(raw, allow_partial=True)
+        assert result.files == 60
+        assert result.masked_lines == 60
+        assert value not in str(result)
+        assert result.batches[0].count("+safe()") == 60
+    assert captured == 2
 
 
 @pytest.mark.parametrize("allow_partial", [True, False])
@@ -150,6 +187,59 @@ def test_small_safe_diff_retains_order_and_full_coverage():
         result = prepare_review(raw, allow_partial=partial)
         assert result.batches[0] == raw
         assert not result.limited
+
+
+def test_three_batches_compact_only_at_complete_hunk_boundaries_after_filtering(monkeypatch):
+    from opswatch.review_safety import visible_lines
+
+    monkeypatch.setenv("OPSWATCH_HIDDEN_SECRET", SECRET)
+    first = patch("before.py", "+" + "a" * 84000)
+    last = patch("after.py", "+" + "b" * 84000)
+    header = "diff --git a/middle.py b/middle.py\nindex abc..def 100644\n--- a/middle.py\n+++ b/middle.py\n"
+    one = "@@ -10 +11 @@\n-old()\n+" + "ខ" * 13000 + "\n"
+    two = "@@ -88 +94,2 @@\n-earlier()\n+" + "c" * 39000 + f'\n+log("{SECRET}")\n'
+    raw = first + header + one + two + last
+    report = prepare_review(raw, allow_partial=True)
+    assert report.files == 3
+    assert report.masked_lines == 1
+    assert report.omitted_files == 0
+    assert not report.elided
+    assert report.limited
+    assert report.batches == (
+        first + header + one,
+        header + two.replace(f'log("{SECRET}")', "[line omitted]") + last,
+    )
+    assert all(len(batch.encode()) <= MAX_PATCH_BYTES for batch in report.batches)
+    a, b = map(visible_lines, report.batches)
+    assert a["middle.py", 10] == {"LEFT"}
+    assert a["middle.py", 11] == {"RIGHT"}
+    assert b["middle.py", 88] == {"LEFT"}
+    assert b["middle.py", 94] == {"RIGHT"}
+    assert a.keys().isdisjoint(b)
+    assert ("middle.py", 95) not in b
+    with pytest.raises(ValueError, match="single-review limit"):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize("case", ["header", "metadata", "unicode", "one-hunk"])
+def test_no_extra_split_if_repeated_headers_exceed_budget_or_change_file_metadata(case):
+    from opswatch.review_batches import pack_files
+
+    header = "diff --git a/item.py b/item.py\n--- a/item.py\n+++ b/item.py\n"
+    hunk = "@@ -1 +1 @@\n-x\n+" + "x" * 34000 + "\n"
+    tail = "@@ -8 +8 @@\n-y\n+" + "y" * 34000 + "\n"
+    first = patch("before.py", "+" + "a" * 90000)
+    last = patch("after.py", "+" + "b" * 90000)
+    if case == "header":
+        header += "index " + "0" * 7400 + "\n"
+    elif case == "metadata":
+        header = header.replace("---", "old mode 100644\nnew mode 100755\n---")
+    elif case == "unicode":
+        hunk = hunk.replace("x" * 34000, "é" * 22000)
+    else:
+        tail = "+end" + "d" * 34000 + "\n"
+    files = (first, header + hunk + tail, last)
+    assert tuple(pack_files(files)) == files
 
 
 @pytest.mark.parametrize(
@@ -464,3 +554,241 @@ def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_chan
     assert result.batches == (sources,)
     config = patch("build/config.js", "+configure()")
     assert prepare_review(config, allow_partial=True).batches == (config,)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("auth.ts", "function verify(token: string) {"),
+        ("auth.tsx", "export interface Auth { token: string; }"),
+        ("auth.ts", "export type Auth = { token: AuthToken; secret: string };"),
+        ("auth.ts", "export const verify = (token: string) => {"),
+        ("auth.ts", "readonly token: string | null;"),
+        ("auth.ts", "token?: string;"),
+        ("auth.ts", "token: AuthToken,"),
+        ("auth.js", 'const token = request.headers.get("Authorization");'),
+        ("auth.js", "let token = req.headers['x-api-key'];"),
+        ("auth.js", "const token = req.headers.authorization;"),
+        ("auth.py", "def verify(token: AuthToken) -> bool:"),
+        ("auth.py", "def verify(token: AuthToken,\n+           user: User) -> bool:"),
+        ("auth.py", "async def verify(token: auth.AuthToken, user: User) -> Result:"),
+        ("auth.py", "def verify(\n+    token: Optional[AuthToken],\n+) -> bool:"),
+    ],
+)
+def test_nonliteral_auth_code_remains_visible(name, code):
+    raw = patch(name, "+" + code)
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("api.ts", "export function authorize(token: Record<string, string>): Promise<Auth | null> {"),
+        ("api.tsx", "readonly credentials: Record<string, Auth | null> | undefined;"),
+        ("api.py", "def verify(token: str, user: User = None) -> Response:"),
+        ("api.py", "if event.pushed or target.ingest_secret_env:"),
+        ("api.py", "token = request.token if allowed else defaults.token"),
+        ("api.py", 'if item["kind"] == "credential":'),
+    ],
+)
+def test_structural_references_keep_independent_privacy_checks(name, code, monkeypatch):
+    raw = patch(name, f"+{code}\n+    keep()")
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+    monkeypatch.setenv("APP_PRIVATE_KEY", code)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    assert code not in str(prepare_review(raw + VISIBLE, allow_partial=True))
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("api.py", 'credentials = {k: values[k] for k in ("CODEX_HOME", "sensitive-input") if k in values}'),
+        ("api.py", 'bridge_token = token if token is not None else secret("sensitive-input")'),
+        ("api.py", 'AUTH = {"Authorization": "sensitive-input"}'),
+        ("api.py", 'token = re.compile(r"[+#]sensitive-input", re.I)'),
+        ("api.py", 'env = configure(Account(token_env="sensitive-input"))'),
+        ("api.py", '"headers": {"token": "sensitive-input"},'),
+        ("api.py", 'response.headers["authorization"] = prefix + "sensitive-input"'),
+        ("api.py", 'assert "password=sensitive-input" in message'),
+        ("api.tsx", "credential: ['sensitive-input', 'credentials'],"),
+        ("api.tsx", "by_kind: { credential: 7, dependency: 4 },"),
+        ("api.js", "csrf = get.value('sensitive-input');"),
+    ],
+)
+@pytest.mark.parametrize("side", ["+", "-", " "])
+def test_closed_expression_is_entirely_hidden_while_neighbors_survive(name, code, side):
+    raw = patch(name, f"{side}{code}\n+keep()")
+    result = prepare_review(raw, allow_partial=True)
+    assert result.batches == (raw.replace(code, "[line omitted]"),)
+    assert "sensitive-input" not in str(result)
+    assert result.masked_lines == 1
+    assert result.limited
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("api.py", 'credentials = {key: value for key, value in (\n+    ("user", "sensitive-input"),\n+)}'),
+        ("api.py", 'token = re.compile(\n+    "sensitive-input"\n+)'),
+        ("api.py", 'secret = load("ignored") # password = (\n+    "sensitive-input"\n+)'),
+        ("api.py", 'key = get(token=\n+   "sensitive-input"\n+)'),
+        ("api.py", 'token = """\n+sensitive-input\n+"""'),
+        ("api.py", 'headers = {"token": "prefix"\n+           "sensitive-input"}'),
+        ("api.py", 'token = load("sensitive-input"))'),
+        ("api.py", 'token = load(); record("sensitive-input")'),
+        ("api.py", 'token = load()  # log("sensitive-input")'),
+        ("api.tsx", 'credential: [\n+    "sensitive-input",\n+],'),
+        ("api.tsx", 'by_kind: { credential: \n+    "sensitive-input" },'),
+        ("api.tsx", 'csrf = read.value(\n+    "sensitive-input"\n+);'),
+        ("api.yml", "credentials: first\n+   sensitive-input"),
+    ],
+)
+def test_continuations_never_expose_fragments_or_suggest_complete_coverage(name, code):
+    raw = patch(name, f"+{code}\n+keep()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_git_truncated_function_context_is_distinct_from_source_code():
+    signature = "def serve(token: str, credentials: Auth, location=None) ->"
+    raw = patch("api.py", "+keep()").replace("@@\n", f"@@ {signature}\n")
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+    for bad in (patch("api.py", f"+{signature}"), raw.replace("None", '"sensitive-input"')):
+        with pytest.raises(ValueError):
+            prepare_review(bad, allow_partial=False)
+        assert "sensitive-input" not in str(prepare_review(bad + VISIBLE, allow_partial=True))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        '-    token = "prefix"\n+    placeholder = 1\n     # more below\n     r"sensitive-input"',
+        '     token = "prefix"\n-    other()\n+\n+    f"sensitive-input"',
+        '+    token = "prefix"\n-    unrelated()\n+    + "sensitive-input"',
+    ],
+)
+def test_implicit_python_continuation_is_checked_on_each_side(change):
+    raw = patch("api.py", change + "\n+keep()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize(
+    "name,expression,tail",
+    [
+        ("auth.py", 'token=("partial")', '+ "private-tail",'),
+        ("auth.py", 'token=str("partial")', '+ "private-tail",'),
+        ("auth.py", 'tokens=["partial"]', '+ ["private-tail"],'),
+        ("auth.py", 'return (token := "partial")', '+ "private-tail"'),
+        ("auth.ts", 'tokens: ["partial"]', '.concat("private-tail"),'),
+        ("auth.js", 'tokens: ["partial"]', '+ "private-tail",'),
+    ],
+)
+def test_masking_an_expression_with_an_operator_continuation_withholds_the_whole_file(name, expression, tail):
+    raw = patch(name, f"+    {expression}\n+        {tail}\n+keep()")
+    with pytest.raises(NoVisibleChanges):
+        prepare_review(raw, allow_partial=True)
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("auth.py", '-token=load()\n+keep()\n # note\n \n     % "private-tail"'),
+        ("auth.py", '+token=load()\n-unrelated()\n+    | {"value": "private-tail"}'),
+        ("auth.py", ' tokens=["partial"]\n-  ["private-tail"]\n+keep()'),
+        ("auth.tsx", '+tokens: ["partial"]\n+// note\n+  ?.concat("private-tail")'),
+        ("auth.mjs", '-tokens: ["partial"]\n+unrelated()\n /* comment */\n   ("private-tail")'),
+        ("auth.js", '+tokens: ["partial"]\n+/* comment\n+end */\n+ .concat("private-tail")'),
+        ("auth.ts", '+tokens: ["partial"]\n+  ? "private-tail" : null'),
+        ("auth.py", '+token=str("partial")\n+   if ready else "private-tail"'),
+        ("auth.py", '+token=str("partial")\n+   "private-tail"'),
+        ("auth.tsx", '+tokens: ["partial"]\n+  | ["private-tail"]'),
+        ("auth.py", '+token=load()\n+    // len("private-tail")'),
+    ],
+)
+def test_continuation_guards_survive_comments_and_edits_on_the_other_side(name, change):
+    raw = patch(name, change + "\n+safe()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize("new,old", [("app.py", "app.txt"), ("app.js", "app.py")])
+def test_renamed_source_cannot_use_an_unrecognized_side_to_clear_a_pending_value(new, old):
+    raw = patch(new, '+token = "partial"\n+  # note\n+  + "private-tail"\n+safe()', old=old)
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("auth.py", '+    token=load(),\n+    ["visible"],'),
+        ("auth.ts", '+    tokens: ["partial"],\n+    [name]: "visible",'),
+        ("auth.ts", '+const token = vault.get("partial");\n+["visible"].map(check);'),
+    ],
+)
+def test_closed_items_preserve_independent_sibling_expressions(name, change):
+    result = prepare_review(patch(name, change), allow_partial=True)
+    assert result.masked_lines == 1
+    assert "visible" in result.batches[0]
+    assert "partial" not in result.batches[0]
+
+
+@pytest.mark.parametrize("key", ["Authorization", "X-Api-Key", "Cookie", "access_token"])
+def test_subscript_writes_are_screened_in_source_and_reports(key):
+    value = f'headers["{key}"] = "{SECRET}"'
+    assert SECRET not in redact_text(value)
+    assert SECRET not in safe_report_text(value, 500)
+    assert SECRET not in str(prepare_review(patch("net.ts", f"+{value};\n+send()"), allow_partial=True))
+
+
+def test_generic_types_and_control_flow_never_bypass_independent_provider_detection():
+    code = "function canAccess(token: Record<string, " + "ghp_" + SECRET + ">): Promise<Auth | null> {"
+    result = prepare_review(patch("helpers.ts", f"+{code}\n+    keep()") + VISIBLE, allow_partial=True)
+    assert result.flagged_files == 1
+    assert SECRET not in str(result)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("auth.ts", 'function verify(token: string = "sensitive-input") {'),
+        ("auth.ts", 'export interface Auth { token: "sensitive-input"; }'),
+        ("auth.ts", "token: string; // sensitive-input"),
+        ("auth.ts", 'token?: "sensitive-input";'),
+        ("auth.js", 'const token = req.headers.get("Authorization") || "sensitive-input";'),
+        ("auth.py", 'token: AuthToken = "sensitive-input",'),
+        ("auth.py", "token: AuthToken, # sensitive-input"),
+        ("auth.ts", "function verify(token: PrivateValue) {"),
+        ("auth.py", "def verify(token: PrivateValue) -> bool:"),
+    ],
+)
+def test_auth_reference_cannot_exempt_defaults_comments_or_configured_values(name, code, monkeypatch):
+    monkeypatch.setenv("SERVICE_SECRET", "PrivateValue")
+    raw = patch(name, "+" + code)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    visible = prepare_review(raw + VISIBLE, allow_partial=True)
+    assert visible.limited
+    assert "PrivateValue" not in str(visible)
+    assert "sensitive-input" not in str(visible)
+
+
+@pytest.mark.parametrize("name", ["package-lock.json", "dist/app.min.js"])
+@pytest.mark.parametrize(
+    "value, flagged",
+    [
+        ("eyJexample.example.example", 1),
+        ("postgres://user:example@db.invalid/app", 1),
+        ("mysql://localhost/db?password=example", 1),
+        ("redis://db.invalid", 0),
+    ],
+)
+def test_excluded_additions_count_strong_indicators(name, value, flagged):
+    reviewed = prepare_review(patch(name, "+" + value) + VISIBLE, allow_partial=True)
+    assert reviewed.flagged_files == flagged
+    assert reviewed.batches == (VISIBLE,)

@@ -191,10 +191,6 @@
 .db-detail p + .db-between {
   margin-top: 18px;
 }
-.db-detail pre {
-  max-height: 240px;
-  overflow: auto;
-}
 .db-detail button {
   color: var(--link);
   padding: 4px;

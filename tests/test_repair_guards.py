@@ -820,6 +820,42 @@ def saved_pr(worker, monkeypatch):
     return job["id"], response, calls
 
 
+async def test_merged_receipt_and_deployment_tracking_survive_brief_locks(
+    worker, saved_pr, transient_writer, monkeypatch
+):
+    ref, response, calls = saved_pr
+    response.update(
+        state="MERGED",
+        mergedAt="2026-12-20T10:00:00Z",
+        mergeCommit={"oid": "d" * 40},
+        headRefOid="c" * 40,
+    )
+    save = worker._save_pr_status
+
+    def save_then_lock(*args):
+        saved = save(*args)
+        assert saved
+        transient_writer(worker.store)
+        return saved
+
+    monkeypatch.setattr(worker, "_save_pr_status", save_then_lock)
+    transient_writer(worker.store)
+    async with asyncio.timeout(5):
+        await worker.reconcile_pr()
+    job = worker.jobs.get(ref)
+    assert len(calls) == 1
+    assert job["status"] == "merged"
+    assert job["merged_at"] > 0
+    assert job["merge_commit_sha"] == "d" * 40
+    assert job["merged_head_sha"] == "c" * 40
+    assert (
+        worker.store.db.execute(
+            "SELECT count(*) FROM repair_verifications WHERE repair_id=?", (ref,)
+        ).fetchone()[0]
+        == 1
+    )
+
+
 @pytest.mark.parametrize("merged", [False, True])
 async def test_reconcile_pr_keeps_dedup_and_tracks_reopening(worker, saved_pr, merged):
     ref, response, calls = saved_pr

@@ -39,7 +39,14 @@ async def studio_relay(tmp_path):
     app = application(relay, "bridge-test", "csrf-test")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
         bridge = CloudBridge(
-            config, store, url=ORIGIN, token="bridge-test", bypass_token="", client=http, publish_icons=False
+            config,
+            store,
+            url=ORIGIN,
+            token="bridge-test",
+            bypass_token="",
+            client=http,
+            publish_icons=False,
+            anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
         )
         assert await bridge.sync_once()
         yield http, bridge, StudioWorker(config)

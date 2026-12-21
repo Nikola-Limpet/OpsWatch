@@ -66,7 +66,7 @@ recovery requires enough consecutive qualifying intervals below or at the thresh
 ## Review code on this machine
 
 The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
-handles open PRs independently. Each batch runs two Codex processes concurrently in separate
+handles open PRs independently. By default, each batch runs two Codex processes in separate
 temporary directories. One checks behavior and the other checks defensive controls, code
 quality and test coverage.
 Set `repair.model` to the Codex model you want for reviews and repairs. If you omit it,
@@ -79,6 +79,9 @@ The workers check for a saved Codex login or a configured `CODEX_API_KEY` before
 Only Codex receives that key. Repository setup, configured checks, Git and GitHub CLI
 commands use separate environments. A local check cannot verify a key or model entitlement
 with the provider. The first inference does that.
+With [Nightly routing](../README.md#open-a-thread-in-t3-code-nightly), the worker checks the
+desktop CLI and review project before reserving a daily slot. It refuses fork PRs.
+Desktop turns have full access. Use only repositories and changes you trust.
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
 
@@ -90,7 +93,8 @@ decorators such as `@pytest.mark.parametrize` visible. A sensitive argument stil
 the entire line. The worker omits credential files, files with ambiguous multiline values,
 private keys, binary data or unreadable text. It also excludes cloud credential files such
 as `.aws/credentials`, `.docker/config.json` and `.kube/config`. An added line matching
-a recognized provider token or private key marker raises a warning with only the number
+a recognized provider token, private key marker, JWT or database URL containing
+credentials raises a warning with only the number
 of affected files. Ordinary masking and removal of old credentials do not by themselves
 raise this warning. Inspect the flagged additions privately. The filter cannot recognize
 every possible secret. Keep credentials out of source control.
@@ -149,15 +153,19 @@ changes or advisory updates.
 
 The dashboard accepts only a repository ID already in review scope. GitHub credentials
 are used for a shallow fetch into a private, temporary bare repository. The worker reads
-regular files directly from Git objects. A local CLI scan uses the supplied checkout's
-committed HEAD and prints its report without queuing or saving a job. Neither path
-executes checkout filters, setup scripts or package installation commands. Working-tree
-changes, untracked files and past commits are outside this check.
+regular files directly from Git objects. Local scans use the supplied checkout's HEAD
+by default and print a report without queuing or saving a job. To check a PR's dependency
+versions, use **Copy scan command** beside an omitted lockfile or run
+`opswatch scan-repo /path/to/clone --commit FULL_SHA --json`. Check `head_sha` against
+the PR revision. The local clone must contain that exact commit. Short IDs, branch names,
+tags and combining `--commit` with `--repo` are rejected. No checkout, package installation
+or fetch is needed for the local scan. Both modes check one committed tree, excluding
+untracked files, working-tree edits and other commits.
 
 | Check | How to read it |
 | --- | --- |
 | Possible credentials | Trivy rules and a separate local check for provider tokens and private key headers. Review the indicated location privately. Test fixtures can match. Rotate any confirmed exposed credentials. |
-| Workflows | Checks workflow and composite-action YAML for mutable external actions, missing token permissions, `write-all`, privileged PR triggers and event data interpolated into shell steps. Review the flagged context before changing permissions. Unsupported workflows are reported as incomplete. |
+| Workflows | Checks workflow and composite-action YAML for mutable external and Docker actions, missing token permissions, broad write grants, privileged PR and `workflow_run` triggers and event data interpolated into shell steps. Review the flagged context before changing permissions. Unsupported workflows are reported as incomplete. |
 | Infrastructure | Trivy's embedded checks assess recognized configuration files such as Dockerfiles and Kubernetes manifests. Zero targets means no configuration files were reported. |
 | Dependencies | Trivy checks resolved versions in recognized nested lockfiles and manifests against its local database. Development dependencies are requested where supported. Counts are package entries, including recorded transitive versions, and can repeat across inputs. |
 
@@ -174,13 +182,22 @@ The scanner runs offline in a Bubblewrap namespace with read-only inputs and a p
 temporary home. It disables project Trivy configuration, ignore files, telemetry and
 automatic updates. Use `opswatch scan-db` to request the public advisory database or
 `opswatch scan-repo . --refresh-db` to refresh missing or stale data before a scan.
+For [daily refreshes](../README.md#repository-security), the optional systemd user timer
+runs only `opswatch scan-db`. It catches up after downtime and adds up to 30 minutes
+of jitter. Disable it with `systemctl --user disable --now opswatch-scan-db.timer`.
 Once a dashboard scan is queued, `opswatch health` also reports missing or stale data. OpsWatch
 stores the data under `$XDG_CACHE_HOME/opswatch/trivy` or `~/.cache/opswatch/trivy`.
 Missing data or a database over 48 hours old produces partial coverage. Missing scanner
 tools, invalid results and timeouts produce a failed scan. Git LFS pointers, symlinks,
 submodules, unsupported paths, files over 16 MiB and entries beyond 50,000 files or
 512 MiB are counted as omissions. Very large Git trees and reports can fail the scan.
-Binary files are submitted but text checks have limited coverage on binaries.
+The worker also compares image and font headers with file extensions, checks minimum
+header sizes and flags Git execute permissions. This covers PNG, JPEG, GIF, WebP, BMP,
+ICO, WOFF, WOFF2, TTF, OTF and TTC. The worker checks the end markers of PNG and JPEG
+files and the declared lengths of WebP and WOFF files. A size limit still allows a
+check of Git execute permissions. Filter by **Image or font** to inspect a mismatch locally. The worker reads
+committed bytes without rendering them. These checks cannot establish that a binary
+is safe to open, and text checks have limited coverage on binaries.
 
 The dashboard shows the latest 20 visible jobs plus active work and the most recent
 retained result per repository. Local storage keeps 100 recent jobs, active work and
@@ -204,8 +221,9 @@ Read results in **Agent reviews** or run `opswatch reviews`.
    available under **Unrated** and **Uncategorized**.
 2. Read the problem, proposed fix and regression check. New findings must cite a changed
    line visible in that batch or file-level metadata. Exact duplicates share the highest
-   severity and retain a security label if either reviewer assigned it. Differently worded
-   reports may still describe the same issue.
+   severity and retain a security label if either reviewer assigned it. Reports from
+   different reviewers at one line in the same category share a row. You can still filter,
+   read and rate each distinct explanation. Masked reports stay separate.
 3. On a current review with requested changes, **Copy fix brief** copies the reviewed
    commit and only the findings shown. Check the repository, revision and findings
    before handing the brief to a coding agent. Nothing is sent automatically.
@@ -223,7 +241,9 @@ removes temporary objects before review. It never checks out or runs PR code. Di
 32 MiB or with unverifiable coverage stop before either agent starts.
 
 Both agents review every eligible batch in order. Each batch contains up to 128 KiB of
-diff text. The worker keeps files and hunks together where possible, preserving source
+diff text. If three batches fit into two by separating complete hunks of an ordinary
+file, the worker does that before applying the request limit. It counts the repeated
+file header against the size limit. Otherwise it keeps files together where possible, preserving source
 line numbers and marking fragments of very long lines with UTF-8 byte offsets. Each
 reviewer receives its own last four filtered summaries as context. **Agent reviews**
 shows completed batches, changed files, excluded files and masked lines.
@@ -276,6 +296,30 @@ repairs. The repair worker runs one job at a time and takes incident repairs fir
 `opswatch repairs` to list fixes and `opswatch cancel-repair FX-0001` to stop one before it
 is pushed.
 
+### Require signed PR inputs
+
+For repositories with multiple writers, set `require_signed_commits: true` under
+`repair` in your local YAML. The default is `false`. Run `opswatch doctor` to
+check the configured policy. Restart the workers when idle after changing it.
+An active worker also honors a newly tightened policy at its next authorization check.
+
+Nightly PR reviews and **Fix and push to PR** additionally require
+[GitHub signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification)
+for every commit. OpsWatch compares the account ID and login, repository, PR, base,
+head and complete list of commit IDs using [GitHub signature metadata](https://docs.github.com/en/graphql/reference/git).
+Missing or invalid signatures, GitHub-signed web commits and signatures from other
+accounts block the operation. A verification record can outlive a revoked key. Review trusted inputs
+carefully even with the option enabled.
+
+OpsWatch never requests a private signing key. A locally generated fix commit is
+unsigned. Strict Nightly skips the automatic follow-up on that exact commit and
+shows the reason on the pushed fix. Request a read-only Codex review or sign the
+fix locally and push the signed revision. Further PR fixes require every commit
+to pass the signature check. A repository that requires
+signed pushes may reject the generated commit. The worker leaves its worktree for
+local review and signing. The policy does not change incident repairs on a configured
+base branch or read-only Codex PR reviews.
+
 ### Choose automatic review coverage
 
 Discovery starts disabled. Run the command for the coverage you want on the worker machine.
@@ -309,8 +353,12 @@ the reviewers start, including requests that later fail. Each batch uses two Cod
 The default `repair.max_batches_per_review` is 16. Larger requests stop before inference
 with an estimate of the calls needed. The worker allows 30 minutes across the review
 batches (`repair.review_timeout_seconds`). One invalid line citation can trigger one extra
-call for that reviewer after a revision check. Set `repair.retry_review_citation: false` to
-disable it. The default ceiling is 33 calls per PR. Lower saved limits apply to new work
+call for that reviewer after a revision check. The retry includes the screened issue text
+and checklist, excluding the rejected locations and summary. If filtering would change
+any issue field, the worker skips the retry. A correction can change locations only.
+Changing a finding or security check blocks the review and prevents publication.
+Set `repair.retry_review_citation: false` to disable the extra call.
+The default ceiling is 33 calls per PR. Lower saved limits apply to new work
 immediately. Restart the worker after raising a limit. Additional eligible
 PRs wait for a slot and are reconsidered on later scans. Check the worker, backlog and scan
 warnings in **Agent reviews** or run `opswatch auto-reviews status` for the latest scan.
@@ -333,10 +381,12 @@ OpsWatch calculates the score from the recorded findings. The reviewers do not c
 | 4 | Only low severity findings, or a partial review with no findings |
 | 3 | At least one medium or unrated finding |
 | 2 | One high severity finding |
-| 1 | Several high severity findings, a high severity security finding, or possible credentials |
+| 1 | Several distinct high severity reports, a high severity security finding, or possible credentials |
 
-When both reviewers report the same category on the same line, they share one finding and
-OpsWatch keeps both descriptions. High and medium findings also appear on the exact added or deleted line, up to ten per
+When both reviewers report the same category on the same side of a line, GitHub shows
+one thread. A shared location can contain two different problems. The confidence score
+counts both high severity reports unless they are exact duplicates. High and medium
+findings also appear on the exact added or deleted line, up to ten per
 review. The summary keeps their description and points to the inline comment for the fix.
 Low findings, and findings without a confirmed line, stay in the summary. If GitHub rejects
 an inline position, OpsWatch posts the complete summary without inline comments. Each new
@@ -453,9 +503,11 @@ reference, reviewed commit, merge commit, and provider deployment revision.
   requires a running monitor, fresh post-deployment probes, and complete post-deployment
   source coverage from that environment. A rollback, stopped monitor, failed or challenged
   probe, or delayed or partial log coverage never produces a verified state.
-- **Manual verification:** For event- and log-based failures, fresh probes and quiet logs
-  alone cannot confirm that the failing operation works. OpsWatch marks these as **Needs
-  manual verification** rather than verified recovery.
+- **Manual verification** applies when an incident recovered before the fix went live,
+  when the original incident expired without a verified recovery, or when quiet logs
+  cannot prove the failing operation works. Exercise the operation on the active release.
+  After the original incident expires, a saved verification can still confirm the same
+  deployment with fresh health and coverage checks. A rollback invalidates that proof.
 - **Recurring failures:** If the same failure returns after a merged repair or verified
   recovery, OpsWatch links the new incident to the earlier repair attempt, sends one
   recurrence alert, shows the last known working revision when available, and pauses

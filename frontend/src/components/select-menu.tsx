@@ -14,7 +14,7 @@ type SelectMenuProps = {
   readonly value: string;
   readonly onValueChange: (value: string) => void;
   readonly id?: string;
-  readonly 'aria-label'?: string;
+  readonly 'aria-label': string;
   readonly placeholder?: string;
   readonly disabled?: boolean;
   readonly className?: string;
@@ -46,7 +46,11 @@ export function SelectMenu({
       <SelectTrigger {...trigger}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
-      <SelectContent position="popper" align="start">
+      <SelectContent
+        position="popper"
+        align="start"
+        aria-label={trigger['aria-label']}
+      >
         {options ? (
           <SelectGroup>
             {options.map((option) => (

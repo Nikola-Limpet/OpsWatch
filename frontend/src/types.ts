@@ -135,7 +135,13 @@ export interface Investigation {
   service?: string;
 }
 type SecurityCheck = 'unaffected' | 'reviewed' | 'finding' | 'incomplete';
+export interface FindingAssessment {
+  id: string;
+  decision: 'confirmed' | 'false_positive' | null;
+}
+
 export interface CodeReview {
+  assessments?: FindingAssessment[];
   security?: Record<'access' | 'privacy' | 'delivery', SecurityCheck>;
   role: 'bugs' | 'quality';
   round: number;
@@ -147,9 +153,15 @@ export type NightlyThreads = Partial<
   Record<'coding' | 'bugs' | 'quality' | 'bugs2' | 'quality2', string>
 >;
 
-export interface ReviewFix {
-  nightly_threads?: NightlyThreads;
+export interface NightlyJob {
   id: string;
+  nightly_threads?: NightlyThreads;
+  nightly_thread_history?: Partial<
+    Record<keyof NightlyThreads, readonly { call: number; path: string }[]>
+  >;
+}
+
+export interface ReviewFix extends NightlyJob {
   status:
     | 'queued'
     | 'preparing'
@@ -171,11 +183,27 @@ export interface ReviewFix {
   commit_url?: string;
   updated: number;
 }
-export interface PullRequestReview {
+export interface ReviewCallTiming {
+  timed_calls?: number;
+  total_call_ms?: number;
+  slowest_call_ms?: number;
+}
+export interface PullRequestReview extends NightlyJob {
+  local_metrics?: ReviewCallTiming & {
+    model?: string;
+    stop_reason?: string;
+    queue_wait_ms?: number;
+    elapsed_ms: number;
+    to_findings_ms?: number;
+    calls: number;
+    nightly_calls?: number;
+    usage_calls?: number;
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    output_tokens?: number;
+  };
   pr_state?: 'merged' | 'closed' | null;
   open_observed_at?: number | null;
-  nightly_threads?: NightlyThreads;
-  id: string;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };
   automatic?: boolean;
   superseded?: boolean;
@@ -188,6 +216,8 @@ export interface PullRequestReview {
     masked_lines: number;
     flagged_files?: number;
     lock_files?: number;
+    binary_files?: number;
+    filtered_files?: number;
     generated_files?: number;
     corrections?: number;
   } | null;
@@ -210,7 +240,7 @@ export interface PullRequestReview {
   error?: string | null;
 }
 export interface ScanFinding {
-  kind: 'dependency' | 'configuration' | 'credential' | 'workflow';
+  kind: 'dependency' | 'configuration' | 'credential' | 'workflow' | 'asset';
   severity: 'critical' | 'high' | 'medium' | 'low' | 'unknown';
   rule: string;
   path: string;
@@ -233,6 +263,7 @@ export interface RepositoryScan {
   files?: number;
   omitted_files?: number;
   binary_files?: number;
+  checked_assets?: number;
   configs?: number;
   database_updated?: number | null;
   manifests?: number;
@@ -246,9 +277,7 @@ export interface RepositoryScan {
   by_kind?: Partial<Record<ScanFinding['kind'], number>>;
   findings?: ScanFinding[];
 }
-export interface Repair {
-  nightly_threads?: NightlyThreads;
-  id: string;
+export interface Repair extends NightlyJob {
   incident: string;
   status: string;
   summary?: string;
@@ -281,11 +310,26 @@ export interface QuerySample extends Check {
   target?: string;
 }
 export interface Snapshot {
+  local_outcomes?: boolean;
   /** Null until a relay receives its first snapshot from the local monitor. */
   generated_at: number | null;
   timezone: string;
-  monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
-  review_worker?: { status: string; last_cycle?: number | null };
+  monitor: {
+    status: string;
+    last_cycle: number | null;
+    restart_required?: boolean;
+    /** Older snapshots omit this. Null means the worker could not read its delay marker. */
+    verification_deferred?: boolean | null;
+    verification_delay_seconds?: number;
+  };
+  review_worker?: {
+    status: string;
+    last_cycle?: number | null;
+    advisories?: {
+      status: 'current' | 'missing' | 'stale' | 'unavailable';
+      updated_at: number | null;
+    } | null;
+  };
   repair_worker?: { status: string; last_cycle?: number | null };
   studio_worker?: { status: string; last_cycle?: number | null };
   summary: {

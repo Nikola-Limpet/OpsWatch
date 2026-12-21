@@ -62,16 +62,21 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("number", type=int, help="Pull request number")
     review.add_argument("--repo", required=True, help="Configured repository ID")
     commands.add_parser("reviews", help="List recent PR reviews and findings")
+    outcomes = commands.add_parser("outcomes", help="Compare local review, repair and scan outcomes")
+    outcomes.add_argument("--days", type=int, choices=(7, 30), default=7)
+    outcomes.add_argument("--json", action="store_true", help="Print aggregate measurements as JSON")
     scan = commands.add_parser("scan-repo", help="Scan committed files and dependencies for security issues")
     source = scan.add_mutually_exclusive_group()
     source.add_argument(
         "path", nargs="?", type=Path, help="Local Git repository (default: current directory)"
     )
     source.add_argument("--repo", help="Queue a configured repository on the review worker")
+    scan.add_argument("--commit", metavar="SHA", help="Scan a full commit ID already in the local repository")
     scan.add_argument("--json", action="store_true", help="Print a machine-readable report")
     scan.add_argument(
         "--refresh-db", action="store_true", help="Refresh missing or stale public advisories before scanning"
     )
+    commands.add_parser("install-scan-db-timer", help="Install a daily advisory refresh timer")
     commands.add_parser("scan-db", help="Download or refresh the local Trivy advisory database")
     scans = commands.add_parser("scans", help="Read recent repository scans from the local worker")
     scans.add_argument("id", nargs="?", help="Show one recent scan such as SC-0001")
@@ -129,11 +134,29 @@ def write_private(path: Path, content: str):
 
 
 _SERVICES = {
+    "install-scan-db-timer": ("opswatch-scan-db", "advisory database refresh", "scan-db"),
     "install-service": ("opswatch", "development operations monitor", "run"),
     "install-repair-service": ("opswatch-repairs", "repair worker", "repair-worker"),
     "install-review-service": ("opswatch-reviews", "review worker", "review-worker"),
     "install-cloud-service": ("opswatch-cloud-bridge", "outbound cloud dashboard bridge", "cloud-bridge"),
 }
+
+
+def _write_daily_timer(unit: Path):
+    timer = unit.with_suffix(".timer")
+    try:
+        with open(timer, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+            stream.write(
+                "[Unit]\nDescription=Daily OpsWatch advisory refresh\n\n"
+                "[Timer]\nOnCalendar=daily\nPersistent=true\nRandomizedDelaySec=30m\n\n"
+                "[Install]\nWantedBy=timers.target\n"
+            )
+    except OSError as exc:
+        unit.unlink()
+        if isinstance(exc, FileExistsError):
+            raise ValueError(f"timer already exists: {timer}") from None
+        raise
+    print(f"Installed {timer}")
 
 
 def _install_service(args):
@@ -161,14 +184,14 @@ def _install_service(args):
         "After=network-online.target",
         "",
         "[Service]",
-        "Type=simple",
+        "Type=oneshot" if command == "scan-db" else "Type=simple",
         f"WorkingDirectory={literal(cfg.parent)}",
         f"ExecStart={start}",
         f"Environment={quote('PATH=' + command_path)}",
-        "Restart=on-failure",
-        "RestartSec=15" if command == "run" else "RestartSec=10",
         "UMask=0077",
     ]
+    if command != "scan-db":
+        options.extend(["Restart=on-failure", "RestartSec=15" if command == "run" else "RestartSec=10"])
     if command != "run":
         options.extend(
             [
@@ -178,13 +201,16 @@ def _install_service(args):
         )
     if command in {"run", "cloud-bridge"}:
         options.append("NoNewPrivileges=true")
-    options.extend(["", "[Install]", "WantedBy=default.target", ""])
+    if command != "scan-db":
+        options.extend(["", "[Install]", "WantedBy=default.target", ""])
     unit.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(unit, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
             stream.write("\n".join(options))
     except FileExistsError:
         raise ValueError(f"service already exists: {unit}") from None
+    if command == "scan-db":
+        _write_daily_timer(unit)
     print(f"Installed {unit}")
     if command == "run":
         print("Start with: systemctl --user daemon-reload\nsystemctl --user enable --now opswatch")
@@ -356,6 +382,7 @@ async def execute(args, config: Config, store: Store):
         print(agent.set_model(args.id) if args.id else agent.model())
     elif args.command == "doctor":
         from .codex_runtime import check_codex_access, codex_environment, codex_model
+        from .nightly import cli_path
         from .security_scan import scan_requirements
 
         for name in ("hermes", "codex", "railway", "vercel", "sentry", "neon", "ssh", "git", "gh"):
@@ -378,10 +405,20 @@ async def execute(args, config: Config, store: Store):
         for name in sorted(names):
             print(f"{name}: {'set' if os.environ.get(name) else 'missing'}")
         print(f"Model: {agent.model()} via {config.agent.backend}")
+        coding = os.environ.get("OPSWATCH_CODING_BACKEND", "codex")
+        reviews = "t3-nightly" if os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT") else "codex"
+        print(f"Coding backend: {coding if coding in ('codex', 't3-nightly') else 'unknown'}")
+        print(f"Review backend: {reviews}")
+        print(f"Nightly PRs and PR fixes: {config.repair.nightly_trust.replace('_', ' ')}")
+        if "t3-nightly" in (coding, reviews):
+            available = cli_path().is_file() and os.access(cli_path(), os.X_OK)
+            print(f"~/.t3/bin/t3: {'installed' if available else 'missing'} (desktop full-access)")
         try:
             model = codex_model(config, store)
-            mode = await check_codex_access(codex_environment(config))
-            print(f"Reviews and repairs: {model} via Codex ({mode}, provider access checked on use)")
+            print(f"Reviews and repairs model: {model}")
+            if "codex" in (coding, reviews):
+                mode = await check_codex_access(codex_environment(config))
+                print(f"Codex CLI: {mode}, provider access checked on use")
         except ValueError as error:
             print(f"Reviews and repairs: {error}")
         print(f"Telegram: {'enabled' if config.telegram.enabled else 'disabled'} / {config.telegram.mode}")
@@ -499,8 +536,16 @@ def main():
         from .safety import safety_command
 
         raise SystemExit(safety_command(args.config, args.json, check_relay=args.check_relay))
+    if args.command == "install-scan-db-timer":
+        try:
+            _install_service(args)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from None
+        return
     if args.command == "scan-repo" and args.repo is not None and not args.repo.strip():
         raise SystemExit("Supply a nonempty repository ID for --repo.")
+    if args.command == "scan-repo" and args.repo is not None and args.commit is not None:
+        raise SystemExit("--commit requires a local checkout. Omit --repo and supply its path.")
     if args.command == "scan-db" or (args.command == "scan-repo" and args.repo is None):
         from .security_scan import scan_command
 
@@ -508,6 +553,12 @@ def main():
     store = None
     try:
         config = load_config(args.config)
+        if args.command == "outcomes":
+            from .outcomes import outcomes, outcomes_text
+
+            report = outcomes(config, args.days)
+            print(json.dumps(report, indent=2) if args.json else outcomes_text(report))
+            return
         if args.command == "dashboard":
             import uvicorn
 

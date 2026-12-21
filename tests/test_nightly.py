@@ -111,3 +111,20 @@ def test_pr_title_and_selection(monkeypatch):
     monkeypatch.setenv("OPSWATCH_CODING_BACKEND", "other")
     with pytest.raises(ValueError):
         nightly.use_nightly()
+
+
+async def test_offline_coding_stops_before_checkout(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("OPSWATCH_CODING_BACKEND", "t3-nightly")
+    flow = Flow(tmp_path, monkeypatch)
+    monkeypatch.setattr(nightly, "run", AsyncMock(side_effect=OSError("private")))
+    checkout = AsyncMock()
+    monkeypatch.setattr(flow.worker, "_checkout", checkout)
+    try:
+        result = await flow.execute()
+        assert "Nightly" in result["error"]
+        assert "private" not in result["error"]
+        checkout.assert_not_awaited()
+    finally:
+        flow.store.close()

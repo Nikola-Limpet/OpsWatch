@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 
 from opswatch import nightly_links
+from opswatch.cloud_bridge import relay_snapshot
 from opswatch.config import Config
 from opswatch.dashboard import application, snapshot
 from opswatch.nightly_links import ThreadLinks, attach_threads, watch_start
@@ -75,15 +76,66 @@ async def test_live_thread_is_visible_in_local_api_before_review_finishes(tmp_pa
             assert review["nightly_threads"] == {"bugs": PATH}
         assert "nightly_threads" not in snapshot(config)["pr_reviews"][0]
         assert "app.t3.codes" not in response.text
+        await links.record("bugs", _thread(2), call=2)
+        local = snapshot(config, include_nightly=True)["pr_reviews"][0]
+        assert local["nightly_threads"] == {"bugs": _thread(2)["link"].split("/threads/")[1]}
+        assert local["nightly_thread_history"]["bugs"][0] == {"call": 1, "path": PATH}
+        relay = json.dumps(relay_snapshot(config))
+        assert "nightly_thread" not in relay
+        assert ENV not in relay
 
 
-def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_path):
+def _thread(n):
+    identity = f"mcp:22222222-2222-2222-2222-{n:012x}"
+    link = f"https://app.t3.codes/threads/{ENV}/" + identity.replace(":", "%3A")
+    return {**ROW, "link": link, "threadId": identity}
+
+
+async def test_all_batches_and_one_correction_keep_distinct_verified_links_after_restart(tmp_path):
     with closing(Store(tmp_path)) as store:
-        ThreadLinks(store, "FX-0001").record("coding", ROW)
-        ThreadLinks(store, "RF-0001").record("quality", ROW)
-        ThreadLinks(store, "RF-0001", 2).record("bugs", ROW)
-        ThreadLinks(store, "PR-0001").record("quality", ROW)
-        ThreadLinks(store, "PR-0002").record("quality", ROW)
+        links = ThreadLinks(store, "PR-0001")
+        for call in range(1, 66):
+            await links.record("quality", _thread(call), call=call)
+        await links.record("quality", _thread(66), call=66)
+        await links.record("quality", _thread(2), call=2)
+        await links.record("bugs", ROW, call=3)
+        await links.record("bugs", _thread(99), call=3)
+    with closing(Store(tmp_path)) as store:
+        review = {"id": "PR-0001"}
+        attach_threads(store.db, [], [review])
+        history = review["nightly_thread_history"]
+        assert [row["call"] for row in history["quality"]] == list(range(1, 66))
+        assert len({row["path"] for row in history["quality"]}) == 65
+        assert review["nightly_threads"]["quality"] == history["quality"][-1]["path"]
+        assert history["bugs"] == [{"call": 3, "path": _thread(99)["link"].split("/threads/")[1]}]
+        store.prune(1)
+        assert store.get(links.key) is None  # No such local job, including older calls.
+
+
+def test_history_rejects_unknown_roles_malformed_paths_and_mismatched_latest(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        store.set(
+            "nightly_threads:RF-0001",
+            {
+                "bugs": PATH,
+                "quality": PATH,
+                "bugs_calls": {"1": PATH + "?prompt=test", "2": PATH, "66": PATH, "0": PATH},
+                "quality_calls": {"1": _thread(2)["link"].split("/threads/")[1]},
+                "private_calls": {"1": PATH},
+            },
+        )
+        repair = {"id": "RF-0001"}
+        attach_threads(store.db, [repair], [])
+        assert repair["nightly_thread_history"] == {"bugs": [{"call": 2, "path": PATH}]}
+
+
+async def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        await ThreadLinks(store, "FX-0001").record("coding", ROW)
+        await ThreadLinks(store, "RF-0001").record("quality", ROW)
+        await ThreadLinks(store, "RF-0001", 2).record("bugs", ROW)
+        await ThreadLinks(store, "PR-0001").record("quality", ROW)
+        await ThreadLinks(store, "PR-0002").record("quality", ROW)
     with closing(Store(tmp_path)) as store:
         repairs = [{"id": "RF-0001"}]
         reviews = [{"id": "PR-0001", "fix": {"job": {"id": "FX-0001"}}}, {"id": "PR-0003"}]
@@ -94,12 +146,12 @@ def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_pa
         assert "nightly_threads" not in reviews[1]
 
 
-def test_ignore_malformed_destinations_and_corrupt_metadata(tmp_path):
+async def test_ignore_malformed_destinations_and_corrupt_metadata(tmp_path):
     with closing(Store(tmp_path)) as store:
         links = ThreadLinks(store, "RF-0001")
         for url in ("https://other/threads/" + PATH, ROW["link"] + "?prompt=bad", ROW["link"] + "/../"):
-            links.record("coding", {**ROW, "link": url})
-        links.record("coding", {**ROW, "threadId": "mcp:" + ENV})
+            await links.record("coding", {**ROW, "link": url})
+        await links.record("coding", {**ROW, "threadId": "mcp:" + ENV})
         assert store.get(links.key) is None
         store.set(links.key, {"coding": PATH + "#fragment", "private": PATH, "quality": ["bad"]})
         store.db.execute("INSERT INTO state VALUES ('nightly_threads:PR-0001','broken')")
@@ -121,6 +173,7 @@ async def test_rapid_review_completion_records_verified_thread_even_without_disc
         cli = AsyncMock(
             side_effect=[
                 "v1-nightly",
+                "[]",
                 json.dumps({"threadId": ROW["threadId"], "status": "completed", "runId": "run-1"}),
                 json.dumps(
                     {
@@ -133,7 +186,7 @@ async def test_rapid_review_completion_records_verified_thread_even_without_disc
         monkeypatch.setattr(nightly_reviews, "run", cli)
         await runner.review("bugs", "test", tmp_path / "schema.json", "model", Config())
         assert store.get("nightly_threads:PR-0001") == {"bugs": PATH}
-        assert cli.await_count == 3
+        assert cli.await_count == 4
 
 
 async def test_ambiguous_active_threads_do_not_produce_a_guess(tmp_path, monkeypatch):
@@ -144,3 +197,11 @@ async def test_ambiguous_active_threads_do_not_produce_a_guess(tmp_path, monkeyp
         links = ThreadLinks(store, "PR-0001")
         await links.discover(command, "project", ROW["title"], "bugs", "model")
         assert store.get(links.key) is None
+
+
+async def test_busy_link_save_keeps_both_roles(tmp_path, transient_writer):
+    with closing(Store(tmp_path)) as store:
+        links = ThreadLinks(store, "PR-0001")
+        transient_writer(store)
+        await asyncio.gather(links.record("bugs", ROW), links.record("quality", ROW))
+        assert store.get(links.key) == {"bugs": PATH, "quality": PATH}

@@ -1367,6 +1367,12 @@
 .workflow-stages [data-waiting] strong {
   color: var(--foreground);
 }
+.workflow-stages strong span {
+  color: var(--subtle);
+  font-size: 12px;
+  font-weight: 450;
+  letter-spacing: normal;
+}
 .workflow-stage-note {
   color: var(--subtle);
   font-size: 12px;

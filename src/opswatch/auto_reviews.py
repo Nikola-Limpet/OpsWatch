@@ -8,10 +8,11 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 
-from .account_reviews import ACCOUNT, scan_account
+from .account_reviews import ACCOUNT, BEGIN_IMMEDIATE, SCAN, _write, scan_account
 from .github_pulls import open_pulls
 from .repairs import DailyLimitReached
 from .reviews import AUTO_SINCE, SCAN_INTERVAL, PullRequests
+from .storage import retry_write
 
 log = logging.getLogger(__name__)
 
@@ -42,10 +43,18 @@ async def scan(requests: PullRequests):
 
     # Never move the cutoff on a scan. Open drafts, missed polls and budget
     # overflow remain discoverable, even after restarting the worker.
-    queued, limited = _queue_oldest(requests, candidates, since)
-    if requests.store.get(AUTO_SINCE) == since:
-        requests.store.set(
-            "auto_review_scan",
+    return await retry_write(_save_scan, requests, candidates, since, checked, failed, open_keys)
+
+
+def _save_scan(requests, candidates, since, checked, failed, open_keys):
+    with requests.db as db:
+        db.execute(BEGIN_IMMEDIATE)
+        if requests.store.get(AUTO_SINCE) != since or requests.store.get(ACCOUNT):
+            return
+        queued, limited = _queue_oldest(requests, candidates, since)
+        _write(
+            db,
+            SCAN,
             {
                 "since": since,
                 "finished_at": time.time(),

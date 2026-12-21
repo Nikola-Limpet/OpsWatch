@@ -1,9 +1,11 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -18,6 +20,12 @@ from opswatch.service import Service
 from opswatch.storage import Store
 from opswatch.studio import studio_snapshot
 from opswatch.types import Observation
+from opswatch.verification_delay import (
+    clear_verified,
+    defer_verification,
+    pending_verification,
+    verification_problem,
+)
 
 
 @pytest.fixture
@@ -39,6 +47,91 @@ def test_no_database_or_enabled_targets_does_not_create_a_workspace(tmp_path):
     assert report["monitor"] == "not_started"
     assert {"check": "targets", "status": "none_enabled"} in report["problems"]
     assert not Path(config.data_dir).exists()
+
+
+@pytest.mark.parametrize(("one_shot", "wait"), [(True, 0), (False, 120)])
+def test_dashboard_and_health_share_verification_grace_and_clearance(workspace, one_shot, wait):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=one_shot)
+    if wait:
+        fresh = snapshot(config)["monitor"]
+        assert fresh["verification_deferred"] is False
+        assert "verification_delay_seconds" not in fresh
+        (marker,) = root.glob("verification-*.pending")
+        since = time.time() - wait
+        os.utime(marker, (since, since))
+    delayed = snapshot(config)["monitor"]
+    assert delayed["status"] == "running"
+    assert delayed["verification_deferred"] is True
+    assert wait <= delayed["verification_delay_seconds"] <= health_report(config)["problems"][0]["seconds"]
+    clear_verified(root, pending_verification(root))
+    restored = snapshot(config)["monitor"]
+    assert restored["verification_deferred"] is False
+    assert "verification_delay_seconds" not in restored
+
+
+def test_verification_delay_preserves_first_failure_and_newer_checks(workspace):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=False)
+    assert not health_report(config)["problems"]
+    (marker,) = root.glob("verification-*.pending")
+    began = time.time() - 123
+    os.utime(marker, (began, began))
+    assert verification_problem(root, began + 119) is None
+    assert verification_problem(root, began + 121)["seconds"] == 121
+    before = pending_verification(root)
+    defer_verification(root, one_shot=False)
+    defer_verification(root, one_shot=True)
+    clear_verified(root, before)
+    later = pending_verification(root)
+    assert len(later) == 2
+    assert later[marker.name].since_ns == before[marker.name].since_ns
+    health = health_report(config)
+    assert health["status"] == "attention"
+    assert health["problems"][0]["seconds"] >= 123
+    clear_verified(root, later)
+    assert not health_report(config)["problems"]
+
+
+def test_invalid_verification_marker_cannot_modify_a_link_target(workspace, caplog):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=True)
+    previous = pending_verification(root)
+    (marker,) = root.glob("verification-*.pending")
+    other = root / "private-marker"
+    other.write_text("private-data")
+    marker.unlink()
+    marker.symlink_to(other)
+    assert pending_verification(root) == {}
+    assert health_report(config)["problems"] == [{"check": "verification", "status": "unknown"}]
+    monitor = snapshot(config)["monitor"]
+    assert monitor["verification_deferred"] is None
+    assert "verification_delay_seconds" not in monitor
+    assert str(other) not in json.dumps(monitor)
+    defer_verification(root, one_shot=True)
+    clear_verified(root, previous)
+    assert marker.is_symlink()
+    assert other.read_text() == "private-data"
+    assert "private-marker" not in caplog.text
+    assert "private-data" not in caplog.text
+
+
+async def test_next_one_shot_check_settles_previous_delay_only_after_a_full_pass(workspace):
+    config, store = workspace
+    defer_verification(store.directory, one_shot=True)
+    async with httpx.AsyncClient() as client:
+        service = Service(config, store, client)
+        service.collector.collect = AsyncMock(return_value=([], []))
+        service._verify = Mock(wraps=service._verify)
+        await service.cycle(all_targets=True)
+        assert service._verify.call_args_list[0].args == ("api",)
+        assert service._verify.call_args_list[1].args == ()
+        service.collector.collect.assert_awaited_once()
+        assert not pending_verification(store.directory)
+        assert health_report(config)["status"] == "ok"
 
 
 def test_unreachable_telegram_setup_is_an_independent_health_problem(workspace):
@@ -339,3 +432,51 @@ def test_health_checks_advisory_age_only_after_scan_use_and_watches_pending_deli
     monkeypatch.setattr("opswatch.security_scan.database_updated", lambda: time.time() - 49 * 3600)
     assert health_report(config)["problems"][-1] == {"check": "scan-db", "status": "stale"}
     assert list(store.db.iterdump()) == before
+
+
+def test_bridge_missing_stale_and_failing_checks_are_local_and_sanitized(workspace, monkeypatch):
+    config, store = workspace
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", "https://private.invalid")
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "missing"}]
+    monkeypatch.delenv("OPSWATCH_RELAY_URL")
+    store.set("cloud_bridge_heartbeat", time.time() - 300)
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "stale"}]
+    store.set("cloud_bridge_heartbeat", time.time())
+    store.set("cloud_bridge_last_error", {"code": "private-marker"})
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "sync_failed"}]
+    for reason in ("relay_access", "relay_login_redirect", "relay_unverified"):
+        store.set("cloud_bridge_last_error", {"code": reason, "body": "private-marker"})
+        assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": reason}]
+
+
+def test_health_counts_failed_delivery_and_current_discovery_only(workspace):
+    config, store = workspace
+    store.set("auto_review_since", 42)
+    store.set("review_heartbeat", time.time())
+    store.set("auto_review_scan", {"since": 42, "failed": 3})
+    with store.db as db:
+        db.execute("CREATE TABLE pr_reviews(status TEXT,comment_status TEXT)")
+        db.execute("INSERT INTO pr_reviews VALUES ('passed','failed')")
+    assert health_report(config)["problems"] == [
+        {"check": "review_delivery", "status": "failed", "count": 1},
+        {"check": "auto_reviews", "status": "failed", "count": 3},
+    ]
+    store.set("auto_review_since", 43)
+    assert len(health_report(config)["problems"]) == 1
+
+
+@pytest.mark.parametrize("age, running", [(45, False), (10, True), (-10, False)])
+def test_studio_readiness_matches_dashboard_with_queued_work(workspace, age, running):
+    from opswatch.studio import Studio
+
+    config, store = workspace
+    Studio(config, store)
+    store.set("studio_heartbeat", time.time() - age)
+    with store.db as db:
+        db.execute(
+            "INSERT INTO studio_jobs(id,status,created,updated,document,private) "
+            "VALUES ('one','queued',1,1,'{}','{}')"
+        )
+    assert (snapshot(config)["studio_worker"]["status"] == "running") is running
+    assert (studio_snapshot(config)["worker"]["status"] == "running") is running
+    assert (health_report(config)["status"] == "ok") is running

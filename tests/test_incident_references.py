@@ -83,3 +83,32 @@ def test_multiple_writers_reserve_different_numbers(tmp_path):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert sorted(pool.map(writer, range(20))) == list(range(2, 22))
+
+
+def test_prune_old_and_orphan_links_and_notifications(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        now = time.time()
+        old = now - 2 * 86400
+        for key, timestamp in [("open", old), ("expired", old), ("recent", now)]:
+            incident = record(store, key, now=timestamp)
+            store.set("notification:" + incident["ref"], True)
+            if key != "open":
+                record(store, key, healthy=True, now=timestamp + 1)
+        store.set("notification:OW-0099", True)
+        for prefix, table in [("PR", "pr_reviews"), ("RF", "repair_jobs"), ("FX", "review_fixes")]:
+            with store.db as db:
+                db.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, updated REAL)")
+                db.executemany(f"INSERT INTO {table} VALUES (?,?)", [(1, now), (2, old)])
+            for number in (1, 2, 3):
+                store.set(f"nightly_threads:{prefix}-{number:04d}", True)
+        store.prune(1)
+        names = {row[0] for row in store.db.execute("SELECT name FROM state")}
+        assert {k for k in names if k.startswith("notification:")} == {
+            "notification:OW-0001",
+            "notification:OW-0003",
+        }
+        assert {k for k in names if k.startswith("nightly_threads:")} == {
+            "nightly_threads:PR-0001",
+            "nightly_threads:RF-0001",
+            "nightly_threads:FX-0001",
+        }

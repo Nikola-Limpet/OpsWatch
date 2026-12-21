@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 from pathlib import Path
 
 from starlette.responses import FileResponse, HTMLResponse, Response
@@ -32,6 +33,17 @@ WEB_MEDIA_TYPES = {
 ASSET_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*\Z")
 
 
+def content_policy(style_nonce: str | None = None) -> str:
+    styles = f" 'nonce-{style_nonce}'" if style_nonce else ""
+    return (
+        f"default-src 'self'; script-src 'self'; style-src 'self'{styles}; img-src 'self' data:; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+
+
+CSP = content_policy()
+
+
 def frontend_page(assets: Path, token: str) -> HTMLResponse:
     page = assets / "web" / "index.html"
     if not page.is_file():
@@ -41,7 +53,13 @@ def frontend_page(assets: Path, token: str) -> HTMLResponse:
             "then restart the dashboard.</p></body></html>",
             status_code=503,
         )
-    return HTMLResponse(page.read_text().replace("__OPSWATCH_CSRF__", html.escape(token, quote=True)))
+    # A style nonce belongs to one response, independent of the session's CSRF token.
+    nonce = secrets.token_urlsafe(24)
+    document = page.read_text().replace("__OPSWATCH_STYLE_NONCE__", nonce)
+    return HTMLResponse(
+        document.replace("__OPSWATCH_CSRF__", html.escape(token, quote=True)),
+        headers={"Content-Security-Policy": content_policy(nonce), "Cache-Control": "no-store"},
+    )
 
 
 def frontend_asset(assets: Path, name: str) -> Response:

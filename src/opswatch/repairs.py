@@ -25,7 +25,7 @@ from .codex_runtime import check_codex_access, codex_environment, codex_model
 from .config import Config
 from .connectors import epoch
 from .formatting import repair_markup, text_message
-from .nightly import coding_turn, thread_title, use_nightly
+from .nightly import check_coding_ready, coding_turn, thread_title, use_nightly
 from .nightly_links import ThreadLinks
 from .nightly_reviews import review_runner
 from .process import run
@@ -46,7 +46,7 @@ from .repair_feedback import (
 )
 from .reviewers import review_patch, review_preferences, review_status, skill
 from .selection import refresh_selection
-from .storage import Store
+from .storage import Store, index_merged_repairs, retry_write
 
 LOCK_FOR_UPDATE = "BEGIN IMMEDIATE"
 RUNNING = {"preparing", "coding", "validating", "reviewing", "publishing", "cancel_requested"}
@@ -335,15 +335,16 @@ class Repairs:
         self.config, self.store = config, store
         self._saved_revision = None
         self._saved_config = config
-        store.db.execute(f"""CREATE TABLE IF NOT EXISTS {self.TABLE} (
-            id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
-            status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
-            payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
-        if self.TABLE == "repair_jobs":
-            store.db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
-                job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
-                attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")
-        store.db.commit()
+        with store.db as db:
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {self.TABLE} (
+                id INTEGER PRIMARY KEY, incident TEXT NOT NULL, repository TEXT NOT NULL,
+                status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                payload TEXT NOT NULL, notified REAL NOT NULL DEFAULT 0)""")
+            if self.TABLE == "repair_jobs":
+                index_merged_repairs(db)
+                db.execute("""CREATE TABLE IF NOT EXISTS repair_notification_retries (
+                    job_id INTEGER PRIMARY KEY, updated REAL NOT NULL,
+                    attempts INTEGER NOT NULL, retry_at REAL NOT NULL)""")
 
     @classmethod
     def decode(cls, row):
@@ -1149,18 +1150,23 @@ class RepairWorker:
         job = self.jobs.decode(row)
         status, details = await self._remote_pr_details(job)
         if status and status != job["status"]:
-            # Revalidate after the network wait. Never hold a database lock over GitHub I/O.
-            updated = False
-            with self.jobs._locked_job(job["id"]) as current:
-                if current == job and self._verified_pr_repo(current):
-                    self.jobs._update(current, status, **details)
-                    updated = True
+            updated = await retry_write(self._save_pr_status, job, status, details)
             if updated and status == "merged":
-                from .verification import VerificationTracker
+                target = (job.get("evidence") or {}).get("target")
+                await retry_write(self._reconcile_verifications, target)
 
-                VerificationTracker(self.config, self.store).reconcile(
-                    target_id=(job.get("evidence") or {}).get("target")
-                )
+    def _save_pr_status(self, job, status, details):
+        # Revalidate after the network wait. Never hold a database lock over GitHub I/O.
+        with self.jobs._locked_job(job["id"]) as current:
+            if current != job or not self._verified_pr_repo(current):
+                return False
+            self.jobs._update(current, status, **details)
+            return True
+
+    def _reconcile_verifications(self, target_id=None):
+        from .verification import VerificationTracker
+
+        VerificationTracker(self.config, self.store).reconcile(target_id=target_id)
 
     async def _remote_pr_details(self, job) -> tuple[str | None, dict]:
         repo = self._verified_pr_repo(job)
@@ -1238,7 +1244,8 @@ class RepairWorker:
         job = self.jobs.get(ref)
         if not job:
             raise ValueError("Repair job not found")
-        return self.jobs._retry_reviewed(ref, await self._verify_closed(job, reviewing=True))
+        verified = await self._verify_closed(job, reviewing=True)
+        return await retry_write(self.jobs._retry_reviewed, ref, verified)
 
     async def notify_pending(self, bot):
         if self.store.get("telegram_retry_at", 0) > time.time():
@@ -1261,30 +1268,34 @@ class RepairWorker:
                     await bot.send(text_message(repair_message(job)), repair_markup(job, self.config))
             except Exception as error:
                 delay = getattr(error, "retry_after", 0)
-                self.jobs.notification_result(job, sent=False, retry_after=delay)
+                await retry_write(self.jobs.notification_result, job, sent=False, retry_after=delay)
                 logging.getLogger(__name__).warning(
                     "Repair notification delayed for %s (%s)", job["id"], type(error).__name__
                 )
                 if delay > 0:
                     # An explicit bot-wide rate limit also applies to other messages.
-                    self.store.set("telegram_retry_at", time.time() + delay)
+                    await retry_write(self.store.set, "telegram_retry_at", time.time() + delay)
                     return
             else:
-                self.jobs.notification_result(job, sent=True)
+                await retry_write(self.jobs.notification_result, job, sent=True)
 
     async def execute(self, job: dict):
         ref = job["id"]
         try:
-            if not self.jobs.checkpoint(job):
+            if not await retry_write(self.jobs.checkpoint, job):
                 return
             await self.build(job)
         except asyncio.CancelledError:
             state = "cancelled" if self.jobs.get(ref)["status"] == "cancel_requested" else "interrupted"
-            self.jobs.update(ref, state, summary="Execution stopped; worktree retained for review")
+            await retry_write(
+                self.jobs.update, ref, state, summary="Execution stopped; worktree retained for review"
+            )
             raise
         except Exception as error:
             state = "interrupted" if self.jobs.get(ref)["status"] == "publishing" else "blocked"
-            self.jobs.update(ref, state, error=redact_text(str(error) or type(error).__name__, 1800))
+            await retry_write(
+                self.jobs.update, ref, state, error=redact_text(str(error) or type(error).__name__, 1800)
+            )
 
     def _repository(self, job):
         return next(r for r in self.config.repair.repositories if r.id == job["repository"])
@@ -1305,9 +1316,11 @@ class RepairWorker:
         # Pin both correction passes to this selection, even if /model changes mid-job.
         job["model"] = codex_model(self.config, self.store)
         codex_env = codex_environment(self.config)
-        if not use_nightly():
+        if use_nightly():
+            await check_coding_ready()
+        else:
             await check_codex_access(codex_env)
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return
         root = Path(self.config.data_dir) / "repairs" / job["id"]
         root.mkdir(parents=True, mode=0o700)
@@ -1333,7 +1346,7 @@ class RepairWorker:
         async def run_steps(commands, label):
             seconds = self.config.repair.check_timeout_seconds
             for number, argv in enumerate(commands, start=1):
-                if not self.jobs.checkpoint(job):
+                if not await retry_write(self.jobs.checkpoint, job):
                     return False
                 try:
                     await run(
@@ -1345,19 +1358,19 @@ class RepairWorker:
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     raise step_failure(label, number, len(commands), argv, error, seconds) from error
-            return self.jobs.checkpoint(job)
+            return await retry_write(self.jobs.checkpoint, job)
 
-        def stop(error, failure=None, **values):
+        async def stop(error, failure=None, **values):
             if failure:
                 values["failed_check"] = failure.check
-            self.jobs.update(job["id"], "blocked", error=error, **values)
+            await retry_write(self.jobs.update, job["id"], "blocked", error=error, **values)
 
         link = _worktree_link(tree)
         try:
             if not await run_steps(repo.setup, "Setup"):
                 return
         except StepFailed as error:
-            stop(error.error, error)
+            await stop(error.error, error)
             return
         preferences = review_preferences(self.store.db)
         reviews = []
@@ -1367,13 +1380,13 @@ class RepairWorker:
             if previous_tree:
                 if not await _intact(command, tree, base, job["branch"], previous_tree, link):
                     reason = "The worktree, branch or staged patch changed, so no correction was attempted."
-                    stop(f"{reason}\n{failure.error}" if failure else reason, failure)
+                    await stop(f"{reason}\n{failure.error}" if failure else reason, failure)
                     return
-                if not self.jobs.checkpoint(job):
+                if not await retry_write(self.jobs.checkpoint, job):
                     return
                 await _restore_patch(command, tree, previous_tree)
                 # Cancellation can arrive during the cleanup. Check it before another paid run.
-                if not self.jobs.checkpoint(job):
+                if not await retry_write(self.jobs.checkpoint, job):
                     return
             if not await self._generate_patch(
                 job, repo, tree, {**task_env, **credentials}, preferences, reviews, failure
@@ -1381,13 +1394,13 @@ class RepairWorker:
                 return
             paths, staged = await _stage_patch(command, tree, base, job["branch"])
             if not paths:
-                stop(f"The coding agent left no file changes. {self.UNPUBLISHED}", failure)
+                await stop(f"The coding agent left no file changes. {self.UNPUBLISHED}", failure)
                 return
             if staged == previous_tree:
                 if failure:
-                    stop(failure.error, failure)
+                    await stop(failure.error, failure)
                 else:
-                    stop(
+                    await stop(
                         "The correction changed nothing, so the review findings still stand. "
                         + self.UNPUBLISHED
                     )
@@ -1398,14 +1411,15 @@ class RepairWorker:
                     return
             except StepFailed as error:
                 if attempt == 2 or not error.correctable:
-                    stop(error.error, error)
+                    await stop(error.error, error)
                     return
                 failure, previous_tree = error, staged
                 continue
             # Review an immutable tree, never the mutable working directory or agent's summary.
             await _verify_patch(command, tree, base, job["branch"], staged)
             review_round = 2 if reviews else 1
-            self.jobs.update(
+            await retry_write(
+                self.jobs.update,
                 job["id"],
                 "reviewing",
                 review_round=review_round,
@@ -1428,7 +1442,7 @@ class RepairWorker:
                 ],
                 cwd=tree,
             )
-            if not self.jobs.checkpoint(job):
+            if not await retry_write(self.jobs.checkpoint, job):
                 return
             latest = await review_patch(
                 self.config,
@@ -1446,15 +1460,15 @@ class RepairWorker:
                 ),
                 round_number=review_round,
             )
-            if not self.jobs.checkpoint(job):
+            if not await retry_write(self.jobs.checkpoint, job):
                 return
             reviews.extend(latest)
-            self.jobs.update(job["id"], "reviewing", reviews=reviews)
+            await retry_write(self.jobs.update, job["id"], "reviewing", reviews=reviews)
             verdict = review_status(latest)
             if verdict == "passed":
                 return paths, staged
             if verdict != "changes_requested" or attempt == 2:
-                stop(
+                await stop(
                     review_failure(reviews, corrected_check=failure is not None, unpublished=self.UNPUBLISHED)
                 )
                 return
@@ -1471,7 +1485,7 @@ class RepairWorker:
             "reviewed_tree": staged,
         }
         verified_prs = await self._verify_closed(job)
-        if not self.jobs.checkpoint(job, publish=publication, verified_prs=verified_prs):
+        if not await retry_write(self.jobs.checkpoint, job, publish=publication, verified_prs=verified_prs):
             return
         await command(
             [*GITHUB_GIT, "push", "--no-follow-tags", remote, f"{commit}:refs/heads/{job['branch']}"],
@@ -1488,7 +1502,7 @@ class RepairWorker:
             "Confirm recovery separately after deployment.\n"
         )
         verified_prs = await self._verify_closed(job)
-        if not self.jobs.checkpoint(job, pushed=True, verified_prs=verified_prs):
+        if not await retry_write(self.jobs.checkpoint, job, pushed=True, verified_prs=verified_prs):
             return
         url = (
             await command(
@@ -1516,7 +1530,7 @@ class RepairWorker:
             raise ValueError(
                 "PR publication returned an unexpected response; inspect the branch before retrying"
             )
-        self.jobs.record_pull_request(job["id"], url)
+        await retry_write(self.jobs.record_pull_request, job["id"], url)
 
     async def _verify_access(self, repo, command, github_env) -> dict:
         fields = "nameWithOwner,viewerPermission,defaultBranchRef"
@@ -1534,7 +1548,7 @@ class RepairWorker:
     async def _checkout(self, job, repo, command, tree, github_env, remote) -> str | None:
         gitdir = tree.parent / "repository.git"
         await self._verify_access(repo, command, github_env)
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return
         await command(
             [
@@ -1550,13 +1564,13 @@ class RepairWorker:
             300,
             environment=github_env,
         )
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return
         await command(
             ["git", "--git-dir", str(gitdir), "worktree", "add", "-b", job["branch"], str(tree), repo.base]
         )
         base = (await command(["git", "rev-parse", "HEAD"], cwd=tree)).strip()
-        self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=base)
+        await retry_write(self.jobs.update, job["id"], "preparing", worktree=str(tree), base_sha=base)
         return base
 
     def _coding_feedback(self, job, reviews, failure, findings):
@@ -1616,7 +1630,8 @@ class RepairWorker:
                 )
             )
         )
-        self.jobs.update(
+        await retry_write(
+            self.jobs.update,
             job["id"],
             "coding",
             evidence=job["evidence"],
@@ -1642,7 +1657,7 @@ class RepairWorker:
                 config=self.config,
                 env=repair_environment(),
             )
-            self.jobs.update(job["id"], "coding", t3_thread_id=job["t3_thread_id"])
+            await retry_write(self.jobs.update, job["id"], "coding", t3_thread_id=job["t3_thread_id"])
         else:
             await run(
                 [
@@ -1679,7 +1694,7 @@ class RepairWorker:
                 cwd=str(tree),
                 stdin=prompt,
             )
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return False
         result = validate_report(output) if nightly else read_report(report)
         notes = correction_notes(findings, result)
@@ -1687,9 +1702,9 @@ class RepairWorker:
         summary = safe_output(result["summary"], max(400, 1990 - len(notes)))
         summary = redact_text(f"{summary}\n\n{notes}" if notes else summary, 2000)
         if result["outcome"] != "fixed":
-            self.jobs.update(job["id"], "blocked", summary=summary or "No justified fix")
+            await retry_write(self.jobs.update, job["id"], "blocked", summary=summary or "No justified fix")
             return False
-        self.jobs.update(job["id"], "validating", summary=summary, model=model)
+        await retry_write(self.jobs.update, job["id"], "validating", summary=summary, model=model)
         return True
 
     async def serve(self):
@@ -1722,9 +1737,7 @@ class RepairWorker:
                     with _repair_poll():
                         self.store.set("repair_heartbeat", time.time())
                         if time.time() >= next_automatic:
-                            from .verification import VerificationTracker
-
-                            VerificationTracker(self.config, self.store).reconcile()
+                            self._reconcile_verifications()
                             self.jobs.enqueue_automatic()
                             next_automatic = time.time() + 30
                         if task and task.done():

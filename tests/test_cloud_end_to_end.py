@@ -50,6 +50,7 @@ async def test_cloud_control_is_processed_locally_and_published_before_completio
                     client=client,
                     url="https://relay.example.test",
                     token="bridge-token",
+                    anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
                     publish_icons=False,
                 )
                 assert await bridge.sync_once()

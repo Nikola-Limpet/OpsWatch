@@ -85,6 +85,59 @@ async function mount(
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('warns about incomplete advisory coverage before a scan without hiding other checks', async () => {
+  await mount([], {
+    review_worker: {
+      status: 'running',
+      advisories: { status: 'stale', updated_at: now - 49 * 3600 },
+    },
+  });
+  const scan = screen.getByRole('button', { name: 'Scan repository' });
+  expect(scan).toHaveAccessibleDescription(
+    /Dependency coverage will be incomplete.*opswatch scan-db/,
+  );
+  expect(scan).toBeEnabled();
+});
+
+it('shows the worker advisory age before the first scan', async () => {
+  await mount([], {
+    review_worker: {
+      status: 'running',
+      advisories: { status: 'current', updated_at: now - 1800 },
+    },
+  });
+  expect(screen.getByText(/Dependency advisories updated/)).toBeVisible();
+  expect(screen.queryByText(/opswatch scan-db/)).toBeNull();
+});
+
+it.each([now - 49 * 3600, now + 600, null, 0])(
+  'rechecks a cached current advisory timestamp of %s',
+  async (updated_at) => {
+    await mount([], {
+      review_worker: {
+        status: 'running',
+        advisories: { status: 'current', updated_at },
+      },
+    });
+    expect(screen.getByText(/out of date or the worker clock/)).toBeVisible();
+    expect(screen.queryByText(/Dependency advisories updated/)).toBeNull();
+  },
+);
+
+it('warns when a stale relay still supplies an old current badge', async () => {
+  await mount([], {
+    monitor: { status: 'stale', last_cycle: null },
+    review_worker: {
+      status: 'stale',
+      advisories: { status: 'current', updated_at: now - 10 },
+    },
+  });
+  expect(
+    screen.getByRole('button', { name: 'Scan repository' }),
+  ).toHaveAccessibleDescription(/Dependency advisory freshness is unknown/);
+  expect(screen.queryByText(/Dependency advisories updated/)).toBeNull();
+});
+
 it('queues a protected scan by ID only, locks duplicate requests and preserves review state when switching', async () => {
   document.head.innerHTML =
     '<meta name="opswatch-csrf" content="scan-token" />';
@@ -150,6 +203,40 @@ it('keeps partial coverage visible while filtering one ranked finding at a time'
   expect(results.getAllByRole('listitem')).toHaveLength(1);
   await user.click(screen.getByRole('button', { name: 'Dependency coverage' }));
   expect(screen.getByText('web/package-lock.json')).toBeVisible();
+});
+
+it('filters image or font findings and explains the checks performed', async () => {
+  const user = await mount([
+    {
+      ...report,
+      checked_assets: 2,
+      by_kind: { asset: 1, dependency: 1 },
+      findings: [
+        {
+          kind: 'asset',
+          severity: 'high',
+          rule: 'ASSET-CODE',
+          path: 'kit/logo.png',
+          title: 'Check the source.',
+        },
+        report.findings![1],
+      ],
+    },
+  ]);
+  expect(screen.getByText(/2 image and font files checked/)).toBeVisible();
+  expect(screen.getByText('1 asset')).toBeVisible();
+  await choose(
+    screen.getByLabelText('Security category'),
+    'Image or font',
+    user,
+  );
+  const results = within(
+    screen.getByRole('list', { name: 'Repository findings' }),
+  );
+  expect(results.getAllByRole('listitem')).toHaveLength(1);
+  expect(results.getByText('kit/logo.png')).toBeVisible();
+  expect(results.getByText('ASSET-CODE')).toBeVisible();
+  expect(results.queryByRole('link')).toBeNull();
 });
 
 it('distinguishes historical evidence from a failed rescan and reports outdated advisory data', async () => {

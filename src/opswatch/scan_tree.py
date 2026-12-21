@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .process import run
 from .repairs import GITHUB_GIT, _github_environment, repair_environment
+from .scan_assets import AssetChecks
 
 MAX_FILES = 50_000
 MAX_FILE = 16 * 1024**2
@@ -35,10 +36,15 @@ class Tree:
     paths: set[str] = field(default_factory=set)
     binary: int = 0
     skipped: Counter[str] = field(default_factory=Counter)
+    assets: AssetChecks = field(default_factory=AssetChecks)
 
     @property
     def omitted(self):
         return self.files - len(self.paths)
+
+
+def is_full_object_id(value: str) -> bool:
+    return bool(_OBJECT.fullmatch(value))
 
 
 async def fetch_repository(github: str, base: str, directory: Path) -> str:
@@ -86,7 +92,7 @@ def _safe_path(name):
 
 def _write_blobs(tree, output, batch, raw):
     offset = 0
-    for sha, name, size in batch:
+    for sha, name, size, executable in batch:
         end = raw.index(b"\n", offset)
         if raw[offset:end] != f"{sha} blob {size}".encode():
             raise ValueError("Could not verify a repository object.")
@@ -98,6 +104,7 @@ def _write_blobs(tree, output, batch, raw):
         if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
             tree.skipped["Git LFS pointers"] += 1
             continue
+        tree.assets.inspect(name, executable, content)
         path = output / name
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as stream:
@@ -109,12 +116,15 @@ def _write_blobs(tree, output, batch, raw):
 
 
 async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree:
-    if ref not in {"HEAD", "FETCH_HEAD"}:
+    pinned = ref not in {"HEAD", "FETCH_HEAD"}
+    if pinned and not is_full_object_id(ref):
         raise ValueError("Unknown scan revision.")
     revision = (
         await run([*_GIT, "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repository, env=_LOCAL)
     ).strip()
-    if not _OBJECT.fullmatch(revision):
+    # An annotated tag's object ID can resolve to a different commit. Never
+    # substitute another object or a matching branch for the requested commit.
+    if not is_full_object_id(revision) or (pinned and revision != ref):
         raise ValueError("Missing scan revision.")
     listing = await run(
         [*_GIT, "ls-tree", "--full-tree", "-rlz", revision],
@@ -138,7 +148,7 @@ async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree
             cwd=repository,
             env=_LOCAL,
             binary=True,
-            stdin="".join(f"{sha}\n" for sha, _, _ in batch),
+            stdin="".join(f"{item[0]}\n" for item in batch),
             stdout_limit=sum(item[2] + 100 for item in batch),
         )
         await asyncio.to_thread(_write_blobs, tree, output, batch, raw)
@@ -162,11 +172,12 @@ async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree
             continue
         if not 0 <= length <= MAX_FILE or used + length > MAX_TREE:
             tree.skipped["size limits"] += 1
+            tree.assets.inspect(name, mode == "100755", None)
             continue
         if batch and (size + length > MAX_FILE or len(batch) >= 512):
             await flush()
             size = 0
-        batch.append((sha, name, length))
+        batch.append((sha, name, length, mode == "100755"))
         size += length
         used += length
     if batch:

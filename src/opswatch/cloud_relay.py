@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse, Response
 from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command, valid_scan_command
 from .favicons import image_type
 from .studio_api import read_studio_action
-from .web_assets import SPA_PATHS, frontend_asset, frontend_page
+from .web_assets import CSP, SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
 LIMIT = 4 * 1024 * 1024
@@ -29,10 +29,6 @@ IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\Z")
 INCIDENT = re.compile(r"OW-[0-9]{1,17}\Z")
 REVIEW = re.compile(r"PR-[0-9]{4,17}\Z")
 ASSET_NAMES = {"app.css", "app.js", "geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
-CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-)
 
 
 def uuid_value(value):
@@ -79,6 +75,20 @@ def validate_service(service):
         "disabled",
     }:
         raise ValueError("Invalid service status")
+
+
+def _validate_monitor(monitor):
+    if "status" in monitor and monitor["status"] not in {"running", "stale", "not_started"}:
+        raise ValueError("Invalid monitor status")
+    deferred = monitor.get("verification_deferred")
+    if deferred is not None and type(deferred) is not bool:
+        raise ValueError("Invalid verification status")
+    if deferred:
+        seconds = monitor.get("verification_delay_seconds")
+        if type(seconds) is not int or not 0 <= seconds < 2**53:
+            raise ValueError("Invalid verification delay")
+    elif "verification_delay_seconds" in monitor:
+        raise ValueError("Unexpected verification delay")
 
 
 def validate_snapshot(snapshot):
@@ -135,9 +145,7 @@ def validate_snapshot(snapshot):
     for count in snapshot.get("summary", {}).values():
         if type(count) is not int or count < 0:
             raise ValueError("Invalid summary count")
-    monitor = snapshot.get("monitor", {})
-    if "status" in monitor and monitor["status"] not in {"running", "stale", "not_started"}:
-        raise ValueError("Invalid monitor status")
+    _validate_monitor(snapshot.get("monitor", {}))
     if "selection_editable" in snapshot and type(snapshot["selection_editable"]) is not bool:
         raise ValueError("Invalid monitoring selection state")
 
@@ -259,11 +267,15 @@ def public_snapshot(snapshot, freshness, now):
             if item.pop("checks_from_service", False) and item.get("enabled", True):
                 item["checks"] = checks.get(item["id"], [])
     if snapshot is None or now - freshness > 60:
-        data.setdefault("monitor", {})["status"] = "stale"
+        monitor = data.setdefault("monitor", {})
+        monitor["status"] = "stale"
+        monitor.pop("verification_deferred", None)
+        monitor.pop("verification_delay_seconds", None)
         if isinstance(data.get("repair_worker"), dict):
             data["repair_worker"]["status"] = "stale"
         if isinstance(data.get("review_worker"), dict):
             data["review_worker"]["status"] = "stale"
+            data["review_worker"].pop("advisories", None)
         if isinstance(data.get("studio_worker"), dict):
             data["studio_worker"]["status"] = "stale"
         if isinstance(data.get("studio"), dict):

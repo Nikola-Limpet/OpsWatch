@@ -25,19 +25,32 @@ from .cloud_store import RelayError
 from .config import Config
 from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
-from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent, recent_sample
+from .health import (
+    REPAIR_TIMEOUT,
+    STUDIO_TIMEOUT,
+    applicable,
+    monitor_status,
+    periodic,
+    recent,
+    recent_sample,
+    worker_advisories,
+)
 from .nightly_links import attach_threads
+from .outcomes import outcomes
 from .redact import sanitize
 from .repair_feedback import check_label
 from .repairs import Repairs, missing_failure_evidence, requires_local_review, reviewable_outcome
 from .repository_scans import RepositoryScans
+from .review_feedback import attach_assessments, save_assessment, valid_assessment
 from .review_fixes import REVIEW_REF, ReviewFixes, fix_snapshot
+from .review_metrics import attach_metrics
 from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
-from .storage import Store
+from .storage import Store, retry_write
 from .studio_api import read_studio_action
 from .verification import load_read_only_timelines, valid_sha
-from .web_assets import SPA_PATHS, frontend_asset, frontend_page
+from .verification_delay import verification_snapshot
+from .web_assets import CSP, SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
 
@@ -378,7 +391,42 @@ def _project_groups(config, services):
     return groups
 
 
-def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
+def _incident_snapshot(db, config, targets, now):
+    incidents = []
+    open_items = [
+        dict(r)
+        for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
+        if r["target"] in targets
+    ]
+    placeholders = ",".join("?" for _ in targets)
+    if targets:
+        rows = db.execute(
+            f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
+            "UNION ALL SELECT * FROM ("
+            f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
+            "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
+            (*targets, *targets),
+        )
+        incidents = [incident_record(r, config) for r in rows]
+    repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
+    if targets:
+        timelines, verifications = load_read_only_timelines(
+            db,
+            config,
+            [*incidents, *repair_incidents],
+            now,
+            repair_ids=[job["id"] for job in repairs],
+        )
+        for item in (*incidents, *repair_incidents):
+            if timeline := timelines.get(item["ref"]):
+                item["timeline"] = timeline
+        for job in repairs:
+            if verification := verifications.get(job["id"]):
+                job["verification"] = verification
+    return open_items, incidents, repairs, repair_incidents
+
+
+def snapshot(config: Config, *, include_nightly: bool = False, include_feedback: bool = False) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
     trends = {}
@@ -401,7 +449,7 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
                 key: json.loads(value)
                 for key, value in db.execute(
                     "SELECT name,value FROM state WHERE name IN "
-                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat',"
+                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat','scan_advisories',"
                     "'monitor_restart_required','telegram_unavailable')"
                 )
             }
@@ -409,39 +457,13 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
             worker_heartbeat = state.get("repair_heartbeat")
             checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
             trends = _query_history(db, targets)
-            open_items = [
-                dict(r)
-                for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
-                if r["target"] in targets
-            ]
-            placeholders = ",".join("?" for _ in targets)
-            if targets:
-                rows = db.execute(
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
-                    "UNION ALL SELECT * FROM ("
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
-                    "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
-                    (*targets, *targets),
-                )
-                incidents = [incident_record(r, config) for r in rows]
-            repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
-            if targets:
-                timelines, verifications = load_read_only_timelines(
-                    db,
-                    config,
-                    [*incidents, *repair_incidents],
-                    now,
-                    repair_ids=[job["id"] for job in repairs],
-                )
-                for item in (*incidents, *repair_incidents):
-                    if timeline := timelines.get(item["ref"]):
-                        item["timeline"] = timeline
-                for job in repairs:
-                    if verification := verifications.get(job["id"]):
-                        job["verification"] = verification
+            open_items, incidents, repairs, repair_incidents = _incident_snapshot(db, config, targets, now)
             investigations = _recent_investigations(db, targets)
             if include_nightly:
                 attach_threads(db, repairs, review_data["pr_reviews"])
+            if include_feedback:
+                attach_assessments(db, review_data["pr_reviews"])
+                attach_metrics(db, review_data["pr_reviews"])
     else:
         review_data = review_snapshot(config, None)
     monitor = monitor_status(heartbeat, now)
@@ -467,11 +489,15 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
             "status": monitor,
             "last_cycle": heartbeat,
             "restart_required": bool(state.get("monitor_restart_required")),
+            **verification_snapshot(database.parent, now),
         },
         "repair_worker": _worker_status(worker_heartbeat, now),
-        "review_worker": _worker_status(state.get("review_heartbeat"), now),
+        "review_worker": {
+            **_worker_status(state.get("review_heartbeat"), now),
+            "advisories": worker_advisories(state, now),
+        },
         # The same limit as studio_snapshot, so two pages never disagree.
-        "studio_worker": _worker_status(state.get("studio_heartbeat"), now, 30),
+        "studio_worker": _worker_status(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT),
         "summary": summary,
         "services": services,
         "projects": _project_groups(config, services),
@@ -537,11 +563,41 @@ def application(config: Config) -> FastAPI:
 
     async def state(request: Request):
         try:
-            return JSONResponse(snapshot(config, include_nightly=True))
+            data = snapshot(config, include_nightly=True, include_feedback=True)
+            return JSONResponse({**data, "local_outcomes": True})
         except sqlite3.Error:
             return JSONResponse(
                 {"error": "Monitor data is temporarily unavailable. Try refreshing."}, status_code=503
             )
+
+    async def outcome_report(request: Request):
+        days = request.query_params.get("days", "7")
+        if days not in {"7", "30"}:
+            return JSONResponse({"error": "Choose a 7 or 30 day window."}, status_code=400)
+        try:
+            return JSONResponse(await asyncio.to_thread(outcomes, config, int(days)))
+        except (OSError, sqlite3.Error):
+            return JSONResponse({"error": "Local outcomes are temporarily unavailable."}, status_code=503)
+
+    async def assess_finding(request: Request):
+        if not authorized(request):
+            return JSONResponse(
+                {"error": "Reload the local dashboard before rating a finding."}, status_code=403
+            )
+        try:
+            body = await read_json(request, 256)
+            if not valid_assessment(body):
+                return JSONResponse({"error": "Choose a valid finding and rating."}, status_code=400)
+            refresh_selection(config)
+            if not await retry_write(save_assessment, config, body, max_attempts=6, threaded=True):
+                return JSONResponse(
+                    {"error": "This review or rating changed. Refresh before rating it."}, status_code=409
+                )
+            return JSONResponse({"decision": body["decision"]})
+        except RelayError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        except (sqlite3.Error, OSError, ValueError):
+            return JSONResponse({"error": "Could not save this rating locally."}, status_code=503)
 
     async def evidence(request: Request):
         refresh_selection(config)
@@ -744,6 +800,8 @@ def application(config: Config) -> FastAPI:
         ("/assets/{name:path}", asset, ["GET"]),
         ("/favicons/{target_id}", favicon, ["GET"]),
         ("/api/snapshot", state, ["GET"]),
+        ("/api/outcomes", outcome_report, ["GET"]),
+        ("/api/reviews/feedback", assess_finding, ["POST"]),
         ("/api/csrf", csrf, ["GET"]),
         ("/api/incidents/{ref}", evidence, ["GET"]),
         ("/api/incidents/{ref}/fix", start_fix, ["POST"]),
@@ -762,14 +820,7 @@ def application(config: Config) -> FastAPI:
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            (
-                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                "connect-src 'self'; object-src 'none'; base-uri 'none'; "
-                "form-action 'none'; frame-ancestors 'none'"
-            ),
-        )
+        response.headers.setdefault("Content-Security-Policy", CSP)
         return response
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=headers)

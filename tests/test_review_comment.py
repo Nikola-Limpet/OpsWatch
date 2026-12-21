@@ -392,6 +392,8 @@ async def test_ambiguous_post_is_not_reported_as_delivered(github):
         {"completed": 1},
         {"files": False},
         {"omitted_files": 1},
+        {"filtered_files": 1},
+        {"binary_files": 1},
         {"masked_lines": 1},
         {"batches": "2"},
         {"completed": 3},
@@ -664,11 +666,36 @@ async def test_two_reports_of_one_defect_share_a_single_thread(github):
 
 async def test_paired_reports_without_a_line_keep_both_descriptions_in_the_summary(github):
     respond(github, ACTOR, [], ACTOR, PULL, POSTED)
-    other = HIGH.replace("Wrong total", "Cents drift")
+    other = "[High][Correctness] a.py:1 — Cents drift. Fix: Use integers. Verify: Add totals."
     await publish(results=[dict(BUGS, findings=[HIGH]), dict(BUGS, role="quality", findings=[other])])
     data = payload(github.await_args)
     assert "comments" not in data
-    assert "*Code quality also reported* · Cents drift." in data["body"]
+    summary = data["body"].split("```")[0]
+    assert "*Code quality also reported* · Cents drift." in summary
+    assert "**Fix** · Use integers." in summary
+    assert "**Verify** · Add totals." in summary
+    assert "Merge confidence 1/5" in summary
+    assert "Two high severity reports" in summary
+
+
+@pytest.mark.parametrize("mask", ["[redacted]", "[line omitted]", "[omitted]"])
+async def test_withheld_findings_do_not_collapse_to_one_concern(github, mask):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    masked = HIGH.replace("Wrong total.", mask)
+    await publish(results=[dict(BUGS, role=role, findings=[masked]) for role in ("bugs", "quality")])
+    summary = payload(github.await_args)["body"].split("```")[0]
+    assert "2 findings (2 high)" in summary
+    assert "Both reviewers" not in summary
+
+
+async def test_same_line_reports_omit_only_duplicate_instructions_in_summary(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    other = HIGH.replace("Wrong total", "Off by a cent").replace("Test cents", "Test refunds")
+    await publish(results=[dict(BUGS, findings=[HIGH]), dict(BUGS, role="quality", findings=[other])])
+    summary = payload(github.await_args)["body"].split("```")[0]
+    assert summary.count("**Fix** · Round once.") == 1
+    assert "**Verify** · Test cents." in summary
+    assert "**Verify** · Test refunds." in summary
 
 
 async def test_one_reviewer_can_report_two_defects_on_a_line(github):

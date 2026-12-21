@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import signal
 import time
 
@@ -12,6 +13,7 @@ from .auto_reviews import discovery
 from .repository_scans import RepositoryScans
 from .review_comment import publish_review
 from .reviews import PullRequests, saved_review
+from .security_scan import advisory_snapshot
 from .storage import retry_write, write_row
 
 
@@ -98,9 +100,18 @@ async def _deliver(requests):
         await asyncio.sleep(3)
 
 
+def _pulse(requests):
+    advisories = advisory_snapshot()
+    with requests.db as db:
+        db.executemany(
+            "INSERT OR REPLACE INTO state VALUES (?,?)",
+            (("review_heartbeat", json.dumps(time.time())), ("scan_advisories", json.dumps(advisories))),
+        )
+
+
 async def _heartbeat(requests):
     while True:
-        await retry_write(lambda: requests.store.set("review_heartbeat", time.time()))
+        await retry_write(_pulse, requests)
         await asyncio.sleep(5)
 
 

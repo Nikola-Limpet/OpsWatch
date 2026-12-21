@@ -16,19 +16,67 @@ from .types import Observation
 QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
 
+# The ordering in the partial index must match the lookup used by the
+# verification tracker, including jobs that predate the merge timestamp.
+MERGED_ORDER = """CASE WHEN json_type(payload,'$.merged_at') IN ('real','integer')
+                 AND json_extract(payload,'$.merged_at')>0
+                 THEN json_extract(payload,'$.merged_at') ELSE updated END DESC, id DESC"""
 
-async def retry_write(operation):
-    """Retry only a rolled-back SQLite transaction, never agent, GitHub or scanner work."""
+
+def index_merged_repairs(db):
+    db.execute(f"""CREATE INDEX IF NOT EXISTS merged_repair_conditions ON repair_jobs(
+        json_extract(payload,'$.evidence.target'),json_extract(payload,'$.evidence.key'),
+        {MERGED_ORDER},printf('RF-%04d',id)) WHERE status='merged' AND json_valid(payload)""")
+    if db.execute("PRAGMA table_info(unverified_merges)").fetchone():
+        return
+    # Distinguish a new merge from an expired verification. Keep just the IDs
+    # awaiting a first assessment. Older workers also write through these triggers.
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    if db.execute("PRAGMA table_info(unverified_merges)").fetchone():
+        return
+    db.execute("CREATE TABLE unverified_merges (job_id INTEGER PRIMARY KEY)")
+    db.execute("""INSERT INTO unverified_merges
+        SELECT id FROM repair_jobs j WHERE status='merged' AND json_valid(payload)
+        AND NOT EXISTS (SELECT 1 FROM repair_verifications WHERE repair_id=printf('RF-%04d',j.id))""")
+    for name, event, guard in (
+        ("created", "INSERT", "NEW.status='merged'"),
+        ("changed", "UPDATE OF status,payload", "NEW.status='merged' OR OLD.status='merged'"),
+    ):
+        db.execute(f"""CREATE TRIGGER merge_{name} AFTER {event} ON repair_jobs
+            WHEN {guard}
+            BEGIN
+                DELETE FROM unverified_merges WHERE job_id=NEW.id;
+                INSERT INTO unverified_merges SELECT NEW.id
+                WHERE NEW.status='merged' AND json_valid(NEW.payload)
+                AND NOT EXISTS (SELECT 1 FROM repair_verifications
+                                WHERE repair_id=printf('RF-%04d',NEW.id));
+            END""")
+    db.execute("""CREATE TRIGGER merge_removed AFTER DELETE ON repair_jobs
+        BEGIN DELETE FROM unverified_merges WHERE job_id=OLD.id; END""")
+    db.execute("""CREATE TRIGGER merge_assessed AFTER INSERT ON repair_verifications
+        BEGIN DELETE FROM unverified_merges WHERE job_id=CAST(substr(NEW.repair_id,4) AS INTEGER)
+              AND printf('RF-%04d',job_id)=NEW.repair_id; END""")
+
+
+async def retry_write(operation, /, *args, max_attempts=None, threaded=False, **kwargs):
+    """Retry only rolled-back SQLite transactions. Offload only operations opening their own connection."""
     delay = 0.05
+    attempts = 0
     while True:
+        attempts += 1
         try:
-            return operation()
+            if threaded:
+                return await asyncio.to_thread(operation, *args, **kwargs)
+            return operation(*args, **kwargs)
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                 raise
             if asyncio.current_task().cancelling():
                 # The next worker recovers jobs that could not be settled at shutdown.
                 raise asyncio.CancelledError from None
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
         await asyncio.sleep(delay)
         delay = min(delay * 2, 1)
 
@@ -43,6 +91,7 @@ async def write_row(db, sql, parameters):
 
 class Store:
     def __init__(self, data_dir: str, *, timeout: float = 10):
+        self.verification_candidates: tuple[tuple, tuple[int, ...]] | None = None
         directory = Path(data_dir)
         self.directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -67,6 +116,36 @@ class Store:
                 title TEXT, evidence TEXT, checked REAL,
                 PRIMARY KEY(target, key)
             );
+            CREATE TABLE IF NOT EXISTS repair_verifications (
+                repair_id TEXT PRIMARY KEY,
+                incident_ref TEXT NOT NULL,
+                target TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                condition_key TEXT NOT NULL,
+                incident_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated REAL NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS repair_verifications_condition
+                ON repair_verifications(target, condition_key, updated DESC);
+            CREATE INDEX IF NOT EXISTS verification_environments
+                ON repair_verifications(target, condition_key, environment);
+            CREATE TABLE IF NOT EXISTS known_working_revisions (
+                id INTEGER PRIMARY KEY,
+                target TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                deployment_id TEXT NOT NULL,
+                commit_sha TEXT,
+                repository TEXT,
+                source TEXT NOT NULL,
+                repair_ref TEXT,
+                incident_ref TEXT,
+                observed_at REAL NOT NULL,
+                UNIQUE(target, environment, deployment_id)
+            );
+            CREATE INDEX IF NOT EXISTS known_working_lookup
+                ON known_working_revisions(target, environment, observed_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS query_history (
                 bucket INTEGER, target TEXT, key TEXT, calls INTEGER, total_ms REAL,
                 PRIMARY KEY(bucket, target, key)
@@ -103,6 +182,11 @@ class Store:
             );
         """)
         os.chmod(directory / "opswatch.sqlite3", 0o600)
+        # On upgrade, monitoring may be the first (or only) worker started.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(repair_jobs)")}
+        if {"payload", "status", "updated", "id"} <= columns:
+            with self.db:
+                index_merged_repairs(self.db)
         self._initialize_incident_sequence()
 
     def _initialize_incident_sequence(self):
@@ -681,9 +765,27 @@ class Store:
                 (time.time(), target, action, json.dumps(sanitize(detail))),
             )
 
-    def prune(self, retention_days: int):
+    def _prune_links(self, cutoff):
+        for prefix, table in (("PR", "pr_reviews"), ("RF", "repair_jobs"), ("FX", "review_fixes")):
+            pattern = f"nightly_threads:{prefix}-*"
+            columns = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if not {"id", "updated"} <= columns:
+                self.db.execute("DELETE FROM state WHERE name GLOB ?", (pattern,))
+                continue
+            self.db.execute(
+                f"""DELETE FROM state WHERE name GLOB ? AND NOT EXISTS (
+                    SELECT 1 FROM {table} WHERE id=CAST(substr(state.name, ?) AS INTEGER)
+                    AND updated>=?)""",
+                (pattern, len(pattern), cutoff),
+            )
+
+    def prune(self, retention_days: int, *, targets: list[Target] | None = None):
+        from .verification import prune_verifications
+
         cutoff = time.time() - retention_days * 86400
         with self.db:
+            if self.db.execute("PRAGMA table_info(finding_feedback)").fetchone():
+                self.db.execute("DELETE FROM finding_feedback WHERE updated<?", (cutoff,))
             self.db.execute("DELETE FROM events WHERE seen<?", (cutoff,))
             self.db.execute("DELETE FROM pending_security_alerts WHERE created<?", (cutoff,))
             self.db.execute(
@@ -704,6 +806,12 @@ class Store:
                 (cutoff,),
             )
             self.db.execute("DELETE FROM incidents WHERE status='resolved' AND updated<?", (cutoff,))
+            self.db.execute(
+                "DELETE FROM state WHERE name GLOB 'notification:OW-*' AND NOT EXISTS "
+                "(SELECT 1 FROM incidents WHERE id=CAST(substr(state.name,17) AS INTEGER))"
+            )
+            self._prune_links(cutoff)
+            prune_verifications(self, cutoff, targets)
             self.db.execute("DELETE FROM audit WHERE created<?", (cutoff,))
             self.db.execute("DELETE FROM agent_runs WHERE created<?", (cutoff,))
             self.db.execute(

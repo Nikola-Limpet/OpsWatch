@@ -145,7 +145,7 @@ export function AppSidebar({
   readonly onNavigate: () => void;
 }) {
   return (
-    <Sidebar collapsible="icon" aria-label="Workspace">
+    <Sidebar collapsible="icon" role="complementary" aria-label="Workspace">
       <SidebarHeader>
         <Link className="brand" to="/" aria-label="OpsWatch overview">
           <BrandSymbol />
@@ -184,6 +184,16 @@ export function MenuButton({
     opened.current = false;
     // The sheet has no trigger of its own, so return focus after it unmounts.
     const target = navigated.current ? main : button;
+    const background = target.current?.closest('[inert]');
+    if (background) {
+      const observer = new MutationObserver(() => {
+        if (background.hasAttribute('inert')) return;
+        observer.disconnect();
+        target.current?.focus();
+      });
+      observer.observe(background, { attributes: true, attributeFilter: ['inert'] });
+      return () => observer.disconnect();
+    }
     const timer = setTimeout(() => target.current?.focus());
     return () => clearTimeout(timer);
   }, [openMobile, main, navigated]);

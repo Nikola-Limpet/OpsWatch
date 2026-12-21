@@ -7,10 +7,105 @@ from unittest.mock import AsyncMock
 import pytest
 
 from opswatch.config import RepairRepository
-from opswatch.github_pulls import open_pulls
+from opswatch.github_pulls import open_pulls, require_signatures
 
 REPO = RepairRepository(id="shop", github="Owner/Shop", base="release/next", checks=[["test"]])
 SINCE = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        "partial",
+        "viewer",
+        "viewer_id",
+        "repo",
+        "number",
+        "base",
+        "branch",
+        "head",
+        "fork",
+        "closed",
+        "count",
+        "cursor",
+        "missing",
+        "duplicate",
+        "unrelated",
+        "unsigned",
+        "signer",
+        "signer_id",
+        "proxy",
+        "state",
+        "truthy",
+        "invalid",
+        "omitted",
+        "unavailable",
+        "bad_json",
+    ],
+)
+async def test_signatures_require_exact_revision_and_personal_signer(signature_response, invalid):
+    info = dict(
+        baseRefName="main",
+        baseRefOid="a" * 40,
+        headRefOid="c" * 40,
+        state="OPEN",
+        isCrossRepository=False,
+        author={"login": "Owner"},
+        commits=[{"oid": x * 40, "authors": [{"login": "OWNER"}]} for x in "bc"],
+    )
+    response = signature_response(info, 17)
+    data = response["data"]
+    repo = data["repository"]
+    pr = repo["pullRequest"]
+    commits = pr["commits"]
+    nodes = commits["nodes"]
+    first = nodes[0]["commit"]
+    sig = first["signature"]
+    mutations = {
+        "partial": (response, "errors", [{"message": "private-marker"}]),
+        "viewer": (data["viewer"], "login", "other"),
+        "viewer_id": (data["viewer"], "databaseId", True),
+        "repo": (repo, "nameWithOwner", "other/web"),
+        "number": (pr, "number", 18),
+        "base": (pr, "baseRefOid", "f" * 40),
+        "branch": (pr, "baseRefName", "release"),
+        "head": (pr, "headRefOid", "e" * 40),
+        "fork": (pr, "isCrossRepository", True),
+        "closed": (pr, "state", "CLOSED"),
+        "count": (commits, "totalCount", 3),
+        "cursor": (commits["pageInfo"], "hasNextPage", True),
+        "missing": (commits, "nodes", nodes[1:]),
+        "duplicate": (first, "oid", info["headRefOid"]),
+        "unrelated": (first, "oid", "d" * 40),
+        "unsigned": (first, "signature", None),
+        "signer": (sig["signer"], "login", "private-marker"),
+        "signer_id": (sig["signer"], "databaseId", 456),
+        "proxy": (sig, "wasSignedByGitHub", True),
+        "state": (sig, "state", "UNKNOWN_KEY"),
+        "truthy": (sig, "isValid", "true"),
+        "invalid": (sig, "isValid", False),
+    }
+    if invalid in mutations:
+        target, key, value = mutations[invalid]
+        target[key] = value
+    if invalid == "omitted":
+        del first["signature"]
+    fetch = AsyncMock(return_value="private-marker" if invalid == "bad_json" else json.dumps(response))
+    if invalid == "unavailable":
+        fetch.side_effect = RuntimeError("private-marker")
+    check = require_signatures("owner/web", 17, info, ("Owner", 123), fetch)
+    if invalid:
+        with pytest.raises((ValueError, RuntimeError), match="signature") as exc:
+            await check
+        assert "private-marker" not in str(exc.value)
+    else:
+        await check
+    args = fetch.await_args.args[0]
+    assert args[:3] == ["gh", "api", "graphql"]
+    assert args[-6:] == ["-f", "owner=owner", "-f", "name=web", "-F", "number=17"]
+    assert "wasSignedByGitHub" in args[4]
+    assert "signer { login databaseId }" in args[4]
 
 
 def pull(number, offset=0, **fields):

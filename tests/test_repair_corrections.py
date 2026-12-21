@@ -488,3 +488,19 @@ def test_long_diagnostic_does_not_splice_around_sensitive_sections():
     detail = check_diagnostic(lines)
     assert "started" in detail
     assert "private tail" not in detail and "xxx" not in detail
+
+
+async def test_busy_publication_receipt_does_not_repeat_github(flow, transient_writer, monkeypatch):
+    flow.edits = [("value = 2\n", {})]
+    flow.verdicts = [("pass", [])]
+
+    async def command(argv, **options):
+        result = await flow.run(argv, **options)
+        if argv[:3] == ["gh", "pr", "create"]:
+            transient_writer(flow.store)
+        return result
+
+    monkeypatch.setattr(repairs, "run", command)
+    result = await flow.execute()
+    assert result["status"] == "pr_open", result
+    assert len(flow.published) == len(flow.prompts) == len(flow.reviewed) == 1

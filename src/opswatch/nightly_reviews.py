@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-from pathlib import Path
 
+from .nightly import check_cli, cli_path, desktop_env
 from .nightly_links import watch_start
 from .process import run
+
+DESKTOP_WARNING = "A desktop turn may still be running. Check Nightly before retrying."
 
 
 class ReviewRejected(RuntimeError):
@@ -73,8 +76,12 @@ def _final_report(state, run_id):
         raise ValueError("Invalid Nightly report JSON") from None
 
 
+def nightly_review_project() -> str | None:
+    return os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+
+
 def review_runner(default, title: str, links=None):
-    project = os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+    project = nightly_review_project()
     return NightlyReviews(project, title, links) if project else default
 
 
@@ -83,13 +90,35 @@ class NightlyReviews:
         self.links = links
         self.project = project
         self.title = title
-        self.threads: dict[str, str] = {}
-        # One bounded review round. Keep each thread's receipts in arrival order.
-        self.receipts: dict[str, list[str]] = {}
+        self.threads: set[str] = set()
+        self.ready = False
+        self.calls = {"bugs": 0, "quality": 0}
 
-    async def _verify(self, command, role, identity, model, *, run_id=None):
-        count = "1" if run_id else "0"
-        state = _response(await command("thread", "show", identity, "--messages", count, "--json"))
+    async def check_ready(self):
+        self.ready = False
+        await check_cli(run)
+        try:
+            rows = json.loads(await self._command("thread", "list", "--project", self.project, "--json"))
+            if isinstance(rows, list) and all(
+                isinstance(row, dict) and row.get("projectId") == self.project for row in rows
+            ):
+                self.ready = True
+                return
+        except (ValueError, OSError, RuntimeError):
+            pass
+        raise ValueError("Cannot reach the configured T3 Code Nightly review project.")
+
+    def _command(self, *args, message=None, timeout=30):
+        return run(
+            [str(cli_path()), *args],
+            env=desktop_env(),
+            stdin=message,
+            timeout=timeout,
+            failure_summary=_failure_summary,
+        )
+
+    async def _verify(self, command, role, identity, model, *, run_id, call):
+        state = _response(await command("thread", "show", identity, "--messages", "1", "--json"))
         thread = state.get("thread")
         if not isinstance(thread, dict) or any(
             thread.get(key) != value
@@ -105,47 +134,41 @@ class NightlyReviews:
             raise ValueError("Unexpected Nightly reviewer state")
         if thread.get("activeRunId") is not None:
             raise ValueError("Unfinished Nightly review")
-        expected = run_id or self.receipts[identity][-1]
-        if thread.get("latestRunId") != expected:
+        if thread.get("latestRunId") != run_id:
             raise ValueError("Nightly reviewer run changed")
         if self.links:
-            self.links.record(role, thread)
+            await self.links.record(role, thread, call=call)
         return state
 
     async def review(self, role, prompt, schema, model, config):
-        cli = str(Path.home() / ".t3/bin/t3")
-        env = {key: os.environ[key] for key in ("HOME", "PATH", "USER", "LANG") if key in os.environ}
+        async with asyncio.timeout(config.repair.timeout_seconds):
+            if not self.ready:
+                await self.check_ready()
+            return await self._turn(role, prompt, schema, model, config)
 
+    async def _turn(self, role, prompt, schema, model, config):
         async def command(*args, message=None):
-            return await run(
-                [cli, *args],
-                env=env,
-                stdin=message,
-                timeout=config.repair.timeout_seconds if message else 30,
-                failure_summary=_failure_summary,
+            return await self._command(
+                *args, message=message, timeout=config.repair.timeout_seconds if message else 30
             )
 
-        previous = self.threads.get(role)
-        if previous:
-            await self._verify(command, role, previous, model)
-            args = ["send", previous]
-        else:
-            if "nightly" not in await command("--version"):
-                raise RuntimeError("Nightly CLI required")
-            label = {"bugs": "Bug review", "quality": "Quality & security review"}[role]
-            args = [
-                "start",
-                self.project,
-                "--title",
-                f"{label} · {self.title}",
-                "--provider",
-                "codex",
-                "--model",
-                model,
-                "--option",
-                f"reasoningEffort={config.agent.reasoning}",
-            ]
-        async with watch_start(self.links, command, args, role, model):
+        # A fresh context per call keeps prior diffs out of later batches and corrections.
+        self.calls[role] += 1
+        call = self.calls[role]
+        label = {"bugs": "Bug review", "quality": "Quality & security review"}[role]
+        args = [
+            "start",
+            self.project,
+            "--title",
+            f"{label} · {self.title} · Call {call}",
+            "--provider",
+            "codex",
+            "--model",
+            model,
+            "--option",
+            f"reasoningEffort={config.agent.reasoning}",
+        ]
+        async with watch_start(self.links, command, args, role, model, call=call):
             # Ask for one final JSON reply. The CLI output-schema mode also asks
             # for an intermediate tool submission, which can precede a failed turn.
             result = _response(
@@ -171,19 +194,15 @@ class NightlyReviews:
         if result.get("status") != "completed":
             raise ValueError("Incomplete Nightly review")
         identity = result.get("threadId")
-        if not isinstance(identity, str) or not identity or (previous and previous != identity):
+        if isinstance(identity, str) and identity in self.threads:
+            raise ValueError("Review calls require separate threads")
+        if not isinstance(identity, str) or not identity:
             raise ValueError("Unexpected Nightly review thread")
         run_id = result.get("runId")
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("Missing Nightly review receipt")
-        # Reserve a new thread before yielding to the other reviewer. A completed
-        # receipt also pins the run to recheck before reuse if "show" times out.
-        if not previous and identity in self.receipts:
-            raise ValueError("Review roles require separate threads")
-        runs = self.receipts.setdefault(identity, [])
-        if run_id in runs:
-            raise ValueError("Replayed Nightly review receipt")
-        runs.append(run_id)
-        state = await self._verify(command, role, identity, model, run_id=run_id)
-        self.threads[role] = identity
+        # Reserve this fresh thread before the other role can claim it, even if
+        # its reply is malformed or the state lookup times out.
+        self.threads.add(identity)
+        state = await self._verify(command, role, identity, model, run_id=run_id, call=call)
         return _final_report(state, run_id)

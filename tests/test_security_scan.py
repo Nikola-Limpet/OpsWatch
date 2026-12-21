@@ -11,6 +11,7 @@ import pytest
 
 from opswatch import scan_tree, security_scan
 from opswatch.cli import parser
+from opswatch.repository_scans import relay_scan
 from opswatch.scan_report import MAX_DB_AGE, summarize
 from opswatch.scan_tree import Tree, fetch_repository, materialize
 from opswatch.security_scan import ScanFailure, inspect_tree, scan_command
@@ -103,6 +104,131 @@ async def test_snapshot_uses_only_pinned_objects_even_with_filters_and_staged_ch
     assert not (tmp_path / "executed").exists()
     assert not (out / "link").exists() and not (out / "module").exists()
     assert summarize(DOCUMENT, tree, out, time.time())["status"] == "partial"
+
+
+async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(tmp_path, monkeypatch):
+    repo, out = tmp_path / "repo", tmp_path / "tree"
+    webp = b"RIFF" + (12).to_bytes(4, "little") + b"WEBPVP8L" + b"\0" * 4
+    font = b"wOF2" + b"\0" * 4 + (48).to_bytes(4, "big") + b"\0" * 36
+    make_repository(
+        repo,
+        {
+            "private/logo.PNG": b"\x7fELF\0" + SENSITIVE.encode(),
+            "icon.webp": webp,
+            "other.webp": webp + b"\0",
+            "font.woff2": font,
+            "broken.woff2": font[:-1],
+            "wrong.woff": font,
+            "empty.gif": b"",
+            "huge.ttf": b"x" * 300,
+            "large.jpg": b"version https://git-lfs.github.com/spec/v1\nsize 500",
+            "tool": b"\x7fELF\0",
+        },
+    )
+    git(repo, "update-index", "--chmod=+x", "icon.webp")
+    git(repo, "commit", "-qm", "mode")
+    pinned = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-index", "--chmod=-x", "icon.webp")
+    (repo / "private/logo.PNG").write_bytes(b"replacement")
+    monkeypatch.setattr(scan_tree, "MAX_FILE", 256)
+    tree = await materialize(repo, out, pinned)
+    assert not (out / "icon.webp").stat().st_mode & 0o111
+    report = summarize(DOCUMENT, tree, out, time.time())
+    assert report["status"] == "partial"
+    assert report["omitted_files"] == 2
+    assert report["checked_assets"] == 7
+    # The embedded test marker must still reach the independent credential check.
+    assert report["by_kind"] == {"asset": 7, "credential": 1}
+    assert {(f["path"], f["rule"]) for f in report["findings"] if f["kind"] == "asset"} == {
+        ("private/logo.PNG", "ASSET-CODE"),
+        ("icon.webp", "ASSET-MODE"),
+        ("other.webp", "ASSET-SIZE"),
+        ("broken.woff2", "ASSET-SIZE"),
+        ("wrong.woff", "ASSET-HEADER"),
+        ("empty.gif", "ASSET-HEADER"),
+        ("huge.ttf", "ASSET-LIMIT"),
+    }
+    assert report["findings"][0]["severity"] == "high"
+    assert report["findings"][0]["rule"] == "ASSET-CODE"
+    assert SENSITIVE not in json.dumps(report)
+    assert "7 image and font files" in security_scan._text(report)
+    summary = relay_scan(report)
+    assert summary["checked_assets"] == 7
+    assert summary["by_kind"] == report["by_kind"]
+    assert "private/logo" not in json.dumps(summary)
+    assert "ASSET-CODE" not in json.dumps(summary)
+
+
+async def test_tree_budget_keeps_executable_asset_warning_without_reading_the_blob(tmp_path, monkeypatch):
+    repo, out = tmp_path / "repo", tmp_path / "snapshot"
+    make_repository(repo, {"a.txt": b"first", "b.jpg": b"\xff\xd8\xff\xe1\xff\xd9"})
+    git(repo, "update-index", "--chmod=+x", "b.jpg")
+    git(repo, "commit", "-qm", "mode")
+    monkeypatch.setattr(scan_tree, "MAX_TREE", 10)
+    tree = await materialize(repo, out)
+    assert tree.paths == {"a.txt"}
+    assert tree.skipped == {"size limits": 1}
+    assert tree.assets.checked == 0
+    assert tree.assets.issues == [("b.jpg", "ASSET-MODE"), ("b.jpg", "ASSET-LIMIT")]
+    assert not (out / "b.jpg").exists()
+    assert summarize(DOCUMENT, tree, out, time.time())["status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "name,content",
+    [
+        (
+            "image.png",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + bytes(17) + bytes.fromhex("0000000049454e44ae426082"),
+        ),
+        ("photo.JPG", b"\xff\xd8\xff\xe1image\xff\xd9"),
+        ("photo.jpeg", b"\xff\xd8\xff\xe1image\xff\xd9"),
+    ],
+)
+def test_asset_end_markers_detect_truncation_and_extra_bytes(name, content):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, content)
+    assert not tree.assets.issues
+    for damaged in (content[:-1], content + b"trailing-data"):
+        tree.assets.inspect(name, False, damaged)
+    assert tree.assets.issues == [(name, "ASSET-SIZE")] * 2
+    tree.assets.inspect(name, False, b"#!/bin/false")
+    assert tree.assets.issues[-1] == (name, "ASSET-CODE")
+
+
+@pytest.mark.parametrize(
+    "name,prefix",
+    [
+        ("pixel.gif", b"GIF89a"),
+        ("note.ttf", b"\0\x01\0\0"),
+        ("note.otf", b"OTTO"),
+        ("note.woff", b"wOFF" + b"\0" * 4 + (44).to_bytes(4, "big")),
+    ],
+)
+def test_asset_headers_are_checked_without_rendering(tmp_path, name, prefix):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, prefix.ljust(44, b"\0"))
+    assert tree.assets.checked == 1
+    assert not tree.assets.issues
+    tree.assets.inspect(name, False, b"#!/bin/false")
+    assert tree.assets.issues == [(name, "ASSET-CODE")]
+
+
+@pytest.mark.parametrize(
+    "name,header,rule",
+    [
+        ("shape.png", b"\x89PNG\r\n\x1a\n" + bytes(25), "ASSET-HEADER"),
+        ("icon.webp", b"RIFF" + bytes(4) + b"WAVE" + bytes(8), "ASSET-HEADER"),
+        ("icon.webp", b"RIFF" + bytes(4) + b"WEBPVP7 " + bytes(4), "ASSET-HEADER"),
+        ("text.woff", b"wOFF" + bytes(40), "ASSET-SIZE"),
+        ("text.woff2", b"wOF2" + bytes(44), "ASSET-SIZE"),
+    ],
+)
+def test_format_prefix_alone_does_not_validate_media(name, header, rule):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, header)
+    assert tree.assets.checked == 1
+    assert tree.assets.issues == [(name, rule)]
 
 
 @pytest.mark.parametrize(
@@ -325,6 +451,64 @@ async def test_missing_sandbox_never_executes_an_unisolated_scanner(monkeypatch,
     with pytest.raises(ScanFailure, match="Bubblewrap"):
         await inspect_tree(tree, tmp_path)
     runner.assert_not_awaited()
+
+
+async def test_scan_reviewed_commit_without_switching_branches(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    reviewed = make_repository(repo, {"requirements.txt": "example==1.0\n"})
+    manifest = repo / "requirements.txt"
+    manifest.write_text("example==2.0\n")
+    git(repo, "commit", "-qam", "newer")
+    head = git(repo, "rev-parse", "HEAD")
+    manifest.write_text("working copy")
+
+    async def inspect(tree, source):
+        assert tree.revision == reviewed
+        assert (source / "requirements.txt").read_text() == "example==1.0\n"
+        return {"head_sha": tree.revision, "status": "complete", "finding_count": 0}
+
+    scanner = AsyncMock(side_effect=inspect)
+    monkeypatch.setattr(security_scan, "inspect_tree", scanner)
+    args = ["scan-repo", str(repo), "--json", "--commit"]
+    assert await scan_command(parser().parse_args([*args, reviewed.upper()])) == 0
+    assert json.loads(capsys.readouterr().out)["head_sha"] == reviewed
+    assert manifest.read_text() == "working copy"
+    assert git(repo, "rev-parse", "HEAD") == head
+
+    git(repo, "tag", "--no-sign", "-a", "release", "-m", "fixture", reviewed)
+    for invalid in (git(repo, "rev-parse", "release"), git(repo, "rev-parse", "HEAD^{tree}"), "b" * 40):
+        assert await scan_command(parser().parse_args([*args, invalid])) == 2
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["status"] == "failed"
+        assert "requested commit" in doc["error"]
+        assert invalid not in str(doc)
+        assert str(tmp_path) not in str(doc)
+    scanner.assert_awaited_once()
+
+
+@pytest.mark.parametrize("value", ["", "HEAD", "FETCH_HEAD", "a" * 39, "x" * 40, "a" * 40 + "~1", "a" * 65])
+async def test_only_full_commit_ids_are_accepted_before_an_advisory_refresh(value, monkeypatch, capsys):
+    refresh, scan = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(security_scan, "refresh_if_needed", refresh)
+    monkeypatch.setattr(security_scan, "scan_repository", scan)
+    args = parser().parse_args(["scan-repo", "--json", "--refresh-db", "--commit", value])
+    assert await scan_command(args) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    refresh.assert_not_awaited()
+    scan.assert_not_awaited()
+
+
+async def test_review_commit_never_overrides_the_remote_branch(monkeypatch):
+    from opswatch.cli import main
+
+    fetch = AsyncMock()
+    monkeypatch.setattr(security_scan, "fetch_repository", fetch)
+    with pytest.raises(ScanFailure, match="local Git repository"):
+        await security_scan.scan_repository(github="owner/repo", base="main", commit=HEAD)
+    fetch.assert_not_awaited()
+    monkeypatch.setattr("sys.argv", ["opswatch", "scan-repo", "--repo", "web", "--commit", HEAD])
+    with pytest.raises(SystemExit, match="local checkout"):
+        main()
 
 
 async def test_local_cli_pins_full_commit_and_reports_unavailable_advisories(tmp_path, monkeypatch, capsys):
@@ -590,3 +774,83 @@ async def test_refresh_before_scan_is_opt_in_and_only_downloads_when_needed(monk
     updater.side_effect = None
     assert await scan_command(parser().parse_args([*cmd, "--refresh-db"])) == 2
     assert scan.await_count == 3 and "stale" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scope", ["contents", "packages", "id-token", "security-events"])
+def test_pr_write_scopes_and_global_write_grants(tmp_path, scope):
+    tree = make_tree(
+        tmp_path,
+        {
+            ".github/workflows/pull.yml": f"on: [push, pull_request]\npermissions: {{contents: read}}\n"
+            f"jobs:\n  build:\n    permissions: {{{scope}: write}}\n",
+            ".github/workflows/push.yml": f"on: push\npermissions: {{{scope}: write}}\n"
+            "jobs:\n  release:\n    permissions: {packages: write}\n",
+        },
+    )
+    result = summarize(DOCUMENT, tree, tmp_path, time.time())
+    assert [item["rule"] for item in result["findings"]] == ["CI-WRITE", "CI-WRITE"]
+
+
+def test_privileged_workflow_and_unpinned_docker_action(tmp_path):
+    tree = make_tree(
+        tmp_path,
+        {
+            ".github/workflows/downstream.yml": (
+                "on:\n  workflow_run:\n    workflows: [build]\npermissions: {}\njobs:\n  test:\n    steps:\n"
+                "      - uses: docker://alpine:latest\n"
+                "      - uses: docker://alpine@sha256:" + "d" * 64 + "\n"
+            )
+        },
+    )
+    result = summarize(DOCUMENT, tree, tmp_path, time.time())
+    assert {item["rule"]: item["line"] for item in result["findings"]} == {
+        "CI-WORKFLOW-RUN": 2,
+        "CI-DOCKER-PIN": 8,
+    }
+    assert result["finding_count"] == 2
+
+
+def test_own_ci_has_no_workflow_findings():
+    from opswatch.scan_workflows import workflow_findings
+
+    root = Path(__file__).resolve().parents[1]
+    assert list(workflow_findings(root, [".github/workflows/ci.yml"], str)) == []
+
+
+@pytest.mark.parametrize("case", ["push", "identical", "diverged", "dirty", "missing"])
+def test_ci_proves_the_revision_without_replacing_a_diverged_merge_tree(tmp_path, case):
+    script = Path(__file__).resolve().parents[1] / "scripts/ci-revision.sh"
+    repo = tmp_path / "repo"
+    candidate = make_repository(repo, {"check": "candidate"})
+    if case == "diverged":
+        (repo / "check").write_text("new base")
+    if case != "push":
+        git(repo, "commit", "--allow-empty", "-qam", "integration")
+    event = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    if case == "dirty":
+        (repo / "scratch").write_text("untracked")
+    result = subprocess.run(
+        ["bash", str(script)],
+        cwd=repo,
+        env={
+            "PATH": os.defpath,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_SHA": event,
+            "CANDIDATE_SHA": "f" * 40 if case == "missing" else candidate,
+        },
+        text=True,
+        capture_output=True,
+    )
+    assert git(repo, "rev-parse", "HEAD^{tree}") == tree
+    if case in {"dirty", "missing"}:
+        assert result.returncode != 0
+        assert git(repo, "rev-parse", "HEAD") == event
+    else:
+        expected = event if case == "diverged" else candidate
+        assert result.returncode == 0
+        assert git(repo, "rev-parse", "HEAD") == expected
+        assert result.stdout.startswith(f"sha={expected} dirty=false tree={tree}")
+        assert f"event={event} candidate={candidate}" in result.stdout

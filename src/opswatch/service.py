@@ -17,9 +17,10 @@ from .health import MONITOR_TIMEOUT, recent
 from .redact import redact_text
 from .security import Security
 from .selection import refresh_selection
-from .storage import QUIET_KINDS, QUIET_SECONDS, Store
+from .storage import QUIET_KINDS, QUIET_SECONDS, Store, retry_write
 from .telegram import Telegram
 from .types import Observation
+from .verification_delay import clear_verified, defer_verification, pending_verification
 
 log = logging.getLogger("opswatch")
 
@@ -80,6 +81,9 @@ class Service:
         self.delivery_lock = asyncio.Lock()
         self.daemon = False
         self.next_check = {}
+        self.verification_deferred: set[str] = set()
+        self._verified_version: int | None = None
+        self._next_verification = 0.0
         self.enabled_targets = {t.id for t in config.targets if t.enabled}
         self.background: set[asyncio.Task] = set()
 
@@ -120,13 +124,65 @@ class Service:
             if not self._observe_items(target, items):
                 return
             self._confirm_quiet(target, items, poll_started, clock)
-            from .verification import VerificationTracker
-
-            VerificationTracker(self.config, self.store).reconcile(target_id=target.id)
+            # Collection and observation have committed. Contention during verification must
+            # never cause another provider call, even if the monitor stops during a retry.
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
+            try:
+                await retry_write(self._verify, target.id, max_attempts=6)
+            except sqlite3.OperationalError as error:
+                if not _database_busy(error):
+                    raise
+                self.verification_deferred.add(target.id)
+                defer_verification(self.store.directory, one_shot=not self.daemon)
+                log.warning("verification_deferred: %s checks saved, verification database busy", target.id)
+            else:
+                self.verification_deferred.discard(target.id)
         if self.telegram and not self.daemon:
             async with self.delivery_lock:
                 await self.telegram.deliver()
+
+    def _verify(self, target_id: str | None = None):
+        from .verification import VerificationTracker
+
+        # The monitor's connection belongs to the event loop. Return it before sleeping so
+        # other collectors can progress and cancellation never changes their lock timeout.
+        db = self.store.db
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute("PRAGMA busy_timeout=0")
+            VerificationTracker(self.config, self.store).reconcile(target_id=target_id)
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+
+    async def _verify_changes(self):
+        # Target polls already verify their own observations. React to commits by
+        # other connections (e.g. a newly merged PR) and periodically re-evaluate
+        # time-based evidence and same-connection events even on an idle database.
+        pending = pending_verification(self.store.directory)
+        version = self.store.db.execute("PRAGMA data_version").fetchone()[0]
+        now = time.monotonic()
+        if (
+            not pending
+            and not self.verification_deferred
+            and self._verified_version == version
+            and now < self._next_verification
+        ):
+            return
+        try:
+            await retry_write(self._verify, max_attempts=6)
+        except sqlite3.OperationalError as error:
+            if not _database_busy(error):
+                raise
+            defer_verification(self.store.directory, one_shot=not self.daemon)
+            if self.daemon:
+                raise
+            log.warning("verification_deferred: checks saved, verification database busy")
+            return
+        clear_verified(self.store.directory, pending)
+        # Keep the pre-read version so a concurrent commit still triggers another pass.
+        self._verified_version = version
+        self._next_verification = now + 30
+        self.verification_deferred.clear()
 
     def _record_item(self, item: Observation, *, allow_diagnosis: bool = True):
         diagnose = allow_diagnosis and self.config.agent.auto_diagnose and self.telegram is not None
@@ -264,6 +320,10 @@ class Service:
                         ),
                         self.config,
                     )
+        # A later one-shot check can also settle a delay from a previous process.
+        if all_targets and not self.daemon and not self.verification_deferred:
+            if pending_verification(self.store.directory):
+                await self._verify_changes()
         if self.telegram and not self.daemon:
             await self.telegram.deliver()
 
@@ -368,12 +428,10 @@ class Service:
                         self.store.set("monitor_restart_required", needs_restart)
                     # A one-shot check also collects observations but cannot establish loop liveness.
                     self.store.set("heartbeat", time.time())
-                    from .verification import VerificationTracker
-
-                    VerificationTracker(self.config, self.store).reconcile()
+                    await self._verify_changes()
                     await self.external_heartbeat()
                     if self.store.get("last_prune", 0) < time.time() - 3600:
-                        self.store.prune(self.config.retention_days)
+                        self.store.prune(self.config.retention_days, targets=self.config.targets)
                         self.store.set("last_prune", time.time())
                 except sqlite3.OperationalError as error:
                     if not _database_busy(error):

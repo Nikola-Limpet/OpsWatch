@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from .process import run
 from .repairs import _github_environment, repair_environment
-from .review_report import PRIORITY, split_finding
+from .review_report import PRIORITY, masked_finding, section_limits, split_finding
 from .review_safety import safe_report_text
 from .reviewers import CombinedReview, Review, completed_progress, completed_security
 
@@ -87,7 +87,7 @@ class _Finding:
     detail: str
     roles: set[str]
     side: str = ""
-    related: _Finding | None = None  # The other reviewer's report of the same defect.
+    related: _Finding | None = None  # Independent report at the same location.
 
     def split(self) -> tuple[str, str]:
         """Separate a safe path:line reference from the description."""
@@ -109,22 +109,30 @@ class _Finding:
         if location and linked:
             heading.append(f"`{location}`")
         heading = " · ".join([*heading, f"*{source}*"])
-        prose = _prose(detail, 1400 - len(heading.encode()))
-        problem, fix, rest = prose.partition(" Fix: ")
+        budget = 1400 - len(heading.encode())
+        problem, fix, rest = detail.partition(" Fix: ")
         correction, verify, check = rest.partition(" Verify: ")
         if not (self.severity and fix and verify):
-            return heading, [prose]
+            return heading, [_prose(detail, budget)]
         # Only insert controller-owned Markdown after escaping all generated text.
+        sections = [problem, correction, check]
+        limits = section_limits([len(_prose(part).encode()) for part in sections], budget - 40)
+        problem, correction, check = (
+            _prose(part, limit) for part, limit in zip(sections, limits, strict=True)
+        )
         return heading, [problem, f"**Fix** · {correction}", f"**Verify** · {check}"]
 
     def render(self, number: int, *, inline: bool = False) -> str:
         heading, parts = self._parts(linked=True)
         if inline and len(parts) > 1:
             parts = [parts[0], "*Fix and verification are in the inline comment.*"]
-        elif self.related:
-            parts.append(
-                f"*{self.related.source()} also reported* · {self.related._parts(linked=False)[1][0]}"
-            )
+        elif self.related and not inline:
+            # A rejected inline position must not lose the second reviewer's fix
+            # or regression check. Suppress only steps already printed verbatim.
+            _, (problem, *steps) = self.related._parts(linked=False)
+            additions = [step for step in steps if step not in parts]
+            parts.append(f"*{self.related.source()} also reported* · {problem}")
+            parts.extend(additions)
         return "<br>".join([f"{number}. {heading}", *parts])
 
     def comment(self) -> dict | None:
@@ -141,7 +149,10 @@ class _Finding:
 
 def _score(findings: list[_Finding], *, limited: bool, flagged: bool) -> int:
     """Apply fixed rules to the recorded findings. A model never chooses the score."""
-    high = [item for item in findings if item.severity == "High"]
+    # A shared line is not proof that two different high-impact reports are one defect.
+    high = [
+        report for item in findings for report in (item, item.related) if report and report.severity == "High"
+    ]
     if flagged or len(high) > 1 or any(item.category == "Security" for item in high):
         return 1
     if high:
@@ -195,7 +206,8 @@ def _pair(items: list[_Finding]) -> list[_Finding]:
                 for other in paired
                 if item.severity
                 and ":" in location
-                and "[redacted]" not in item.detail + other.detail
+                and not masked_finding(item.detail)
+                and not masked_finding(other.detail)
                 and (other.split()[0], other.category, other.side) == (location, item.category, item.side)
                 and other.related is None
                 and not other.roles & item.roles
@@ -222,7 +234,7 @@ def _findings(results: dict[str, Review], records: dict[str, dict]) -> list[_Fin
             side = anchors.get(location[1], "") if location else ""
             # Compare entire reports before truncation. Redaction may hide distinct issues.
             key = split_finding(raw)[2]
-            previous = seen.get(key) if "[redacted]" not in detail else None
+            previous = seen.get(key) if not masked_finding(detail) else None
             if previous:
                 previous.roles.add(role)
                 if side and previous.side and side != previous.side:
@@ -237,7 +249,7 @@ def _findings(results: dict[str, Review], records: dict[str, dict]) -> list[_Fin
                 continue
             item = _Finding(severity, category, detail, {role}, side)
             items.append(item)
-            if "[redacted]" not in detail:
+            if not masked_finding(detail):
                 seen[key] = item
     items.sort(key=lambda item: (PRIORITY.get(item.severity, 3), item.category != "Security"))
     return _pair(items)
@@ -303,6 +315,8 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
         "",
         f"`{'■' * score}{'□' * (5 - score)}` · {total} · commit `{head[:12]}`",
     ]
+    if any(item.related and item.related.severity == "High" for item in findings):
+        lines.extend(("", "Two high severity reports share a location. Check both before merging."))
     if flagged:
         lines.extend(("", "> [!CAUTION]", "> **Possible credential material in additions.** "))
         lines[-1] += "Inspect privately before merging."
@@ -334,6 +348,10 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
                 coverage.append(f"{_count(progress['generated_files'], 'generated asset')} excluded")
             if progress.get("lock_files"):
                 coverage.append(f"{_count(progress['lock_files'], 'lockfile')} excluded")
+            if progress.get("binary_files"):
+                coverage.append(f"{_count(progress['binary_files'], 'binary file')} excluded")
+            if progress.get("filtered_files"):
+                coverage.append(f"{_count(progress['filtered_files'], 'file')} filtered locally")
         if progress["batches"] > 1:
             coverage.append(f"all {progress['batches']} batches completed")
         lines.append(f"| Coverage | {'⚠️' if limited else '✅'} {' · '.join(coverage)} |")
@@ -341,8 +359,9 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
             lines.extend(
                 (
                     "",
-                    "The repository security scan checks the configured branch or default HEAD. "
-                    "Verify dependency versions separately at the reviewed PR commit.",
+                    "The queued repository security scan checks the configured branch or default HEAD. "
+                    "To check dependency versions at the reviewed PR commit, run "
+                    f"`opswatch scan-repo . --commit {head}` in a local clone containing that commit.",
                 )
             )
         if progress.get("corrections"):
@@ -370,7 +389,7 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
             "- **4** · Only low severity findings, or a partial review with no findings",
             "- **3** · At least one medium or unrated finding",
             "- **2** · One high severity finding",
-            "- **1** · Several high severity findings, a high severity security finding, "
+            "- **1** · Several high severity reports, a high severity security finding, "
             "or possible credentials",
             "",
             "The score summarizes this review. It is not an approval or a substitute for CI or human review.",

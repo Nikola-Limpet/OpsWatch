@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { expect, it } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { snapshotFixture } from '../../test/fixtures';
@@ -79,6 +80,36 @@ it('retains the first repair review when a second round starts', () => {
   expect(
     screen.getByRole('link', { name: /Bug review · Round 2/ }),
   ).toHaveAttribute('href', `t3code://threads/${path(3)}`);
+});
+
+it('keeps earlier calls behind one disclosure and validates every destination', async () => {
+  const user = userEvent.setup();
+  render(
+    <NightlyThreadLinks
+      job={{
+        id: 'PR-0001',
+        nightly_threads: { bugs: path(3), quality: path(4) },
+        nightly_thread_history: {
+          bugs: [
+            { call: 1, path: path(1) },
+            { call: 2, path: path(2) + '?prompt=unsafe' },
+            { call: 3, path: path(3) },
+            { call: 66, path: path(5) },
+          ],
+          quality: [{ call: 1, path: path(6) }],
+        },
+      }}
+    />,
+  );
+  expect(
+    screen.getByRole('link', { name: /Bug review · Call 3/ }),
+  ).toHaveAttribute('href', `t3code://threads/${path(3)}`);
+  expect(screen.getAllByRole('link')).toHaveLength(2);
+  await user.click(screen.getByRole('button', { name: 'Earlier calls (1)' }));
+  expect(
+    screen.getByRole('link', { name: /Bug review · Call 1/ }),
+  ).toHaveAttribute('href', `t3code://threads/${path(1)}`);
+  expect(screen.getAllByRole('link')).toHaveLength(3);
 });
 
 it('renders no controls for legacy jobs, untrusted URLs, or prompt parameters', () => {

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .process import run
 from .scan_report import MAX_DB_AGE, summarize
-from .scan_tree import fetch_repository, materialize
+from .scan_tree import fetch_repository, is_full_object_id, materialize
 from .storage import retry_write
 
 _FLAGS = ["--config=", "--no-progress", "--disable-telemetry", "--skip-version-check", "--timeout=4m"]
@@ -53,16 +53,24 @@ def database_updated():
     return None
 
 
-def advisory_status():
+def advisory_snapshot():
+    """A worker can have a different cache directory from the dashboard or CLI."""
     try:
         updated = database_updated()
     except ScanFailure:
-        return "unavailable"
+        return {"status": "unavailable", "updated_at": None}
+    return advisory_age(updated, time.time())
+
+
+def advisory_age(updated, now):
     if updated is None:
-        return "missing"
-    if not -300 <= time.time() - updated <= MAX_DB_AGE:
-        return "stale"
-    return "current"
+        return {"status": "missing", "updated_at": None}
+    current = -300 <= now - updated <= MAX_DB_AGE
+    return {"status": "current" if current else "stale", "updated_at": updated}
+
+
+def advisory_status():
+    return advisory_snapshot()["status"]
 
 
 async def refresh_if_needed():
@@ -200,12 +208,14 @@ async def inspect_tree(tree, source):
         raise ScanFailure("The scanner returned an incomplete or unsupported report.") from None
 
 
-async def scan_repository(path: Path | None = None, *, github=None, base="", authorize=None):
+async def scan_repository(path: Path | None = None, *, github=None, base="", authorize=None, commit=None):
+    if commit is not None and (github or not is_full_object_id(commit)):
+        raise ScanFailure("Supply a full commit SHA from a local Git repository.")
     with tempfile.TemporaryDirectory(prefix="opswatch-scan-") as directory:
         source = Path(directory) / "source"
         try:
             async with asyncio.timeout(300):
-                ref = "HEAD"
+                ref = commit or "HEAD"
                 if github:
                     path = Path(directory) / "objects"
                     path.mkdir()
@@ -214,6 +224,11 @@ async def scan_repository(path: Path | None = None, *, github=None, base="", aut
                     raise ValueError
                 tree = await materialize(path, source, ref)
         except (ValueError, OSError, RuntimeError, TimeoutError):
+            if commit is not None:
+                raise ScanFailure(
+                    "Could not read the requested commit. Check that the full commit is present locally "
+                    "and the repository is within scan limits."
+                ) from None
             raise ScanFailure(
                 "Could not read the committed Git tree. Check access and scan size limits."
             ) from None
@@ -230,6 +245,8 @@ def _text(report):
         f"{report['packages']} package entries · {report['checked_manifests']} of "
         f"{report['manifests']} dependency inputs returned versions",
     ]
+    if report.get("checked_assets"):
+        lines.append(f"{report['checked_assets']} image and font files checked for header, size and Git mode")
     if updated := report["database_updated"]:
         lines.append(f"Advisory database · {datetime.fromtimestamp(updated, UTC).isoformat()}")
     for inventory in report["inventory"]:
@@ -257,9 +274,12 @@ async def scan_command(args):
             updated = await update_database()
             print(f"Advisory database · {datetime.fromtimestamp(updated, UTC).isoformat()}")
             return 0
+        commit = args.commit.lower() if args.commit is not None else None
+        if commit is not None and not is_full_object_id(commit):
+            raise ScanFailure("Supply a full commit SHA from a local Git repository.")
         if args.refresh_db:
             await refresh_if_needed()
-        report = await scan_repository(args.path or Path.cwd())
+        report = await scan_repository(args.path or Path.cwd(), commit=commit)
         print(json.dumps(report, indent=2) if args.json else _text(report))
         if report["status"] == "partial":
             return 2

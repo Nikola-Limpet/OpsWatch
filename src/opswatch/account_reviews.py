@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from .owned_pulls import inventory
 from .repairs import DailyLimitReached
+from .storage import retry_write
 
 ACCOUNT = "review_account"
 AUTO_SINCE = "auto_review_since"
@@ -75,11 +76,15 @@ def _disable_comments(requests, account):
 
 async def enable_account(requests, account, post_comments, *, baseline=None):
     """Record current open heads without reviewing historical PRs on first activation."""
-    if not post_comments and _disable_comments(requests, account):
+    if not post_comments and await retry_write(_disable_comments, requests, account):
         return
     since = time.time()
     previous = requests.store.get(ACCOUNT)
     login, repos = await inventory(account)
+    await retry_write(_activate, requests, previous, login, repos, since, post_comments, baseline)
+
+
+def _activate(requests, previous, login, repos, since, post_comments, baseline):
     with requests.db as db:
         db.execute(BEGIN_IMMEDIATE)
         existing = requests.store.get(ACCOUNT)
@@ -204,42 +209,38 @@ async def scan_account(requests, scope, since):
         observed_ns = time.time_ns()
         _, repos = await inventory(scope["account"])
     except ValueError:
-        if requests.store.get(AUTO_SINCE) == since:
-            requests.store.set(
-                SCAN,
-                {
-                    "since": since,
-                    "checked": 0,
-                    "failed": max(1, len(scope["repositories"])),
-                    "queued": 0,
-                    "limit_reached": False,
-                    "finished_at": time.time(),
-                },
-            )
-        return
-    observed, candidates = _eligible(repos, requests.store.get("review_heads", {}), since, now)
+        repos = None
+    return await retry_write(_save_scan, requests, scope, since, now, repos, observed_ns)
+
+
+def _save_scan(requests, scope, since, now, repos, observed_ns):
     with requests.db as db:
         db.execute(BEGIN_IMMEDIATE)
         if requests.store.get(AUTO_SINCE) != since or requests.store.get(ACCOUNT) != scope:
             return
-        scope["repositories"] = sorted(repos)
-        _write(db, ACCOUNT, scope)
-        _write(db, "review_heads", observed)
-        _refresh_reservations(requests, candidates, since, scope)
-    queued, pending = _reserve(requests, candidates, since, scope)
-    if requests.store.get(AUTO_SINCE) == since:
-        requests.store.set(
+        queued = pending = 0
+        if repos is not None:
+            observed, candidates = _eligible(repos, requests.store.get("review_heads", {}), since, now)
+            updated = {**scope, "repositories": sorted(repos)}
+            _write(db, ACCOUNT, updated)
+            _write(db, "review_heads", observed)
+            _refresh_reservations(requests, candidates, since, updated)
+            queued, pending = _reserve(requests, candidates, since, updated)
+        _write(
+            db,
             SCAN,
             {
                 "since": since,
-                "checked": len(repos),
-                "failed": 0,
+                "checked": len(repos or {}),
+                "failed": max(1, len(scope["repositories"])) if repos is None else 0,
                 "queued": queued,
                 "waiting": pending,
                 "limit_reached": pending > 0,
                 "finished_at": time.time(),
             },
         )
+        if repos is None:
+            return
         return {
             (name.casefold(), pull.number): pull.observed_ns or observed_ns
             for name, pulls in repos.items()

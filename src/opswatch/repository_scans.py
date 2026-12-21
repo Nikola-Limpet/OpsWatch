@@ -67,6 +67,7 @@ def relay_scan(scan):
         "omitted_files",
         "omission_counts",
         "binary_files",
+        "checked_assets",
         "configs",
         "database_updated",
         "manifests",

@@ -12,9 +12,11 @@ import pytest
 from opswatch.auto_reviews import discovery, scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
+from opswatch.nightly_reviews import ReviewRejected
+from opswatch.outcomes import outcomes
 from opswatch.repairs import Repairs
 from opswatch.review_comment import _body, _review
-from opswatch.review_report import BatchReport, merge_anchors
+from opswatch.review_report import BatchReport, citation_guide, merge_anchors
 from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -135,12 +137,15 @@ class ReviewCommands:
     """Only support GitHub reads and sandboxed reviewers, never run setup or PR code."""
 
     def __init__(self):
+        self.viewer = {"login": "Owner", "id": 123}
         self.metadata = {
             "url": PR_URL,
             "state": "OPEN",
             "baseRefName": "main",
             "baseRefOid": "b" * 40,
             "headRefOid": HEAD,
+            "author": {"login": "owner"},
+            "commits": [{"oid": HEAD, "authors": [{"login": "OWNER"}]}],
             "changedFiles": 1,
             "additions": 1,
             "deletions": 1,
@@ -151,6 +156,8 @@ class ReviewCommands:
         self.after_review = {}
 
     async def run(self, argv, **kwargs):
+        if argv[:3] == ["gh", "api", "user"]:
+            return json.dumps(self.viewer)
         if argv[:2] == ["gh", "api"]:
             # An incomplete provider diff without a verifiable merge base must fail closed.
             return ""
@@ -197,6 +204,13 @@ async def run_review(workspace):
     return review_snapshot(config, store.db)["pr_reviews"][0]
 
 
+def check_stop(workspace, expected):
+    config, store, _ = workspace
+    raw = store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    assert json.loads(raw)["stop_reason"] == expected
+    assert outcomes(config)["current"]["reviews"]["stopped_by_reason"] == {expected: 1}
+
+
 async def test_missing_login_never_consumes_a_review_slot(workspace, commands, codex_login):
     codex_login.side_effect = RuntimeError("private-provider-response")
     result = await run_review(workspace)
@@ -204,6 +218,20 @@ async def test_missing_login_never_consumes_a_review_slot(workspace, commands, c
     assert "private-provider-response" not in str(result)
     assert not commands.prompts and result["status"] == "blocked"
     assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    check_stop(workspace, "auth")
+
+
+async def test_rejection_uses_only_a_bounded_reason_and_no_private_model_alias(workspace, commands):
+    config, store, _ = workspace
+    config.repair.model = "private-team-alias"
+    commands.results[0] = ReviewRejected("private-provider-response")
+    result = await run_review(workspace)
+    assert result["status"] == "blocked"
+    check_stop(workspace, "rejected")
+    report = outcomes(config)["current"]["reviews"]
+    assert report["by_model"]["unattributed"]["calls"] == 2
+    assert "private" not in store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    assert "private" not in json.dumps(report)
 
 
 async def test_incompatible_diagnosis_model_blocks_only_until_explicitly_configured(
@@ -248,6 +276,33 @@ async def test_both_reviewers_run_concurrently_in_separate_directories(workspace
         result = await run_review(workspace)
     assert result["status"] == "passed", result
     assert len(directories) == 2
+
+
+async def test_long_unicode_report_keeps_problem_correction_and_check_on_dashboard_and_github(
+    workspace, commands
+):
+    issue = finding("Negative stock. " + "ខ" * 1000)
+    issue.update(fix="Reserve stock. " + "🍎" * 600, verify="Race two orders. " + "🌱" * 600)
+    commands.results[0].update(verdict="changes_requested", findings=[issue])
+    result = await run_review(workspace)
+    assert result["status"] == "changes_requested"
+    rendered = result["reviews"][0]["findings"][0]
+    assert len(rendered) <= 600
+    assert "cart.py:1 — Negative stock." in rendered
+    assert " Fix: Reserve stock." in rendered
+    assert " Verify: Race two orders." in rendered
+    public = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "Negative stock." in public
+    assert "Reserve stock." in public
+    assert "Race two orders." in public
+
+
+def test_compacting_a_long_finding_never_recovers_redacted_contents():
+    issue = finding("Private details " + "x" * 1000 + " token=demo-private-value")
+    report = BatchReport.model_validate(
+        {"verdict": "changes_requested", "summary": "Review completed.", "findings": [issue]}
+    ).record(DIFF)
+    assert report["findings"] == ["[Medium][Correctness] cart.py:1 [redacted]"]
 
 
 async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, commands):
@@ -316,6 +371,7 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
     if verdict == "blocked":
         assert result["status"] == "blocked"
         assert result["comment_status"] == "skipped"
+        check_stop(workspace, "report_blocked")
         return
     assert result["status"] == ("partial" if verdict == "pass" else "changes_requested")
     assert result["comment_status"] == "pending"
@@ -331,6 +387,7 @@ async def test_changed_pr_cannot_inherit_passing_reviews(workspace, commands, ch
     result = await run_review(workspace)
     assert commands.prompts, result
     assert result["status"] == "blocked", result
+    check_stop(workspace, "ineligible" if "state" in change else "superseded")
 
 
 @pytest.mark.parametrize("metadata", [{"state": "MERGED"}, {"url": "https://github.com/other/web/pull/17"}])
@@ -718,6 +775,7 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
         files=4 if filtered else 3,
         omitted_files=int(filtered),
         masked_lines=int(filtered),
+        **({"filtered_files": 1} if filtered else {}),
     )
     assert len(result["reviews"]) == 2
     for n in range(3):
@@ -736,6 +794,26 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
     assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
     with pytest.raises(ValueError, match="Daily PR review limit"):
         jobs.enqueue(result["repository"], 18)
+
+
+async def test_reusing_spare_capacity_fits_budget_without_skipping_any_review(workspace, commands):
+    config, store, _ = workspace
+    config.repair.max_batches_per_review = 2
+    large_pr(commands)
+    # Each file exceeds half of a batch, but this middle file has two independent hunks.
+    commands.diff = commands.diff.replace(
+        "run_part_1('" + "x" * 73000 + "')",
+        "middle_first('" + "x" * 36500 + "')\n@@ -11 +11 @@\n-old()\n+middle_second('" + "y" * 36500 + "')",
+    )
+    commands.metadata.update(additions=4, deletions=4)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert result["review_progress"]["batches"] == result["review_progress"]["completed"] == 2
+    assert len(commands.prompts) == 4
+    for index, prompt in enumerate(commands.prompts):
+        assert ("run_part_0" in prompt) == ("middle_first" in prompt) == (index < 2)
+        assert ("run_part_2" in prompt) == ("middle_second" in prompt) == (index >= 2)
+    assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
 
 
 async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comment(workspace, commands):
@@ -772,6 +850,7 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
     assert result["comment_status"] == "skipped"
     assert result["review_progress"]["completed"] == 1
     assert "private failure" not in str(result)
+    check_stop(workspace, "timeout")
     with pytest.raises(ValueError):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
@@ -1013,6 +1092,10 @@ async def test_over_budget_pr_reports_cost_before_reserving_a_slot(workspace, co
     large_pr(commands)
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
+    assert metrics["over_budget"] == 1
+    check_stop(workspace, "over_budget")
+    assert metrics["batches"] == metrics["calls"] == 0
     assert "3 batches (6 reviewer calls)" in result["error"] and "limit is 2" in result["error"]
     assert result["review_progress"]["completed"] == 0 and not commands.prompts
     assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
@@ -1036,6 +1119,7 @@ async def test_generated_assets_use_zero_inference_bytes_and_credential_checks_s
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
     assert "2 generated assets" in body and "1 lockfile" in body and "repository security scan" in body
     assert "configured branch or default HEAD" in body and "reviewed PR commit" in body
+    assert f"`opswatch scan-repo . --commit {HEAD}`" in body
     assert all("total = price" in p for p in commands.prompts)
     assert all(
         data not in str(commands.prompts) + str(result) + body for data in [marker, *generated.values()]
@@ -1047,6 +1131,49 @@ async def test_lockfile_only_review_has_a_concrete_next_step_and_no_call(workspa
     result = await run_review(workspace)
     assert result["status"] == "blocked" and result["review_progress"]["lock_files"] == 1
     assert "scan the exact commit" in result["error"] and not commands.prompts
+    check_stop(workspace, "filtered")
+
+
+def test_citation_guide_uses_only_visible_lines_and_omits_an_oversized_index():
+    patch = (
+        "diff --git a/a.py b/a.py\n@@ -8,2 +9,5 @@\n"
+        " original\n-before\n+[line omitted]\n+first\n+second\n+third\n"
+    )
+    guide = citation_guide(patch)
+    assert json.loads(guide.splitlines()[-1]) == {"a.py": {"LEFT": [[9, 9]], "RIGHT": [[11, 13]]}}
+    assert "before" not in guide
+    assert "line omitted" not in guide
+    assert not citation_guide("".join(patch.replace("a.py", f"{i}.py") for i in range(200)))
+
+
+async def test_citation_correction_cannot_swap_security_controls(workspace, commands):
+    issue = finding("Unfiltered record in the log.", line=51, category="Security")
+    response = {"verdict": "changes_requested", "findings": [issue], "summary": "Private observation."}
+    commands.results[1] = {**response, "security": {**CHECKS, "privacy": "finding"}}
+    commands.results.append(
+        {**response, "findings": [{**issue, "line": 1}], "security": {**CHECKS, "access": "finding"}}
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert len(commands.prompts) == 3
+    assert "Private observation" not in commands.prompts[2]
+    assert issue["problem"] in commands.prompts[2]
+    assert "cart.py:51" not in commands.prompts[2]
+    assert json.dumps(commands.results[1]["security"]) in commands.prompts[2]
+    assert "changed the original findings" in str(result)
+
+
+async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspace, commands):
+    commands.results[1]["security"] = {"private-field-name": "private-model-data"}
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert "security checklist" in str(result)
+    assert len(commands.prompts) == 2
+    assert "private-field-name" not in str(result)
+    assert "private-model-data" not in str(result)
+    check_stop(workspace, "invalid_response")
 
 
 @pytest.mark.parametrize(
@@ -1080,8 +1207,19 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     if len(commands.prompts) == 3:
         assert commands.prompts[-1].startswith("Citation correction.")
         assert "cart.py:51" not in commands.prompts[-1]
+        assert '"cart.py":{"LEFT":[[1,1]],"RIGHT":[[1,1]]}' in commands.prompts[-1]
     assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
     assert "_citation" not in str(result)
+    metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
+    assert metrics["calls"] == len(commands.prompts)
+    assert metrics["batches"] == 1
+    assert metrics["citation_retries"] == int(len(commands.prompts) == 3)
+    assert metrics["citation_successes"] == int(outcome == "valid")
+    assert metrics["prompt_bytes"] == sum(len(prompt.encode()) for prompt in commands.prompts)
+    assert ("to_findings_ms" in metrics) == (outcome == "valid")
+    assert metrics["elapsed_ms"] >= 0
+    assert "metrics" not in result
+    assert "elapsed_ms" not in str(result)
     if outcome == "valid":
         assert result["status"] == "changes_requested" and result["comment_status"] == "pending"
         assert result["review_progress"]["corrections"] == 1
@@ -1129,6 +1267,7 @@ async def test_review_wall_clock_budget_cancels_both_roles_without_repeating_the
         result = await run_automatic_review(workspace, commands)
     assert len(set(cancelled)) == 2
     assert result["status"] == "blocked" and "time limit" in result["error"]
+    check_stop(workspace, "timeout")
     assert result["comment_status"] == "skipped" and result["review_progress"]["completed"] == 0
     assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0]
 
@@ -1213,6 +1352,323 @@ def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_gith
     assert body.count("⚠️ See findings") == 2
     assert "Private field in log" in body
     assert "Missing access check" in body
+
+
+@pytest.mark.parametrize(
+    "responses", [[OSError("private")], ["stable"], ["v1-nightly", RuntimeError("private")]]
+)
+async def test_nightly_offline_does_not_consume_review_slot(workspace, commands, monkeypatch, responses):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+    monkeypatch.setattr("opswatch.nightly_reviews.run", AsyncMock(side_effect=responses))
+    monkeypatch.setattr(workspace[2], "_start", lambda *args: pytest.fail("slot claimed"))
+    result = await run_review(workspace)
+    assert "Nightly" in result["error"]
+    assert "private" not in str(result)
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("fork", [True, None])
+async def test_nightly_rejects_unverified_or_fork_pr(workspace, commands, monkeypatch, fork):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = fork
+    result = await run_review(workspace)
+    assert "same-repository" in result["error"]
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"author": {"login": "another-user"}},
+        {"author": {"login": "owner", "is_bot": True}},
+        {"author": None},
+        {"commits": []},
+        {"commits": [{"oid": HEAD, "authors": [{"login": "owner"}, {"login": "another-user"}]}]},
+        {"commits": [{"oid": HEAD, "authors": [{}]}]},
+        {"commits": [{"oid": "0" * 40, "authors": [{"login": "owner"}]}]},
+        {"commits": [{"oid": HEAD, "authors": [{"login": "owner"}]}] * 100},
+    ],
+)
+async def test_desktop_refuses_unknown_authorship_before_diff_or_reservation(
+    workspace, commands, monkeypatch, change
+):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata.update(isCrossRepository=False, **change)
+    desktop = AsyncMock()
+    reader = AsyncMock(wraps=commands.run)
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", reader)
+    result = await run_review(workspace)
+    assert "signed-in account" in result["error"]
+    assert "another-user" not in str(result)
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    assert [call.args[0][:3] for call in reader.await_args_list] == [
+        ["gh", "api", "user"],
+        ["gh", "pr", "view"],
+    ]
+    assert "author,commits" in reader.await_args_list[1].args[0][-1]
+    desktop.assert_not_awaited()
+
+
+async def test_nightly_requires_verified_viewer_and_rechecks_after_diff(workspace, commands, monkeypatch):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+    calls = []
+
+    async def changed(argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "diff"]:
+            commands.metadata["commits"][0]["authors"] = [{"login": "stranger"}]
+        calls.append(argv[:3])
+        return await commands.run(argv, **kwargs)
+
+    desktop = AsyncMock()
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", changed)
+    commands.viewer["id"] = True
+    assert "signed-in" in (await run_review(workspace))["error"]
+    assert calls == [["gh", "api", "user"]]
+    commands.viewer["id"] = 123
+    assert "signed-in" in (await run_review(workspace))["error"]
+    assert calls[-3:] == [["gh", "pr", "view"], ["gh", "pr", "diff"], ["gh", "pr", "view"]]
+    assert not workspace[1].db.execute("SELECT 1 FROM pr_reviews WHERE started IS NOT NULL").fetchone()
+    desktop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("when", ["before", "after", "during_preflight", "codex"])
+async def test_strict_nightly_requires_signatures_before_review(
+    workspace, commands, monkeypatch, signature_response, when
+):
+    config, store, jobs = workspace
+    if when != "codex":
+        monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+    config.repair.require_signed_commits = when != "during_preflight"
+    calls = []
+
+    async def read(argv, **kwargs):
+        calls.append(argv[:3])
+        if argv[:3] == ["gh", "api", "graphql"]:
+            response = signature_response(commands.metadata, 17)
+            if when == "before" or ["gh", "pr", "diff"] in calls:
+                response["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["signature"][
+                    "isValid"
+                ] = False
+            return json.dumps(response)
+        return await commands.run(argv, **kwargs)
+
+    async def tighten(*args, **kwargs):
+        config.repair.require_signed_commits = True
+
+    desktop = AsyncMock()
+    if when == "during_preflight":
+        monkeypatch.setattr("opswatch.nightly_reviews.NightlyReviews.check_ready", tighten)
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", read)
+    job = await run_review(workspace)
+    if when == "codex":
+        assert job["status"] == "passed"
+        assert ["gh", "api", "graphql"] not in calls
+    else:
+        assert job["status"] == "blocked"
+        assert "signature" in job["error"].lower()
+        assert (["gh", "pr", "diff"] in calls) is (when != "before")
+        assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    desktop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("author_changed", [False, True])
+async def test_nightly_large_review_isolates_each_batch(
+    workspace, commands, monkeypatch, author_changed, signature_response
+):
+    from opswatch.dashboard import snapshot
+
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    large_pr(commands)
+    commands.metadata["isCrossRepository"] = False
+    workspace[0].repair.require_signed_commits = True
+    signatures = []
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            signatures.append(argv)
+            return json.dumps(signature_response(commands.metadata, 17))
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", read)
+    prompts, reports = [], {}
+    origin = "https://app.t3.codes/threads/11111111-1111-1111-1111-111111111111/"
+
+    async def desktop(argv, *, stdin, **kwargs):
+        if argv[1] == "--version":
+            return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
+        if argv[2] == "show":
+            return json.dumps(
+                {
+                    "thread": dict(
+                        threadId=argv[3],
+                        link=origin + argv[3],
+                        projectId="project",
+                        status="completed",
+                        providerInstanceId="codex",
+                        runtimeMode="full-access",
+                        model=workspace[0].agent.model,
+                        latestRunId="run-" + argv[3],
+                    ),
+                    "messages": [{"role": "assistant", "runId": "run-" + argv[3], "text": reports[argv[3]]}],
+                }
+            )
+        assert argv[2] == "start"
+        prompts.append(stdin)
+        if author_changed:
+            commands.metadata["author"] = {"login": "collaborator"}
+        output = dict(verdict="pass", findings=[], summary="OK")
+        if "Quality" in argv[argv.index("--title") + 1]:
+            output["security"] = CHECKS
+        identity = f"22222222-2222-2222-2222-{len(prompts):012d}"
+        reports[identity] = json.dumps(output)
+        return json.dumps(dict(status="completed", threadId=identity, runId="run-" + identity))
+
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    result = await run_review(workspace)
+    if author_changed:
+        assert result["status"] == "blocked"
+        assert "signed-in" in result["error"]
+        assert len(prompts) == 2
+        return
+    assert result["status"] == "passed", result
+    assert len(signatures) == 5  # Before and after diff, between batches, at completion.
+    assert len(prompts) == 6
+    assert all(p.count("run_part_") == 1 for p in prompts)
+    assert "nightly_thread_history" not in result
+    job = snapshot(workspace[0], include_nightly=True)["pr_reviews"][0]
+    calls = job["nightly_thread_history"]
+    metrics = json.loads(workspace[1].db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
+    assert metrics["nightly_calls"] == 6
+    assert metrics["model"] == workspace[0].agent.model
+    group = outcomes(workspace[0])["current"]["reviews"]["by_model"][metrics["model"]]
+    assert group["nightly_calls"] == group["calls"] == 6
+    assert group["timed_calls"] == 6
+    assert group["total_call_ms"] >= group["slowest_call_ms"] >= 0
+    assert group["usage_calls"] == 0
+    assert "usage_calls" not in metrics
+    assert set(calls) == {"bugs", "quality"}
+    assert all([item["call"] for item in role] == [1, 2, 3] for role in calls.values())
+    assert len({item["path"] for role in calls.values() for item in role}) == 6
+
+
+async def test_nightly_timeout_warns_about_desktop(workspace, commands, monkeypatch):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+
+    async def stalled(argv, **kwargs):
+        if argv[1] == "--version":
+            return "v1-nightly"
+        if argv[2] == "list":
+            return "[]"
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("opswatch.nightly_reviews.run", stalled)
+    monkeypatch.setattr(workspace[2], "_review_config", lambda: workspace[0])
+    workspace[0].repair.timeout_seconds = 0.01
+    async with asyncio.timeout(3):
+        result = await run_review(workspace)
+    assert result["status"] == "blocked"
+    assert "desktop turn may still be running" in str(result["reviews"])
+
+
+async def test_busy_mapped_scan_saves_queue_and_receipt_once(workspace, transient_writer, monkeypatch):
+    _, store, jobs = workspace
+    jobs.configure_automatic("on")
+    observed_ns = time.time_ns()
+    pulls = AsyncMock(return_value=[(time.time() + 1, 17, observed_ns)])
+    monkeypatch.setattr("opswatch.auto_reviews.open_pulls", pulls)
+    transient_writer(store)
+    assert await asyncio.wait_for(scan(jobs), 4) == {("owner/web", 17): observed_ns}
+    pulls.assert_awaited_once()
+    assert store.get("auto_review_scan")["queued"] == 1
+    assert jobs.claim()["number"] == 17
+
+
+async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, monkeypatch):
+    from opswatch.cloud_bridge import relay_snapshot
+    from opswatch.dashboard import snapshot
+    from opswatch.health import health_report
+
+    config, store, jobs = workspace
+    jobs.enqueue("web", 17)
+    with store.db as db:
+        db.execute("UPDATE pr_reviews SET created=created-7200")
+
+    async def runner(argv, **kwargs):
+        result = await commands.run(argv, **kwargs)
+        if argv[0] != "codex":
+            return result
+        assert "--json" in argv
+        assert "--output-last-message" in argv
+        if len(commands.prompts) == 2:
+            return "unavailable"
+        return (
+            '{"type":"item.completed","item":{"text":"private-marker"}}\n'
+            '{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":234,'
+            '"output_tokens":100,"extra":"private-marker"}}\n'
+        )
+
+    monkeypatch.setattr("opswatch.reviews.run", runner)
+    job = jobs.claim()
+    await jobs.execute(job)
+    local = snapshot(config, include_feedback=True)["pr_reviews"][0]
+    assert local["status"] == "passed"
+    measurements = local["local_metrics"]
+    assert measurements["queue_wait_ms"] == round(1000 * (job["updated"] - job["created"]))
+    assert measurements["elapsed_ms"] < 7200000 <= measurements["queue_wait_ms"]
+    assert "to_findings_ms" not in measurements
+    assert measurements["calls"] == 2
+    assert measurements["model"] == config.agent.model
+    assert "stop_reason" not in measurements
+    group = outcomes(config)["current"]["reviews"]["by_model"][measurements["model"]]
+    assert group["usage_calls"] == 1
+    assert measurements["timed_calls"] == group["timed_calls"] == 2
+    assert group["slowest_call_ms"] <= measurements["elapsed_ms"]
+    assert group["input_tokens"] == 500
+    assert group["cached_input_tokens"] == 234
+    assert group["output_tokens"] == 100
+    assert measurements["usage_calls"] == 1
+    assert measurements["input_tokens"] == 500
+    assert measurements["cached_input_tokens"] == 234
+    assert measurements["output_tokens"] == 100
+    for result in (health_report(config)["review_metrics"], outcomes(config)["current"]["reviews"]):
+        assert result["usage_calls"] == 1
+        assert result["input_tokens"] == 500
+        assert result["timed_queue"] == 1
+    assert "private-marker" not in store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    for public in (snapshot(config), relay_snapshot(config)):
+        assert "local_metrics" not in json.dumps(public)
+        assert "input_tokens" not in json.dumps(public)
+        assert "total_call_ms" not in json.dumps(public)
+
+
+async def test_health_aggregates_only_numeric_local_metrics(workspace, commands):
+    from opswatch.health import health_report
+
+    config, store, _ = workspace
+    large_pr(commands)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    metrics = health_report(config)["review_metrics"]
+    assert metrics["reviews"] == 1
+    assert metrics["batches"] == 3
+    assert metrics["calls"] == 6
+    assert metrics["elapsed_ms"] >= 0
+    assert all(type(v) is int for v in metrics.values())
+    public = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "elapsed_ms" not in public
+    assert "metrics" not in public
+    with store.db as db:
+        db.execute("UPDATE pr_reviews SET metrics='private-marker'")
+    assert "review_metrics" not in health_report(config)
 
 
 async def test_review_reloads_metadata_after_stale_closure(workspace, commands, monkeypatch):

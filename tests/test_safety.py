@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -52,7 +53,12 @@ def test_relay_check_is_opt_in_uses_no_credentials_and_never_reads_the_body(
     @contextmanager
     def stream(method, url, **kwargs):
         assert method == "GET"
-        assert kwargs == {"follow_redirects": False, "trust_env": False, "timeout": 5}
+        assert kwargs == {
+            "follow_redirects": False,
+            "trust_env": False,
+            "timeout": 5,
+            "headers": {"Cache-Control": "no-cache, no-store", "Accept": "*/*"},
+        }
         requests.append(url)
         if status is None:
             raise httpx.ConnectError("private-marker")
@@ -285,6 +291,10 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
         ("/login?next=private", "relay_login_redirect"),
         ("https://id.invalid/page?next=/login", "relay_unverified"),
         ("https://[invalid", "relay_unverified"),
+        ("https://vercel.com/sso-api?url=https://other.invalid/&nonce=private", "relay_login_redirect"),
+        ("https://vercel.com.invalid/sso-api?url=https://example.invalid/&nonce=x", "relay_login_redirect"),
+        ("https://vercel.com/sso-api?url=https://example.invalid/&nonce=&nonce=x", "relay_login_redirect"),
+        ("https://vercel.com/sso-api?url=https://example.invalid/&nonce=", "relay_login_redirect"),
     ],
 )
 def test_login_redirect_is_distinct_but_never_proves_denial(tmp_path, monkeypatch, location, check):
@@ -299,4 +309,44 @@ def test_login_redirect_is_distinct_but_never_proves_denial(tmp_path, monkeypatc
     report = safety_report(Config(data_dir=str(tmp_path)), check_relay=True)
     assert report["status"] == report["controls"]["relay"] == "review"
     assert [item["check"] for item in report["findings"]] == [check, check]
+    assert not any(key.endswith("_challenge") for key in report["controls"])
     assert location not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    "second,issue",
+    [
+        (401, None),
+        (403, None),
+        (200, "relay_access"),
+        (302, "relay_login_redirect"),
+        (None, "relay_unverified"),
+    ],
+)
+def test_safety_follows_up_vercel_challenge_only_on_original_path(tmp_path, monkeypatch, second, issue):
+    origin = "https://private.example.invalid"
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", origin)
+    visits = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert not kwargs["follow_redirects"] and not kwargs["trust_env"]
+        assert method == "GET" and url in (origin + "/", origin + "/api/snapshot")
+        accept = kwargs["headers"]["Accept"]
+        visits.append((url, accept))
+        status = 302 if accept == "*/*" else second
+        if status is None:
+            raise httpx.ConnectError("private")
+        location = "https://vercel.com/sso-api?" + urlencode({"url": url, "nonce": "private"})
+        yield httpx.Response(status, headers={"location": location} if status == 302 else {})
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    report = safety_report(Config(data_dir=str(tmp_path)), check_relay=True)
+    assert visits == [
+        (origin + path, a) for path in ("/", "/api/snapshot") for a in ("*/*", "application/json")
+    ]
+    assert [f["check"] for f in report["findings"]] == ([issue, issue] if issue else [])
+    for key in ["relay_dashboard", "relay_snapshot"]:
+        assert report["controls"][key + "_challenge"] == "HTTP 302"
+        assert report["controls"][key] == (f"HTTP {second}" if second else "unreachable")
+    assert "private" not in json.dumps(report)

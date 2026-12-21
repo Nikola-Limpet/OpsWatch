@@ -7,7 +7,7 @@ import os
 from collections import Counter
 from ipaddress import ip_address
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import yaml
@@ -115,7 +115,34 @@ def _login_redirect(location):
         return False
     if url.scheme and url.scheme != "https":
         return False
-    return any(part.casefold() in {"login", "signin", "sign-in", "sso"} for part in url.path.split("/"))
+    return any(
+        part.casefold() in {"login", "signin", "sign-in", "sso", "sso-api"} for part in url.path.split("/")
+    )
+
+
+def vercel_sso_challenge(requested: str, status: int | None, location: str) -> bool:
+    """Only authorize a second anonymous GET to the original URL. Never accept a redirect as denial."""
+    if status != 302 or not requested.startswith("https://") or len(location) > 4096:
+        return False
+    try:
+        redirect = urlsplit(location)
+        params = parse_qs(redirect.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+    except ValueError:
+        return False
+    nonce = params.get("nonce", [])
+    return (
+        redirect.scheme == "https"
+        and redirect.netloc == "vercel.com"
+        and redirect.path == "/sso-api"
+        and not redirect.fragment
+        and params.get("url") == [requested]
+        and len(nonce) == 1
+        and bool(nonce[0].strip())
+    )
+
+
+def relay_probe_headers(as_json: bool) -> dict[str, str]:
+    return {"Cache-Control": "no-cache, no-store", "Accept": "application/json" if as_json else "*/*"}
 
 
 RELAY_ACCESS_PROBLEMS = {
@@ -146,15 +173,27 @@ def _relay_checks(controls: dict):
     for label, path in (("dashboard", "/"), ("snapshot", "/api/snapshot")):
         # Never use bridge headers, prior cookies, environment proxies, or redirect destinations.
         # Inspect status and redirect shape only. Never retain the destination or read the body.
-        try:
-            with httpx.stream(
-                "GET", origin + path, follow_redirects=False, trust_env=False, timeout=5
-            ) as response:
-                status = response.status_code
-                location = response.headers.get("location", "")
-        except (httpx.HTTPError, httpx.InvalidURL):
-            status, location = None, ""
-        controls[f"relay_{label}"] = f"HTTP {status}" if status is not None else "unreachable"
+        requested = origin + path
+        for as_json in (False, True):
+            try:
+                with httpx.stream(
+                    "GET",
+                    requested,
+                    headers=relay_probe_headers(as_json),
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=5,
+                ) as response:
+                    status = response.status_code
+                    location = response.headers.get("location", "")
+            except (httpx.HTTPError, httpx.InvalidURL, OSError):
+                status, location = None, ""
+            key = f"relay_{label}"
+            if not as_json and vercel_sso_challenge(requested, status, location):
+                controls[key + "_challenge"] = "HTTP 302"
+                continue
+            controls[key] = f"HTTP {status}" if status is not None else "unreachable"
+            break
         if problem := relay_access_problem(status, location):
             yield _finding(problem, RELAY_ACCESS_PROBLEMS[problem], label)
 

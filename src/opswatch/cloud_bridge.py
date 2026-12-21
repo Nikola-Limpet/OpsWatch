@@ -31,7 +31,7 @@ from .repairs import RUNNING, Repairs
 from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
 from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
-from .safety import RELAY_ACCESS_PROBLEMS, relay_access_problem
+from .safety import RELAY_ACCESS_PROBLEMS, relay_access_problem, relay_probe_headers, vercel_sso_challenge
 from .selection import set_selection
 from .storage import Store, retry_write
 from .studio_protocol import READ_ACTIONS, validate_action
@@ -471,17 +471,24 @@ class CloudBridge:
     async def _anonymous_check(self, path):
         # Always use separate clients. Neither bridge credentials nor a cookie set by
         # one path may influence the other result. Never follow or read the response.
+        requested = self.origin + path
         try:
-            async with (
-                asyncio.timeout(ACCESS_TIMEOUT),
-                httpx.AsyncClient(
-                    trust_env=False, follow_redirects=False, timeout=5, transport=self.anonymous_transport
-                ) as client,
-            ):
-                async with client.stream(
-                    "GET", self.origin + path, headers={"Cache-Control": "no-cache, no-store"}
-                ) as response:
-                    return relay_access_problem(response.status_code, response.headers.get("location", ""))
+            async with asyncio.timeout(ACCESS_TIMEOUT):
+                for as_json in (False, True):
+                    async with (
+                        httpx.AsyncClient(
+                            trust_env=False,
+                            follow_redirects=False,
+                            timeout=5,
+                            transport=self.anonymous_transport,
+                        ) as client,
+                        client.stream("GET", requested, headers=relay_probe_headers(as_json)) as response,
+                    ):
+                        status = response.status_code
+                        location = response.headers.get("location", "")
+                    if not as_json and vercel_sso_challenge(requested, status, location):
+                        continue
+                    return relay_access_problem(status, location)
         except (httpx.HTTPError, httpx.InvalidURL, OSError):
             return "relay_unverified"
 

@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import httpx
@@ -516,6 +517,63 @@ def test_compaction_retains_pending_comments_and_total_failure_count(monkeypatch
 class UnreadableBody(httpx.AsyncByteStream):
     def __aiter__(self):
         raise AssertionError("The bridge must never read anonymous response bodies")
+
+
+@pytest.mark.parametrize(
+    "second,error",
+    [
+        (401, None),
+        (403, None),
+        (302, "relay_login_redirect"),
+        (200, "relay_access"),
+        (None, "relay_unverified"),
+    ],
+)
+async def test_vercel_sso_requires_fresh_confirmed_denial_on_both_paths(workspace, second, error, caplog):
+    from opswatch.cloud_bridge import CloudBridge
+
+    _, config, store = workspace
+    visits, posts = [], []
+
+    def probe(request):
+        assert request.url.host == "relay.invalid" and not request.url.query
+        assert {"authorization", "cookie", "x-vercel-protection-bypass"}.isdisjoint(request.headers)
+        accept = request.headers["Accept"]
+        visits.append((request.url.path, accept))
+        status = 302 if accept == "*/*" else (401 if request.url.path == "/" else second)
+        if status is None:
+            raise httpx.ReadTimeout("private-marker")
+        location = "https://vercel.com/sso-api?" + urlencode(
+            {"url": str(request.url), "nonce": "private-marker"}
+        )
+        headers = (
+            {"location": location, "set-cookie": "_vercel_sso_nonce=private-marker"} if status == 302 else {}
+        )
+        return httpx.Response(status, headers=headers, stream=UnreadableBody())
+
+    def send(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"acknowledged": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        worker = CloudBridge(
+            config,
+            store,
+            client=client,
+            anonymous_transport=httpx.MockTransport(probe),
+            url="https://relay.invalid",
+            token="private-marker",
+            bypass_token="private-marker",
+            publish_icons=False,
+        )
+        assert await worker.sync_once() is (error is None)
+    assert sorted(visits) == sorted(
+        (p, a) for p in ["/", "/api/snapshot"] for a in ["*/*", "application/json"]
+    )
+    assert len(posts) == int(error is None)
+    assert (store.get("cloud_bridge_last_error") or {}).get("code") == error
+    assert bool(store.get("cloud_bridge_exposure")) is (second == 200)
+    assert "private-marker" not in caplog.text
 
 
 @pytest.mark.parametrize(

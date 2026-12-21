@@ -84,8 +84,20 @@ async function checkReview(page, offline, inspect) {
     assert.equal(await confirm.count(), 1);
     await confirm.click();
     await page.getByRole('button', { name: 'Confirmed', pressed: true }).waitFor();
+    const rating = page.getByRole('combobox', { name: 'Finding rating' });
+    await rating.press('Enter');
+    const choices = page.getByRole('listbox', { name: 'Finding rating options' });
+    await choices.waitFor();
+    await inspect('rating choices');
+    await page.getByRole('option', { name: 'Needs rating' }).click();
+    await choices.waitFor({ state: 'hidden' });
+    await page.getByText('No matching reviews', { exact: true }).waitFor();
+    await inspect('rating filter');
+    await page.getByRole('button', { name: 'Clear finding filters' }).click();
+    await page.getByRole('button', { name: 'Confirmed', pressed: true }).waitFor();
     await page.getByRole('button', { name: 'Compare local outcomes' }).click();
     await page.getByRole('row', { name: 'Confirmed findings 1 of 1 Unrated' }).waitFor();
+    await page.getByRole('row', { name: 'Precision on rated findings 100.0% · 1 rated Unmeasured' }).waitFor();
     await page.getByRole('row', { name: 'Queue wait · median 10.0 s Unmeasured' }).waitFor();
     await inspect('review outcomes');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -99,6 +111,7 @@ async function checkReview(page, offline, inspect) {
   await page.getByText('opswatch scan-db', { exact: true }).waitFor();
   const category = page.getByRole('combobox', { name: 'Security category' });
   await category.press('Enter');
+  await page.getByRole('listbox', { name: 'Security category options' }).waitFor();
   await page.getByRole('option', { name: 'Image or font' }).waitFor();
   assert(await page.evaluate(() => {
     const background = document.getElementById('root');

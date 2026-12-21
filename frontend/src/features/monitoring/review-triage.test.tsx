@@ -37,6 +37,23 @@ const job: PullRequestReview = {
   ],
 };
 
+it('filters identical masked findings by their own rating and skips ineligible reports', () => {
+  const masked = '[High][Security] api.ts:9 — [redacted]';
+  const first = { id: 'a'.repeat(64), decision: null };
+  const second = { id: 'b'.repeat(64), decision: 'confirmed' as const };
+  const role = { ...job.reviews![0], findings: [masked, masked], assessments: [first, second] };
+  const review = { ...job, reviews: [role] };
+  const pending = { ...noFilters, category: 'Security', rating: 'pending' };
+  expect(filterReview(review, pending)?.reviews?.[0]).toMatchObject({
+    findings: [masked],
+    assessments: [first],
+  });
+  expect(filterReview(review, { ...pending, rating: 'confirmed' })?.reviews?.[0])
+    .toMatchObject({ findings: [masked], assessments: [second] });
+  expect(filterReview(review, { ...pending, rating: 'false_positive' })).toBeNull();
+  expect(filterReview(job, pending)).toBeNull();
+});
+
 it('ranks findings and combines filters on one finding while preserving legacy reports', async () => {
   const user = userEvent.setup();
   const client = new QueryClient({
@@ -146,6 +163,7 @@ it('combines both reviewers before filtering while keeping redacted evidence dis
   const matches = filterReview(
     { ...job, reviews },
     {
+      ...noFilters,
       category: 'Security',
       severity: 'High',
       search: 'GUARD',

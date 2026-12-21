@@ -184,7 +184,13 @@ def _ratings(db, start, end):
                 )
             )
         )
-    return {"confirmed": counts["confirmed"], "false_positive": counts["false_positive"]}
+    rated = counts["confirmed"] + counts["false_positive"]
+    return {
+        "confirmed": counts["confirmed"],
+        "false_positive": counts["false_positive"],
+        "rated": rated,
+        "precision": counts["confirmed"] / rated if rated else None,
+    }
 
 
 def _verification(db, start, end):
@@ -268,6 +274,7 @@ def outcomes_text(report):
         reviews, ratings = period["reviews"], period["ratings"]
         scans, fixes, repairs = period["scans"], period["fixes"], period["repairs"]
         verification = period["verification"]
+        precision = f"{ratings['precision']:.1%}" if ratings["rated"] else "unmeasured"
         usage = (
             f"{reviews['input_tokens']:,} input ({reviews['cached_input_tokens']:,} cached)"
             f" · {reviews['output_tokens']:,} output"
@@ -295,6 +302,7 @@ def outcomes_text(report):
             f" · {reviews['citation_successes']}/{reviews['citation_retries']} citations corrected"
             f" · {reviews['over_budget']} over budget",
             f"  Ratings   {ratings['confirmed']} confirmed · {ratings['false_positive']} false positives",
+            f"  Precision on rated findings   {precision} · {ratings['rated']} rated",
             f"  Scans     {scans['complete']} complete · {scans['partial']} partial"
             f" · {scans['stopped']} stopped",
             f"  Changes   {repairs['merged']}/{repairs['total']} repairs merged"

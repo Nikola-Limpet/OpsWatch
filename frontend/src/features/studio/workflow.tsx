@@ -488,6 +488,7 @@ function ProblemReview({ problem }: { problem: Problem }) {
             </FieldLabel>
             <SelectMenu
               id={`problem-status-${problem.id}`}
+              aria-label="Review status"
               value={status}
               onValueChange={(value) => {
                 setSaved(false);
@@ -608,6 +609,7 @@ function ProblemStack({
           <FieldLabel htmlFor="problem-filter">Show</FieldLabel>
           <SelectMenu
             id="problem-filter"
+            aria-label="Show"
             value={filter}
             onValueChange={setFilter}
             options={[

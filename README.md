@@ -315,10 +315,15 @@ for each measured request.
   comparing totals. Tokens per review include input plus output once for each
   finished review where every call reported usage. Prompt bytes describe input
   size only. No billing estimate is made.
-- Mark individual findings **Confirmed** or **False positive** on this machine.
-  Select the same rating again to clear it. Editing a rating updates the original
-  review period. Ratings never change the verdict or start a fix. Unrated findings
-  do not count toward either label.
+- Choose **Needs rating** under **Finding rating** to work through the local
+  findings that still need a decision. Mark each one **Confirmed** or **False
+  positive**. Select the same rating again to clear it. **Copy fix brief** uses
+  the visible findings. **Fix and push to PR** checks the entire review.
+  Ratings never change the verdict or start a fix.
+- Precision is the fraction of rated findings you confirmed. Check the sample
+  size before comparing periods. Unrated findings are excluded, and corrections
+  update the original review period. In JSON, `ratings.rated` is the sample size
+  and `ratings.precision` is a fraction or `null` when nothing is rated.
 - Counts reflect retained records. Jobs use the request date and scans use their
   last update. A merge only counts as a verified recovery after deployment and
   observation. Time saved and real-world accuracy require separate evidence.

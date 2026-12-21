@@ -282,6 +282,7 @@ export function ReviewForm({
               <FieldLabel htmlFor="review-repository">Repository</FieldLabel>
               <SelectMenu
                 id="review-repository"
+                aria-label="Repository"
                 value={selected}
                 disabled={!repositories.length}
                 placeholder={

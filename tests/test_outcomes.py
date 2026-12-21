@@ -54,6 +54,8 @@ def test_outcomes_cli_does_not_create_storage(tmp_path, monkeypatch, capsys):
     assert result["days"] == 30
     assert result["previous"]["through"] == result["current"]["from"]
     assert result["current"]["reviews"]["median_ms"] is None
+    assert result["current"]["ratings"]["precision"] is None
+    assert "Precision on rated findings   unmeasured · 0 rated" in outcomes_text(result)
     assert "unmeasured" in outcomes_text(result)
     assert not (tmp_path / "missing").exists()
 
@@ -238,10 +240,19 @@ def test_ratings_follow_the_review_cohort_on_correction_and_exclude_orphans(conf
             "UPDATE finding_feedback SET decision='false_positive', updated=? WHERE review_id=1", (NOW,)
         )
     result = outcomes(config)
-    assert result["previous"]["ratings"] == {"confirmed": 0, "false_positive": 1}
-    assert result["current"]["ratings"] == {"confirmed": 1, "false_positive": 0}
+    assert result["previous"]["ratings"] == {"confirmed": 0, "false_positive": 1, "rated": 1, "precision": 0}
+    assert result["current"]["ratings"] == {"confirmed": 1, "false_positive": 0, "rated": 1, "precision": 1}
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute("INSERT INTO finding_feedback VALUES (2,'false_positive',?)", (NOW,))
+        db.execute("INSERT INTO finding_feedback VALUES (2,'unknown',?)", (NOW,))
+    assert "Precision on rated findings   50.0% · 2 rated" in outcomes_text(outcomes(config))
     monkeypatch.setattr("opswatch.outcomes._LIMIT", 1)
-    assert outcomes(config)["current"]["ratings"] == {"confirmed": 0, "false_positive": 0}
+    assert outcomes(config)["current"]["ratings"] == {
+        "confirmed": 0,
+        "false_positive": 0,
+        "rated": 0,
+        "precision": None,
+    }
 
 
 def test_only_matched_merged_repairs_can_count_as_verified(config, tmp_path, monkeypatch):
@@ -335,12 +346,17 @@ async def test_local_ratings_hide_from_relay_and_protect_verdict(config, client)
             assert "assessments" not in json.dumps(public)
             assert first["id"] not in json.dumps(public)
         current = (await client.get("/api/outcomes")).json()["current"]
-        assert current["ratings"] == {"confirmed": 1, "false_positive": 0}
+        assert current["ratings"] == {"confirmed": 1, "false_positive": 0, "rated": 1, "precision": 1}
         assert "cart" not in json.dumps(current)
         changed = {**body, "decision": "false_positive"}
         assert (await client.post(RATE, json=changed)).status_code == 409
         assert (await client.post(RATE, json={**changed, "previous": "confirmed"})).status_code == 200
-        assert outcomes(config)["current"]["ratings"] == {"confirmed": 0, "false_positive": 1}
+        assert outcomes(config)["current"]["ratings"] == {
+            "confirmed": 0,
+            "false_positive": 1,
+            "rated": 1,
+            "precision": 0,
+        }
         clear = {**body, "previous": "false_positive", "decision": None}
         assert (await client.post(RATE, json=clear)).status_code == 200
         assert not store.db.execute("SELECT * FROM finding_feedback").fetchall()

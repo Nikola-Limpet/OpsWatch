@@ -14,7 +14,12 @@ export const categories = [
   'Maintainability',
   'Uncategorized',
 ];
-export const noFilters = { severity: 'all', category: 'all', search: '' };
+export const noFilters = {
+  severity: 'all',
+  category: 'all',
+  rating: 'all',
+  search: '',
+};
 
 export function parseFinding(raw: string) {
   const legacy = /^(High|Medium|Low) — (.+?:\d[\d,–-]* — .+)$/.exec(raw);
@@ -129,9 +134,10 @@ export function filterReview(
   job: PullRequestReview,
   filters: typeof noFilters,
 ) {
-  const { severity, category, search } = filters;
+  const { severity, category, rating, search } = filters;
   const query = search.trim().toLowerCase();
-  if (severity === 'all' && category === 'all' && !query) return job;
+  if (severity === 'all' && category === 'all' && rating === 'all' && !query)
+    return job;
   const matches = new Set(
     rankedFindings(job.reviews)
       .filter(
@@ -142,14 +148,23 @@ export function filterReview(
       )
       .flatMap((finding) => finding.originals),
   );
-  const reviews = job.reviews?.map((review) => ({
-    ...review,
-    findings: (review.findings ?? []).filter((raw) => matches.has(raw)),
-    assessments: review.assessments?.filter((_, index) =>
-      matches.has(review.findings?.[index]),
-    ),
-  }));
+  const reviews = job.reviews?.map((review) => {
+    // Masked reports can share the same visible text but have different ratings.
+    // Keep the assessment paired with its original position in this role.
+    const keep = (_: unknown, index: number) => {
+      if (!matches.has(review.findings?.[index])) return false;
+      if (rating === 'all') return true;
+      const entry = review.assessments?.[index];
+      return !!entry && (entry.decision ?? 'pending') === rating;
+    };
+    return {
+      ...review,
+      findings: (review.findings ?? []).filter(keep),
+      assessments: review.assessments?.filter(keep),
+    };
+  });
   const securityWarning =
+    rating === 'all' &&
     category === 'Security' &&
     severity === 'all' &&
     !query &&
@@ -159,5 +174,7 @@ export function filterReview(
           (status) => status === 'incomplete' || status === 'finding',
         ),
       ));
-  return securityWarning || matches.size > 0 ? { ...job, reviews } : null;
+  return securityWarning || reviews?.some((review) => review.findings.length)
+    ? { ...job, reviews }
+    : null;
 }

@@ -53,7 +53,12 @@ interface Period {
     over_budget: number;
     truncated: boolean;
   };
-  ratings: { confirmed: number; false_positive: number };
+  ratings: {
+    confirmed: number;
+    false_positive: number;
+    rated: number;
+    precision: number | null;
+  };
   repairs: { total: number; merged: number };
   verification: {
     tracked: number;
@@ -127,7 +132,7 @@ function measurements({
   fixes,
   scans,
 }: Period) {
-  const rated = ratings.confirmed + ratings.false_positive;
+  const rated = ratings.rated ?? ratings.confirmed + ratings.false_positive;
   return {
     'Reviews finished': `${r.finished} of ${r.total}`,
     'With findings': r.with_findings,
@@ -183,6 +188,9 @@ function measurements({
     'False positives': rated
       ? `${ratings.false_positive} of ${rated}`
       : 'Unrated',
+    'Precision on rated findings': rated && ratings.precision != null
+      ? `${(ratings.precision * 100).toFixed(1)}% · ${rated} rated`
+      : 'Unmeasured',
     'Review fixes pushed': `${fixes.pushed} of ${fixes.total}`,
     'Incident repairs merged': `${repairs.merged} of ${repairs.total}`,
     'Verified recoveries': verification
@@ -244,8 +252,9 @@ function Comparison({
         Jobs and ratings use the request date. Scans use their last update.
         GitHub receipt time includes queueing and delivery retries. Token totals
         cover reporting calls. Per-review figures include only finished reviews
-        with a receipt for every call. Local ratings never change a verdict or
-        trigger a fix.
+        with a receipt for every call. Precision is the share of rated findings
+        you confirmed. It excludes unrated findings. Local ratings never change
+        a verdict or trigger a fix.
       </p>
     </>
   );

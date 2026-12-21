@@ -198,6 +198,7 @@ function PullRequests({
   const filtering =
     triage.category !== 'all' ||
     triage.severity !== 'all' ||
+    triage.rating !== 'all' ||
     !!triage.search.trim();
   const reviews = reviewWork(data);
   const { omitted, notice } = reviewDeliveryFailures(data);
@@ -302,6 +303,19 @@ function PullRequests({
             ...categories.map((value) => ({ value, label: value })),
           ]}
         />
+        {data.local_outcomes ? (
+          <SelectMenu
+            aria-label="Finding rating"
+            value={triage.rating}
+            onValueChange={(rating) => setTriage({ ...triage, rating })}
+            options={[
+              { value: 'all', label: 'All ratings' },
+              { value: 'pending', label: 'Needs rating' },
+              { value: 'confirmed', label: 'Confirmed findings' },
+              { value: 'false_positive', label: 'False positives' },
+            ]}
+          />
+        ) : null}
         {filtering ? (
           <>
             <span className="muted text-xs" role="status">
@@ -311,6 +325,12 @@ function PullRequests({
             <Button variant="outline" onClick={() => setTriage(noFilters)}>
               Clear finding filters
             </Button>
+            {jobs.some(({ job }) => job.fix?.available) ? (
+              <p className="muted basis-full text-xs">
+                Copy fix brief includes only visible findings. Fix and push
+                checks the entire review, including hidden findings.
+              </p>
+            ) : null}
           </>
         ) : null}
       </div>

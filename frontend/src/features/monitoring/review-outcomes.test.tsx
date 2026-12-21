@@ -84,6 +84,7 @@ it('keeps feedback and local analytics off the relay', () => {
     screen.queryByRole('button', { name: 'Compare local outcomes' }),
   ).toBeNull();
   expect(screen.queryByRole('group', { name: 'Local rating' })).toBeNull();
+  expect(screen.queryByRole('combobox', { name: 'Finding rating' })).toBeNull();
   expect(
     screen.queryByRole('button', { name: 'Review time and usage' }),
   ).toBeNull();
@@ -147,6 +148,34 @@ it('keeps the correct finding after filtering and allows clearing a local rating
   expect(screen.getByText('Restrict access.')).toBeVisible();
 });
 
+it('removes each assessed item from Needs rating and can bring it back', async () => {
+  let decision: FindingAssessment['decision'] = null;
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    if (path === '/api/snapshot')
+      return Response.json(dashboard(true, decision));
+    if (path !== '/api/reviews/feedback') throw new Error('Unexpected request');
+    const body = JSON.parse(String(options.body));
+    expect(body.id).toBe(id);
+    decision = body.decision;
+    return Response.json({ decision });
+  });
+  const user = show();
+  const filter = () => screen.getByRole('combobox', { name: 'Finding rating' });
+  await choose(filter(), 'Needs rating', user);
+  expect(screen.getAllByRole('group', { name: 'Local rating' })).toHaveLength(2);
+  await user.click(screen.getAllByRole('button', { name: 'Confirmed' })[0]);
+  await waitFor(() => expect(screen.queryByText('Restrict access.')).toBeNull());
+  expect(screen.getByText('Cover the cart.')).toBeVisible();
+  await choose(filter(), 'False positives', user);
+  expect(screen.getByText('No matching reviews')).toBeVisible();
+  await choose(filter(), 'Confirmed findings', user);
+  expect(screen.getByText('Restrict access.')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Confirmed' }));
+  expect(await screen.findByText('No matching reviews')).toBeVisible();
+  await choose(filter(), 'Needs rating', user);
+  expect(screen.getAllByRole('group', { name: 'Local rating' })).toHaveLength(2);
+});
+
 it('resyncs a conflicting rating without replaying it or claiming a save', async () => {
   const fetcher = vi.fn(async (path: string) =>
     path === '/api/snapshot'
@@ -191,7 +220,7 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
       over_budget: 0,
       truncated: false,
     },
-    ratings: { confirmed: 0, false_positive: 0 },
+    ratings: { confirmed: 0, false_positive: 0, rated: 0, precision: null },
     repairs: { total: 3, merged: 1 },
     fixes: { total: 2, pushed: 1 },
     scans: { complete: 2, partial: 1, stopped: 0 },
@@ -226,7 +255,7 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
           median_ms: 1500,
           p95_ms: 5400,
         },
-        ratings: { confirmed: 7, false_positive: 2 },
+        ratings: { confirmed: 7, false_positive: 2, rated: 9, precision: 7 / 9 },
       },
       previous: period,
     }),
@@ -270,6 +299,11 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
   ).toBeVisible();
   expect(
     table.getByRole('row', { name: 'False positives 2 of 9 Unrated' }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', {
+      name: 'Precision on rated findings 77.8% · 9 rated Unmeasured',
+    }),
   ).toBeVisible();
   await choose(
     screen.getByRole('combobox', { name: 'Comparison period' }),

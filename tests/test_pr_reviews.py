@@ -1158,4 +1158,5 @@ def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_gith
         base_sha="c" * 40,
     )
     assert body.count("⚠️ See findings") == 2
-    assert "Private field in log" in body and "Missing access check" in body
+    assert "Private field in log" in body
+    assert "Missing access check" in body

@@ -22,6 +22,24 @@ class NightlyReviews:
         self.title = title
         self.threads: dict[str, str] = {}
 
+    async def _verify(self, command, role, identity, model):
+        state = json.loads(await command("thread", "show", identity, "--messages", "0", "--json"))
+        thread = state.get("thread") if isinstance(state, dict) else None
+        if not isinstance(thread, dict) or any(
+            thread.get(key) != value
+            for key, value in {
+                "projectId": self.project,
+                "threadId": identity,
+                "providerInstanceId": "codex",
+                "model": model,
+                "runtimeMode": "full-access",
+                "status": "completed",
+            }.items()
+        ):
+            raise ValueError("Unexpected Nightly reviewer state")
+        if self.links:
+            self.links.record(role, thread)
+
     async def review(self, role, prompt, schema, model, config):
         cli = str(Path.home() / ".t3/bin/t3")
         env = {key: os.environ[key] for key in ("HOME", "PATH", "USER", "LANG") if key in os.environ}
@@ -35,27 +53,9 @@ class NightlyReviews:
                 failure_summary=lambda _: "Nightly review failed",
             )
 
-        async def verify(identity):
-            state = json.loads(await command("thread", "show", identity, "--messages", "0", "--json"))
-            thread = state.get("thread") if isinstance(state, dict) else None
-            if not isinstance(thread, dict) or any(
-                thread.get(key) != value
-                for key, value in {
-                    "projectId": self.project,
-                    "threadId": identity,
-                    "providerInstanceId": "codex",
-                    "model": model,
-                    "runtimeMode": "full-access",
-                    "status": "completed",
-                }.items()
-            ):
-                raise ValueError("Unexpected Nightly reviewer state")
-            if self.links:
-                self.links.record(role, thread)
-
         previous = self.threads.get(role)
         if previous:
-            await verify(previous)
+            await self._verify(command, role, previous, model)
             args = ["send", previous]
         else:
             if "nightly" not in await command("--version"):
@@ -96,7 +96,7 @@ class NightlyReviews:
         identity = result.get("threadId")
         if not isinstance(identity, str) or not identity or (previous and previous != identity):
             raise ValueError("Unexpected Nightly review thread")
-        await verify(identity)
+        await self._verify(command, role, identity, model)
         if any(other != role and thread == identity for other, thread in self.threads.items()):
             raise ValueError("Review roles require separate threads")
         self.threads[role] = identity

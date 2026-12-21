@@ -160,193 +160,156 @@ def _worker_status(heartbeat, now, timeout=REPAIR_TIMEOUT):
     return {"status": status, "last_cycle": heartbeat}
 
 
-def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
-    refresh_selection(config)
-    targets = {t.id: t for t in config.targets if t.enabled}
-    checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
-    worker_heartbeat = None
-    state = {}
-    investigations = []
-    repair_incidents = []
-    database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
-    if database.exists():
-        # A separate read-only connection per request coexists with the running monitor.
-        # Do not construct Store here: its constructor creates tables and changes file modes.
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
-            review_data = review_snapshot(config, db)
-            fixes = fix_snapshot(config, db, review_data["pr_reviews"])
-            for item in review_data["pr_reviews"]:
-                if fix := fixes.get(item["id"]):
-                    item["fix"] = {**fix, "job": fix["job"] and public_review_fix(fix["job"])}
-            state = {
-                key: json.loads(value)
-                for key, value in db.execute(
-                    "SELECT name,value FROM state WHERE name IN "
-                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat',"
-                    "'monitor_restart_required','telegram_unavailable')"
-                )
+def _reviews_with_fixes(config, db):
+    review_data = review_snapshot(config, db)
+    fixes = fix_snapshot(config, db, review_data["pr_reviews"])
+    for item in review_data["pr_reviews"]:
+        if fix := fixes.get(item["id"]):
+            item["fix"] = {**fix, "job": fix["job"] and public_review_fix(fix["job"])}
+    return review_data
+
+
+def _recent_repairs(db, config, targets, incidents):
+    if not targets or not db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_jobs'").fetchone():
+        return [], []
+    repairs, repair_incidents = [], []
+    placeholders = ",".join("?" for _ in targets)
+    rows = db.execute(
+        "WITH visible AS (SELECT r.*, i.target, i.title FROM repair_jobs r "
+        "JOIN incidents i ON r.incident=printf('OW-%04d',i.id) "
+        f"WHERE i.target IN ({placeholders})) "
+        "SELECT * FROM visible WHERE status NOT IN "
+        "('blocked','cancelled','superseded','merged','closed') "
+        "OR id IN (SELECT id FROM visible ORDER BY updated DESC LIMIT 100) "
+        "ORDER BY updated DESC",
+        tuple(targets),
+    )
+    for row in rows:
+        repairs.append(
+            {
+                **public_repair(Repairs.decode(row)),
+                "target": row["target"],
+                "service": sanitize(targets[row["target"]].name),
+                "title": sanitize(row["title"]),
             }
-            heartbeat = state.get("heartbeat")
-            worker_heartbeat = state.get("repair_heartbeat")
-            checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
-            open_items = [
-                dict(r)
-                for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
-                if r["target"] in targets
-            ]
-            placeholders = ",".join("?" for _ in targets)
-            if targets:
-                rows = db.execute(
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
-                    "UNION ALL SELECT * FROM ("
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
-                    "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
-                    (*targets, *targets),
-                )
-                incidents = [incident_record(r, config) for r in rows]
-            if targets and db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_jobs'").fetchone():
-                rows = db.execute(
-                    "WITH visible AS (SELECT r.*, i.target, i.title FROM repair_jobs r "
-                    "JOIN incidents i ON r.incident=printf('OW-%04d',i.id) "
-                    f"WHERE i.target IN ({placeholders})) "
-                    "SELECT * FROM visible WHERE status NOT IN "
-                    "('blocked','cancelled','superseded','merged','closed') "
-                    "OR id IN (SELECT id FROM visible ORDER BY updated DESC LIMIT 100) "
-                    "ORDER BY updated DESC",
-                    tuple(targets),
-                )
-                for row in rows:
-                    repairs.append(
-                        {
-                            **public_repair(Repairs.decode(row)),
-                            "target": row["target"],
-                            "service": sanitize(targets[row["target"]].name),
-                            "title": sanitize(row["title"]),
-                        }
-                    )
-                visible = {item["ref"] for item in incidents}
-                missing = {job["incident"] for job in repairs} - visible
-                if missing:
-                    refs = ",".join("?" for _ in missing)
-                    repair_incidents = [
-                        incident_record(row, config)
-                        for row in db.execute(
-                            f"SELECT * FROM incidents WHERE printf('OW-%04d',id) IN ({refs})",
-                            tuple(missing),
-                        )
-                    ]
-            if targets and db.execute("SELECT 1 FROM sqlite_master WHERE name='studio_jobs'").fetchone():
-                rows = db.execute(
-                    "WITH visible AS (SELECT j.*, i.target, i.title FROM studio_jobs j "
-                    "JOIN incidents i ON CASE WHEN json_valid(j.document) THEN "
-                    "json_extract(j.document,'$.incident_ref')=printf('OW-%04d',i.id) "
-                    "AND json_type(j.document,'$.session_id')='text' END "
-                    f"WHERE i.target IN ({placeholders})) "
-                    "SELECT * FROM visible WHERE status IN ('queued','running') "
-                    "OR id IN (SELECT id FROM visible ORDER BY updated DESC LIMIT 100) ORDER BY updated DESC",
-                    tuple(targets),
-                )
-                for row in rows:
-                    job = json.loads(row["document"])
-                    investigations.append(
-                        sanitize(
-                            {
-                                "id": row["id"],
-                                "incident": job["incident_ref"],
-                                "session_id": job["session_id"],
-                                "status": row["status"],
-                                "summary": job.get("summary") or job.get("error") or "",
-                                "updated": row["updated"],
-                                "title": row["title"],
-                                "service": targets[row["target"]].name,
-                            }
-                        )
-                    )
-            if include_nightly:
-                attach_threads(db, repairs, review_data["pr_reviews"])
-    else:
-        review_data = review_snapshot(config, None)
-    now = time.time()
-    monitor = monitor_status(heartbeat, now)
-    live = monitor == "running"
-    services, queries = [], []
-    for target in targets.values():
-        observations = []
-        for row in checks:
-            if row["target"] == target.id and applicable(target, row["key"]):
-                check = dict(row)
-                check["evidence"] = json.loads(check["evidence"])
-                check["stale"] = not live or not recent_sample(check["checked"], now, target.interval_seconds)
-                observations.append(sanitize(check))
-        scheduled = [r for r in observations if periodic(r)]
-        active = [i for i in open_items if i["target"] == target.id]
-        failed = [r for r in observations if r["healthy"] == 0 and not r["stale"]]
-        if not observations:
-            status = "unknown"
-        elif not live:
-            status = "stale"
-        elif failed or active:
-            status = "critical" if any(i["severity"] == "critical" for i in active) else "warning"
-        elif not scheduled or any(r["stale"] for r in scheduled):
-            status = "stale"
-        elif any(r["healthy"] is None for r in scheduled):
-            status = "unknown"
-        else:
-            status = "healthy"
-        sample = next(
-            (
-                r
-                for r in observations
-                if r["key"] == "http"
-                and not r["stale"]
-                and r["healthy"] is not None
-                and isinstance(r["evidence"].get("latency_ms"), (int, float))
-                and r["evidence"]["latency_ms"] > 0
-            ),
-            None,
         )
-        parsed = urlsplit(target.url or "")
-        app_url = (
-            f"{parsed.scheme}://{parsed.netloc}"
-            if parsed.scheme in {"https", "http"} and not parsed.username and not parsed.password
-            else None
+    visible = {item["ref"] for item in incidents}
+    missing = {job["incident"] for job in repairs} - visible
+    if missing:
+        refs = ",".join("?" for _ in missing)
+        repair_incidents = [
+            incident_record(row, config)
+            for row in db.execute(
+                f"SELECT * FROM incidents WHERE printf('OW-%04d',id) IN ({refs})",
+                tuple(missing),
+            )
+        ]
+    return repairs, repair_incidents
+
+
+def _recent_investigations(db, targets):
+    if not targets or not db.execute("SELECT 1 FROM sqlite_master WHERE name='studio_jobs'").fetchone():
+        return []
+    investigations = []
+    placeholders = ",".join("?" for _ in targets)
+    rows = db.execute(
+        "WITH visible AS (SELECT j.*, i.target, i.title FROM studio_jobs j "
+        "JOIN incidents i ON CASE WHEN json_valid(j.document) THEN "
+        "json_extract(j.document,'$.incident_ref')=printf('OW-%04d',i.id) "
+        "AND json_type(j.document,'$.session_id')='text' END "
+        f"WHERE i.target IN ({placeholders})) "
+        "SELECT * FROM visible WHERE status IN ('queued','running') "
+        "OR id IN (SELECT id FROM visible ORDER BY updated DESC LIMIT 100) ORDER BY updated DESC",
+        tuple(targets),
+    )
+    for row in rows:
+        job = json.loads(row["document"])
+        investigations.append(
+            sanitize(
+                {
+                    "id": row["id"],
+                    "incident": job["incident_ref"],
+                    "session_id": job["session_id"],
+                    "status": row["status"],
+                    "summary": job.get("summary") or job.get("error") or "",
+                    "updated": row["updated"],
+                    "title": row["title"],
+                    "service": targets[row["target"]].name,
+                }
+            )
         )
-        service = {
-            "id": target.id,
-            "name": sanitize(target.name),
-            "kind": target.kind,
-            "provider": provider_name(target),
-            "account": sanitize(target.account),
-            "environment": sanitize(
-                target.environment_name
-                or (target.environment if len(target.environment) < 30 else "production")
-            ),
-            "status": status,
-            "checked": max((r["checked"] for r in scheduled), default=None),
-            "latency_ms": sample["evidence"]["latency_ms"] if sample and live else None,
-            "threshold_ms": target.slow_ms,
-            "url": app_url,
-            "favicon": "/favicons/" + target.id,
-            "auto_repair_mapped": bool(target.repair_repo),
-            "open_incidents": len(active),
-            "checks": observations,
-        }
-        services.append(service)
-        for check in observations:
-            if check["kind"] == "query performance":
-                queries.append({**check, "name": service["name"]})
-    order = {"critical": 0, "warning": 1, "unknown": 2, "stale": 3, "healthy": 4}
-    services.sort(key=lambda s: (order[s["status"]], s["name"].lower()))
-    summary = {
-        "total": len(services),
-        "healthy": sum(s["status"] == "healthy" for s in services),
-        "attention": sum(s["status"] in {"critical", "warning"} for s in services),
-        "unknown": sum(s["status"] in {"unknown", "stale"} for s in services),
-        "open_incidents": len(open_items),
+    return investigations
+
+
+def _observations(target, checks, now, live):
+    observations = []
+    for row in checks:
+        if row["target"] == target.id and applicable(target, row["key"]):
+            check = dict(row)
+            check["evidence"] = json.loads(check["evidence"])
+            check["stale"] = not live or not recent_sample(check["checked"], now, target.interval_seconds)
+            observations.append(sanitize(check))
+    return observations
+
+
+def _service_status(live, observations, scheduled, active):
+    if not observations:
+        return "unknown"
+    if not live:
+        return "stale"
+    if active or any(r["healthy"] == 0 and not r["stale"] for r in observations):
+        return "critical" if any(i["severity"] == "critical" for i in active) else "warning"
+    if not scheduled or any(r["stale"] for r in scheduled):
+        return "stale"
+    if any(r["healthy"] is None for r in scheduled):
+        return "unknown"
+    return "healthy"
+
+
+def _service_snapshot(target, checks, open_items, now, live):
+    observations = _observations(target, checks, now, live)
+    scheduled = [r for r in observations if periodic(r)]
+    active = [i for i in open_items if i["target"] == target.id]
+    sample = next(
+        (
+            r
+            for r in observations
+            if r["key"] == "http"
+            and not r["stale"]
+            and r["healthy"] is not None
+            and isinstance(r["evidence"].get("latency_ms"), (int, float))
+            and r["evidence"]["latency_ms"] > 0
+        ),
+        None,
+    )
+    parsed = urlsplit(target.url or "")
+    app_url = (
+        f"{parsed.scheme}://{parsed.netloc}"
+        if parsed.scheme in {"https", "http"} and not parsed.username and not parsed.password
+        else None
+    )
+    return {
+        "id": target.id,
+        "name": sanitize(target.name),
+        "kind": target.kind,
+        "provider": provider_name(target),
+        "account": sanitize(target.account),
+        "environment": sanitize(
+            target.environment_name or (target.environment if len(target.environment) < 30 else "production")
+        ),
+        "status": _service_status(live, observations, scheduled, active),
+        "checked": max((r["checked"] for r in scheduled), default=None),
+        "latency_ms": sample["evidence"]["latency_ms"] if sample and live else None,
+        "threshold_ms": target.slow_ms,
+        "url": app_url,
+        "favicon": "/favicons/" + target.id,
+        "auto_repair_mapped": bool(target.repair_repo),
+        "open_incidents": len(active),
+        "checks": observations,
     }
+
+
+def _project_groups(config, services):
     active = {service["id"]: service for service in services}
     groups = []
     for project in projects(config):
@@ -381,6 +344,79 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
                 "services": entries,
             }
         )
+    return groups
+
+
+def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
+    refresh_selection(config)
+    targets = {t.id: t for t in config.targets if t.enabled}
+    checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
+    worker_heartbeat = None
+    state = {}
+    investigations = []
+    repair_incidents = []
+    database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
+    if database.exists():
+        # A separate read-only connection per request coexists with the running monitor.
+        # Do not construct Store here: its constructor creates tables and changes file modes.
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            review_data = _reviews_with_fixes(config, db)
+            state = {
+                key: json.loads(value)
+                for key, value in db.execute(
+                    "SELECT name,value FROM state WHERE name IN "
+                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat',"
+                    "'monitor_restart_required','telegram_unavailable')"
+                )
+            }
+            heartbeat = state.get("heartbeat")
+            worker_heartbeat = state.get("repair_heartbeat")
+            checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
+            open_items = [
+                dict(r)
+                for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
+                if r["target"] in targets
+            ]
+            placeholders = ",".join("?" for _ in targets)
+            if targets:
+                rows = db.execute(
+                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
+                    "UNION ALL SELECT * FROM ("
+                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
+                    "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
+                    (*targets, *targets),
+                )
+                incidents = [incident_record(r, config) for r in rows]
+            repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
+            investigations = _recent_investigations(db, targets)
+            if include_nightly:
+                attach_threads(db, repairs, review_data["pr_reviews"])
+    else:
+        review_data = review_snapshot(config, None)
+    now = time.time()
+    monitor = monitor_status(heartbeat, now)
+    live = monitor == "running"
+    services, queries = [], []
+    for target in targets.values():
+        service = _service_snapshot(target, checks, open_items, now, live)
+        services.append(service)
+        queries.extend(
+            {**check, "name": service["name"]}
+            for check in service["checks"]
+            if check["kind"] == "query performance"
+        )
+    order = {"critical": 0, "warning": 1, "unknown": 2, "stale": 3, "healthy": 4}
+    services.sort(key=lambda s: (order[s["status"]], s["name"].lower()))
+    summary = {
+        "total": len(services),
+        "healthy": sum(s["status"] == "healthy" for s in services),
+        "attention": sum(s["status"] in {"critical", "warning"} for s in services),
+        "unknown": sum(s["status"] in {"unknown", "stale"} for s in services),
+        "open_incidents": len(open_items),
+    }
     return {
         "generated_at": now,
         "timezone": config.timezone,
@@ -395,7 +431,7 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
         "studio_worker": _worker_status(state.get("studio_heartbeat"), now, 30),
         "summary": summary,
         "services": services,
-        "projects": groups,
+        "projects": _project_groups(config, services),
         "selection_editable": config._source_path is not None,
         "incidents": incidents,
         "incidents_limit": 200,

@@ -41,15 +41,14 @@ export function NightlyThreadLinks({
   });
   if (!items.length) return null;
   return (
-    <div
-      className="mt-2 flex flex-wrap items-center gap-y-1 text-xs"
-      role="group"
+    <fieldset
+      className="m-0 mt-2 flex min-w-0 flex-wrap items-center gap-y-1 border-0 p-0 text-xs"
       aria-label={`T3 Code Nightly threads for ${job.id}`}
     >
       <span className="mr-1 text-muted-foreground">
         Open in T3 Code Nightly
       </span>
       {items}
-    </div>
+    </fieldset>
   );
 }

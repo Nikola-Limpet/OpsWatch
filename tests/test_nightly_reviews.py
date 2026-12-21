@@ -43,7 +43,8 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
                     }
                 }
             )
-        assert "cart.py" in stdin and "cart.py" not in str(argv)
+        assert "cart.py" in stdin
+        assert "cart.py" not in str(argv)
         if argv[2] == "start":
             title = argv[argv.index("--title") + 1]
             starts.append(title)

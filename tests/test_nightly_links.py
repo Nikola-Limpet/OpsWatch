@@ -105,7 +105,8 @@ def test_ignore_malformed_destinations_and_corrupt_metadata(tmp_path):
         store.db.execute("INSERT INTO state VALUES ('nightly_threads:PR-0001','broken')")
         repair, review = {"id": "RF-0001"}, {"id": "PR-0001"}
         attach_threads(store.db, [repair], [review])
-        assert "nightly_threads" not in repair and "nightly_threads" not in review
+        assert "nightly_threads" not in repair
+        assert "nightly_threads" not in review
 
 
 async def test_rapid_review_completion_records_verified_thread_even_without_discovery(tmp_path, monkeypatch):

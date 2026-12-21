@@ -159,8 +159,10 @@ async def test_previously_fast_query_expires_without_reopening_or_reclassifying_
     assert resolved["status"] == "resolved"
     await db.poll()
     query = db.query()
-    assert query["title"] == "No recent sample" and query["healthy"] is None
-    assert query["checked"] == last and query["evidence"]["interval_mean_ms"] == 25
+    assert query["title"] == "No recent sample"
+    assert query["healthy"] is None
+    assert query["checked"] == last
+    assert query["evidence"]["interval_mean_ms"] == 25
     assert "quiet" not in query["evidence"]
     assert "OK" in status_message(db.store.checks(), db.config, db.now)
     assert db.incident() == resolved

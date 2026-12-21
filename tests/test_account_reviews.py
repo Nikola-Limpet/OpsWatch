@@ -185,8 +185,10 @@ async def test_damaged_delivery_stays_local_and_does_not_block_the_next(
     await deliver_one(jobs)
     publisher.assert_not_called()
     item = public(jobs)["pr_reviews"][0]
-    assert item["status"] == "blocked" and item["comment_status"] == "skipped"
-    assert "unreadable" in item["error"] and "private fragment" not in str(item)
+    assert item["status"] == "blocked"
+    assert item["comment_status"] == "skipped"
+    assert "unreadable" in item["error"]
+    assert "private fragment" not in str(item)
     # Another valid pending job must still be delivered.
     revision = Revision(BASE, "f" * 40, 1, "release/next", 1, 1)
     set_head(repos, revision.head)
@@ -215,7 +217,8 @@ async def test_broken_reviewer_subtask_blocks_one_job_without_replaying_it(accou
     reviewer.assert_awaited_once()
     publisher.assert_not_called()
     item = public(jobs)["pr_reviews"][0]
-    assert item["status"] == "blocked" and item["comment_status"] == "skipped"
+    assert item["status"] == "blocked"
+    assert item["comment_status"] == "skipped"
     assert "private" not in str(item)
 
 

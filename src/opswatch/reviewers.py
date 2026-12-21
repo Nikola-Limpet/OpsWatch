@@ -264,10 +264,7 @@ def _prompt(role, prepared, context, reports):
     )
 
 
-def _ranked_findings(unique, reports):
-    ordered = sorted(unique, key=priority)
-    if len(ordered) <= CombinedReview.max_findings:
-        return ordered
+def _required_security_findings(reports):
     # Checks belong to batches, not individual findings. Keep *all* security
     # evidence from one representative batch per flagged control. At most three
     # batches of five findings fit inside the 20-finding display limit.
@@ -288,6 +285,14 @@ def _ranked_findings(unique, reports):
             if split_finding(item)[1] == "Security":
                 # Only unmasked duplicates were collapsed by _combine.
                 required[item] = required[item] + 1 if "[redacted]" in item else 1
+    return required
+
+
+def _ranked_findings(unique, reports):
+    ordered = sorted(unique, key=priority)
+    if len(ordered) <= CombinedReview.max_findings:
+        return ordered
+    required = _required_security_findings(reports)
     selected = []
     for item in ordered:
         if required[item] or len(selected) + required.total() < CombinedReview.max_findings:
@@ -338,18 +343,7 @@ def _combine(reports, total, completed):
     }
 
 
-async def review_patch(
-    config,
-    model,
-    patch,
-    context,
-    *,
-    runner,
-    round_number=1,
-    before_start=None,
-    allow_partial=False,
-    on_progress=None,
-):
+async def _prepare_batches(config, patch, allow_partial, on_progress):
     # The entire diff must pass local preflight before consuming a review slot.
     try:
         prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
@@ -372,6 +366,22 @@ async def review_patch(
             f"The limit is {limit} batches. Split the PR or adjust repair.max_batches_per_review. "
             "Neither reviewer ran."
         )
+    return prepared
+
+
+async def review_patch(
+    config,
+    model,
+    patch,
+    context,
+    *,
+    runner,
+    round_number=1,
+    before_start=None,
+    allow_partial=False,
+    on_progress=None,
+):
+    prepared = await _prepare_batches(config, patch, allow_partial, on_progress)
     context = sanitize(context)
     env = codex_environment(config)
     by_role = {role: [] for role in ROLES}

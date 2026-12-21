@@ -11,6 +11,7 @@ from .repairs import GITHUB_GIT
 from .review_batches import MAX_DIFF_BYTES, diff_lines
 
 _SHA = re.compile("[0-9a-f]{40}")
+_STAT_COUNT = re.compile(r"\d{1,12}", re.ASCII)
 _LARGE_DIFF = re.compile(r"HTTP 406|exceeded the output limit|diff (?:is too large|exceed|too large)", re.I)
 _INCOMPLETE = "The diff does not cover all reported files and changes. Review manually."
 
@@ -72,7 +73,7 @@ def _parse_numstat_z(output):
             raise ValueError(_INCOMPLETE)
         if add_s == "-" and del_s == "-":
             entries[key] = None
-        elif re.fullmatch("[0-9]{1,12}", add_s) and re.fullmatch("[0-9]{1,12}", del_s):
+        elif _STAT_COUNT.fullmatch(add_s) and _STAT_COUNT.fullmatch(del_s):
             entries[key] = (int(add_s), int(del_s))
         else:
             raise ValueError(_INCOMPLETE)

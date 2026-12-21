@@ -71,10 +71,19 @@ _GENERATED_LOCKS = {
 _BUNDLE = re.compile(r"\.(?:(?:min|bundle)\.(?:[cm]?js|css)|(?:[cm]?js|css)\.map)$", re.I)
 _MINIFIED = re.compile(r"^[+-][^\n]{32768}", re.MULTILINE)
 _OUTPUT = re.compile(r"(?:^|/)(?:dist|build|dashboard_assets/web/assets)/", re.I)
-_TEST_PATH = re.compile(r"(?:^|/)(?:tests?/|__tests__/|test_[^/]+\.py$)|\.(?:test|spec)\.[cm]?[jt]sx?$")
+_JS_TEST = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?\Z")
 _METADATA_CHANGE = re.compile(
     r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", re.M
 )
+
+
+def _test_path(path):
+    *directories, name = path.split("/")
+    if {"test", "tests", "__tests__"}.intersection(directories):
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return len(name) > len("test_.py")
+    return _JS_TEST.search(name) is not None
 
 
 def _has_unpaired_minified_line(block):
@@ -225,21 +234,44 @@ def _ambiguous_value(content, yaml_file):
     return False
 
 
+_ENV_CONTEXT = re.compile(
+    r" [ \t]*const[ \t]+[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*process\.env\.[A-Z_][A-Z0-9_]*"
+    r"""(?:[ \t]*(?:\|\||\?\?)[ \t]*(?:""|''))?;[ \t]*\n?"""
+)
+
+
+def _env_context(line, clean):
+    # Only unchanged, complete declarations without a value. Keep independent
+    # redactions, including configured secrets and whole-file matches, in force.
+    return (
+        len(line) <= 512
+        and _ENV_CONTEXT.fullmatch(line)
+        and redact_diff(line, fields=False) == line
+        and redact_diff(line) == clean
+    )
+
+
 def _safe_file(block):
     if _unsafe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
     # name and value or the ends of a private key in separate reviewer prompts.
     paths = _HEADER.fullmatch(block.partition("\n")[0]).groups()
-    masked = redact_diff(block, test_fixture=all(_TEST_PATH.search(path) for path in paths))
+    masked = redact_diff(block, test_fixture=all(_test_path(path) for path in paths))
     if block.count("\n") != masked.count("\n"):
         return "", 0
     lines = StringIO()
     yaml_file = _YAML.search(block.partition("\n")[0])
+    js_file = all(
+        path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
+    )
     python_file = all(path.endswith((".py", ".pyi")) for path in paths)
     hidden = 0
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
+        if js_file and _env_context(line, clean):
+            lines.write(line)
+            continue
         content = line.removesuffix("\n")
         change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
         if change and content.startswith("+"):

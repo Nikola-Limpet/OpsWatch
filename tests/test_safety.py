@@ -60,7 +60,8 @@ def test_relay_check_is_opt_in_uses_no_credentials_and_never_reads_the_body(
 
     monkeypatch.setattr(httpx, "stream", stream)
     config = Config(data_dir=str(tmp_path))
-    assert not safety_report(config)["findings"] and not requests
+    assert not safety_report(config)["findings"]
+    assert not requests
     report = safety_report(config, check_relay=True)
     assert requests == [origin + "/", origin + "/api/snapshot"]
     assert "private" not in json.dumps(report)

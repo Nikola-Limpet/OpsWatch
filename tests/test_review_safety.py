@@ -425,6 +425,30 @@ def test_quoted_fixture_email_is_usable_only_in_tests_and_never_overrides_other_
         prepare_review(raw, allow_partial=False)
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "test/account.py",
+        "src/__tests__/account.ts",
+        "src/tests/a.js",
+        "test_account.py",
+        "src/a.spec.tsx",
+        "a.test.mjs",
+    ],
+)
+def test_fixture_address_allowed_in_test_paths(name):
+    raw = patch(name, '+account(email="alice@example.invalid")')
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+
+
+@pytest.mark.parametrize(
+    "name", ["contest/a.py", "test_.py", "src/mytest_a.py", "a.spec.ts.bak", "a.test.json"]
+)
+def test_similarly_named_production_files_still_hide_addresses(name):
+    with pytest.raises(ValueError):
+        prepare_review(patch(name, '+account(email="alice@example.invalid")'), allow_partial=False)
+
+
 def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_changes():
     old = "x" * 70000
     new = "y" * 70000
@@ -432,7 +456,9 @@ def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_chan
     lockfile = patch("package-lock.json", "+generated()")
     sources = "".join(patch(f"src/{name}.js", f"+{name}()") for name in ("one", "two", "three"))
     result = prepare_review(compiled + lockfile + sources, allow_partial=True)
-    assert result.limited and result.files == 5 and result.omitted_files == 2
+    assert result.limited
+    assert result.files == 5
+    assert result.omitted_files == 2
     assert result.generated_files == result.lock_files == 1
     assert result.batches == (sources,)
     config = patch("build/config.js", "+configure()")

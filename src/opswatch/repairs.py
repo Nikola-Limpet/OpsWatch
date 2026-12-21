@@ -1388,14 +1388,7 @@ class RepairWorker:
         self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=base)
         return base
 
-    async def _generate_patch(self, job, repo, tree, task_env, preferences, reviews, failure) -> bool:
-        root = tree.parent
-        task_skill, task_context, requested = self._assignment(job)
-        # Once a review of this patch exists, its findings replace the original request.
-        findings = actionable_findings(reviews) if reviews else requested
-        report = root / ("correction.json" if reviews or failure else "report.json")
-        schema = root / "schema.json"
-        schema.write_text(json.dumps(report_schema(findings)))
+    def _coding_feedback(self, job, reviews, failure, findings):
         feedback, instructions = {}, ""
         if reviews or failure:
             instructions = (
@@ -1423,6 +1416,17 @@ class RepairWorker:
                 "An earlier attempt at this incident did not merge. Its patch is NOT in this worktree. "
                 "Use its recorded outcome as unverified leads, and avoid repeating the same failure.\n"
             )
+        return feedback, instructions
+
+    async def _generate_patch(self, job, repo, tree, task_env, preferences, reviews, failure) -> bool:
+        root = tree.parent
+        task_skill, task_context, requested = self._assignment(job)
+        # Once a review of this patch exists, its findings replace the original request.
+        findings = actionable_findings(reviews) if reviews else requested
+        report = root / ("correction.json" if reviews or failure else "report.json")
+        schema = root / "schema.json"
+        schema.write_text(json.dumps(report_schema(findings)))
+        feedback, instructions = self._coding_feedback(job, reviews, failure, findings)
         prompt = (
             skill(task_skill) + "\nRead applicable AGENTS.md. The controller has already run setup. "
             "Use the local worktree and history. Shell commands have no network access. "
@@ -1450,7 +1454,8 @@ class RepairWorker:
             failed_check=failure.check if failure else None,
         )
         model = job["model"]
-        if use_nightly():
+        nightly = use_nightly()
+        if nightly:
             output = await coding_turn(
                 links=ThreadLinks(self.store, job["id"]),
                 job=job,
@@ -1463,8 +1468,7 @@ class RepairWorker:
                     1,
                 ),
                 model=model,
-                reasoning=self.config.agent.reasoning,
-                timeout=self.config.repair.timeout_seconds,
+                config=self.config,
                 env=repair_environment(),
             )
             self.jobs.update(job["id"], "coding", t3_thread_id=job["t3_thread_id"])
@@ -1506,7 +1510,7 @@ class RepairWorker:
             )
         if not self.jobs.checkpoint(job):
             return False
-        result = validate_report(output) if use_nightly() else read_report(report)
+        result = validate_report(output) if nightly else read_report(report)
         notes = correction_notes(findings, result)
         # Reserve room for the accounting. A long summary must not push it out.
         summary = safe_output(result["summary"], max(400, 1990 - len(notes)))

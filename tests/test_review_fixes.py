@@ -279,8 +279,10 @@ async def test_unverified_pull_requests_never_reach_the_agent(flow, change, mess
 async def test_unverified_commit_cannot_hide_among_verified_commits(flow, extra):
     flow.pull["commits"].insert(0, {"oid": "0" * 40, **extra} if extra is not None else None)
     result = await flow.execute()
-    assert result["status"] == "blocked" and "signed-in account" in result["error"]
-    assert not flow.prompts and not flow.pushed()
+    assert result["status"] == "blocked"
+    assert "signed-in account" in result["error"]
+    assert not flow.prompts
+    assert not flow.pushed()
 
 
 async def test_a_main_branch_never_receives_an_agent_commit(flow):

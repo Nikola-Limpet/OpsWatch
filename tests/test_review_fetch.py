@@ -265,6 +265,8 @@ async def test_git_fallback_rejects_truncated_text_file_and_ambiguous_binary_nam
         "1\t1\tcafé\tfile.bundle\x001\t1\twrong.py\x00",
         "1\t1\tcafé\tfile.bundle\x001\t1\tapp.py\x001\t1\tapp.py\x00",
         "1\t1\tcafé\tfile.bundle\x00-1\t1\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x00１\t1\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x001\t١\tapp.py\x00",
         "1\t1\tcafé\tfile.bundle\x000\t1\tapp.py\x00",
     ],
 )

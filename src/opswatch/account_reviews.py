@@ -201,6 +201,7 @@ def _reserve(requests, candidates, since, scope):
 async def scan_account(requests, scope, since):
     now = time.time()
     try:
+        observed_ns = time.time_ns()
         _, repos = await inventory(scope["account"])
     except ValueError:
         if requests.store.get(AUTO_SINCE) == since:
@@ -239,3 +240,8 @@ async def scan_account(requests, scope, since):
                 "finished_at": time.time(),
             },
         )
+        return {
+            (name.casefold(), pull.number): pull.observed_ns or observed_ns
+            for name, pulls in repos.items()
+            for pull in pulls
+        }

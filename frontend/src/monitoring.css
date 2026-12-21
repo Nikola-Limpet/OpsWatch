@@ -1166,6 +1166,9 @@ a.timeline-id-pill:hover {
   font-size: 12px;
 }
 .finding-meta strong {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
   font-size: 13px;
 }
 .finding-meta code {
@@ -1177,6 +1180,9 @@ a.timeline-id-pill:hover {
   color: var(--foreground);
 }
 .finding-steps {
+  padding: 12px 16px;
+  background: var(--canvas);
+  border-radius: var(--radius);
   display: grid;
   gap: 8px;
   margin-top: 12px;

@@ -43,7 +43,10 @@ export function ReviewFixStatus({ job }: { readonly job: PullRequestReview }) {
       <p>
         <span className="mono">{fix.id}</span>{' '}
         <span className={failed ? 'warning' : undefined}>
-          {steps[fix.status]}
+          {fix.status === 'blocked' &&
+          fix.error?.includes('Nothing was pushed.')
+            ? 'The fix stopped.'
+            : steps[fix.status]}
         </span>{' '}
         {fix.review_note}
       </p>
@@ -72,21 +75,26 @@ export function FixReviewButton({
     mutationFn: () =>
       action<ReviewFix>(`/api/reviews/${encodeURIComponent(job.id)}/fix`, {}),
     onSuccess: (fix) =>
-      client.setQueryData<Snapshot>(['snapshot'], (previous) =>
-        previous && {
-          ...previous,
-          pr_reviews: previous.pr_reviews?.map((row) => {
-            const saved = row.fix?.job;
-            // A poll can beat a slow relay confirmation.
-            if (
-              row.id !== job.id ||
-              !row.fix ||
-              (saved?.id === fix.id && saved.updated >= fix.updated)
-            )
-              return row;
-            return { ...row, fix: { ...row.fix, available: false, job: fix } };
-          }),
-        },
+      client.setQueryData<Snapshot>(
+        ['snapshot'],
+        (previous) =>
+          previous && {
+            ...previous,
+            pr_reviews: previous.pr_reviews?.map((row) => {
+              const saved = row.fix?.job;
+              // A poll can beat a slow relay confirmation.
+              if (
+                row.id !== job.id ||
+                !row.fix ||
+                (saved?.id === fix.id && saved.updated >= fix.updated)
+              )
+                return row;
+              return {
+                ...row,
+                fix: { ...row.fix, available: false, job: fix },
+              };
+            }),
+          },
       ),
     onSettled: () => client.invalidateQueries({ queryKey: ['snapshot'] }),
   });

@@ -1,3 +1,4 @@
+import { Disclosure } from '@/components/disclosure';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Field, FieldLabel } from '@/components/ui/field';
@@ -28,7 +29,7 @@ import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
 import { awaitingSnapshot, RepositorySetup } from './review-setup';
-import { automaticReviewWarnings, workActive } from './work-status';
+import { automaticReviewWarnings, fixInProgress, workActive } from './work-status';
 
 type ReviewTarget = { repository: string; number: number };
 
@@ -520,9 +521,60 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   );
 }
 
+function reviewBadge(
+  job: PullRequestReview,
+  delivery: PullRequestReview['comment_status'],
+  settled: PullRequestReview['pr_state'],
+) {
+  if (delivery)
+    return (
+      <Badge
+        status={delivery === 'failed' ? 'warning' : 'unknown'}
+        label={commentLabels[delivery]}
+      />
+    );
+  if (settled === 'merged') return <Badge status="healthy" label="PR merged" />;
+  if (settled === 'closed') return <Badge status="unknown" label="PR closed" />;
+  return <Badge status={reviewTone(job)} label={labels[job.status]} />;
+}
+
+function ReviewBody({
+  job,
+  deliveryOnly,
+  settled,
+  history,
+}: {
+  readonly job: PullRequestReview;
+  readonly deliveryOnly: boolean;
+  readonly settled: boolean;
+  readonly history: boolean;
+}) {
+  const status = <ReviewFixStatus job={job} />;
+  if (deliveryOnly) return status;
+  const details = <ReviewDetails job={job} />;
+  if (!settled) return <>{details}{status}</>;
+
+  const live = fixInProgress(job);
+  return (
+    <>
+      {live && status}
+      <Disclosure
+        key={String(history)}
+        defaultOpen={history}
+        label={`Review history · ${labels[job.status]}`}
+      >
+        {details}
+        {!live && status}
+      </Disclosure>
+    </>
+  );
+}
+
 export function PullRequestReviewRow({
   job,
   current,
+  settled,
+  history,
   deliveryOnly,
   data,
   linked,
@@ -530,6 +582,8 @@ export function PullRequestReviewRow({
 }: {
   readonly job: PullRequestReview;
   readonly current: boolean;
+  readonly settled: PullRequestReview['pr_state'];
+  readonly history: boolean;
   readonly deliveryOnly: boolean;
   readonly data: Snapshot;
   readonly linked?: Repair;
@@ -540,37 +594,31 @@ export function PullRequestReviewRow({
   )?.github;
   const { pr, comment } = reviewLinks(job, github);
   const delivery = deliveryOnly ? job.comment_status : null;
-  const actionable =
-    current &&
-    !delivery &&
-    !workActive(job) &&
-    !['closed', 'merged'].includes(linked?.status ?? '');
-  const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
+  const actionable = current && !delivery && !workActive(job) && !settled;
+  const pose = settled === 'merged' ? 'complete' : settled;
   return (
     <article className="agent-row">
       <div className="agent-row-heading">
         <div className="agent-identity">
-          <Mascot pose={workPose(delivery || job.status)} size={44} />
+          <Mascot pose={workPose(delivery || pose || job.status)} size={44} />
           <div>
             <span className="agent-service">
               {current ? 'Local PR review' : 'Earlier PR review'}
-              {linked?.status === 'merged' ? ' · PR merged' : null}
-              {linked?.status === 'closed' ? ' · PR closed' : null}
             </span>
             <h3 className="wrap-anywhere">
               {github || job.repository} #{job.number}
             </h3>
           </div>
         </div>
-        {delivery ? (
-          <Badge status={deliveryTone} label={commentLabels[delivery]} />
-        ) : (
-          <Badge status={reviewTone(job)} label={labels[job.status]} />
-        )}
+        {reviewBadge(job, delivery, settled)}
       </div>
       <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
-      {!delivery ? <ReviewDetails job={job} /> : null}
-      <ReviewFixStatus job={job} />
+      <ReviewBody
+        job={job}
+        deliveryOnly={!!delivery}
+        settled={!!settled}
+        history={history}
+      />
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">
@@ -582,37 +630,37 @@ export function PullRequestReviewRow({
           </Button>
         ) : null}
         {pr && actionable ? (
-          <FixReviewButton
-            job={job}
-            workerOnline={data.repair_worker?.status === 'running'}
-          />
+          <>
+            <FixReviewButton
+              job={job}
+              workerOnline={data.repair_worker?.status === 'running'}
+            />
+            <CopyFixBrief pr={pr} job={job} />
+            <Button asChild variant="outline">
+              <AppLink
+                keepScroll
+                href={`/reviews?${new URLSearchParams({ repository: job.repository, number: String(job.number) })}`}
+                onClick={(event) => {
+                  // A modified click opens a separate tab. Leave this one alone.
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey
+                  )
+                    return;
+                  onSetUp({
+                    repository: job.repository,
+                    number: String(job.number),
+                  });
+                }}
+              >
+                Set up another review
+              </AppLink>
+            </Button>
+          </>
         ) : null}
-        {pr && actionable ? <CopyFixBrief pr={pr} job={job} /> : null}
-        {pr && actionable ? (
-          <Button asChild variant="outline">
-            <AppLink
-              keepScroll
-              href={`/reviews?${new URLSearchParams({ repository: job.repository, number: String(job.number) })}`}
-              onClick={(event) => {
-                // A modified click opens a separate tab. Leave this one alone.
-                if (
-                  event.metaKey ||
-                  event.ctrlKey ||
-                  event.shiftKey ||
-                  event.altKey
-                )
-                  return;
-                onSetUp({
-                  repository: job.repository,
-                  number: String(job.number),
-                });
-              }}
-            >
-              Set up another review
-            </AppLink>
-          </Button>
-        ) : null}
-        <External href={comment} primary>
+        <External href={comment} primary={!settled && !(actionable && job.fix?.available)}>
           View GitHub review
         </External>
         <External href={pr}>View PR</External>

@@ -392,6 +392,8 @@ async def test_ambiguous_post_is_not_reported_as_delivered(github):
         {"completed": 1},
         {"files": False},
         {"omitted_files": 1},
+        {"filtered_files": 1},
+        {"binary_files": 1},
         {"masked_lines": 1},
         {"batches": "2"},
         {"completed": 3},

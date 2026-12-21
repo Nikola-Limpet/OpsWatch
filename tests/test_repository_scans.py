@@ -11,8 +11,9 @@ from opswatch.cli import execute, parser
 from opswatch.cloud_bridge import relay_snapshot
 from opswatch.config import Config
 from opswatch.dashboard import snapshot
+from opswatch.health import health_report
 from opswatch.repository_scans import RepositoryScans
-from opswatch.review_worker import serve
+from opswatch.review_worker import _pulse, serve
 from opswatch.reviews import PullRequests
 from opswatch.security_scan import ScanFailure
 from opswatch.storage import Store
@@ -55,6 +56,30 @@ def queue(tmp_path):
     with closing(Store(config.data_dir)) as store:
         requests = PullRequests(config, store)
         yield config, store, RepositoryScans(requests)
+
+
+def test_heartbeat_reports_actual_worker_advisory_age_before_a_scan(queue, monkeypatch):
+    config, store, scans = queue
+    updated = time.time() - 49 * 3600
+    monkeypatch.setattr("opswatch.security_scan.database_updated", lambda: updated)
+    _pulse(scans.requests)
+    # The CLI and dashboard may use a completely different cache.
+    monkeypatch.setattr("opswatch.security_scan.database_updated", time.time)
+    expected = {"status": "stale", "updated_at": updated}
+    assert snapshot(config)["review_worker"]["advisories"] == expected
+    assert relay_snapshot(config)["review_worker"]["advisories"] == expected
+    scans.enqueue("web")
+    assert {"check": "scan-db", "status": "stale"} in health_report(config)["problems"]
+    _pulse(scans.requests)
+    assert snapshot(config)["review_worker"]["advisories"]["status"] == "current"
+    assert all(p["check"] != "scan-db" for p in health_report(config)["problems"])
+    store.set("scan_advisories", {"status": "current", "updated_at": "path/to/private/cache"})
+    assert relay_snapshot(config)["review_worker"]["advisories"] == {
+        "status": "unavailable",
+        "updated_at": None,
+    }
+    store.set("review_heartbeat", time.time() - 600)
+    assert snapshot(config)["review_worker"]["advisories"] is None
 
 
 def test_simultaneous_scan_requests_use_a_single_reservation_and_independent_pr_limits(queue):

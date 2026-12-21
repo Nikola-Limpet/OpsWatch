@@ -148,6 +148,8 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
       failed_delivery: 0,
       measured: 0,
       timed: 0,
+      timed_findings: 0,
+      sized: 0,
       median_ms: null,
       p95_ms: null,
       calls: 0,
@@ -170,6 +172,9 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
           ...period.reviews,
           measured: 2,
           timed: 2,
+          timed_findings: 1,
+          median_to_findings_ms: 240000,
+          p95_to_findings_ms: 240000,
           calls: 5,
           median_ms: 1500,
           p95_ms: 5400,
@@ -186,6 +191,11 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
     screen.getByRole('button', { name: 'Compare local outcomes' }),
   );
   const table = within(await screen.findByRole('table'));
+  expect(
+    table.getByRole('row', {
+      name: 'Request to findings · median 4.0 min Unmeasured',
+    }),
+  ).toBeVisible();
   expect(
     table.getByRole('row', { name: 'Median runtime 1.5 s Unmeasured' }),
   ).toBeVisible();

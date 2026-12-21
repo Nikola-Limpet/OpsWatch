@@ -8,7 +8,6 @@ import os
 import re
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
 
 import yaml
 
@@ -517,7 +516,6 @@ class PullRequests:
             # or trigger another paid run. Diagnostics may include private source.
             status, error, reviews = "blocked", "The review could not finish. Request a new review.", []
         finally:
-            metrics.elapsed_ms = round((time.monotonic() - began) * 1000)
             await write_row(
                 self.db,
                 "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,metrics=?,"
@@ -528,7 +526,7 @@ class PullRequests:
                     time.time(),
                     json.dumps(reviews),
                     error,
-                    json.dumps(asdict(metrics)) if status != "queued" else None,
+                    metrics.record(status, job["created"], began),
                     _delivery(job, status),
                     identity,
                 ),

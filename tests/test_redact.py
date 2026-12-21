@@ -141,6 +141,29 @@ def test_private_key_blocks_and_clipped_fragments_are_scrubbed_before_truncation
     assert redact_text(f"{material}\n{end} after") == "[redacted] after"
 
 
+def test_secret_snapshot_is_local_to_each_operation_and_longer_values_win(monkeypatch):
+    from opswatch import redact
+
+    collect = redact._private_values
+    calls = 0
+
+    def snapshot():
+        nonlocal calls
+        calls += 1
+        return collect()
+
+    monkeypatch.setattr(redact, "_private_values", snapshot)
+    prefix = "example-first-part"
+    monkeypatch.setenv("ONE_TEST_SECRET", prefix)
+    for suffix in ("-first-private-ending", "-rotated-private-ending"):
+        long = prefix + suffix
+        monkeypatch.setenv("TWO_TEST_SECRET", long)
+        data = {"items": [{"x": f"{long} {prefix}"}] * 20}
+        assert sanitize(data) == {"items": [{"x": "[redacted] [redacted]"}] * 20}
+        assert redact.redact_diff(f"+{long}\n") == "+[redacted]\n"
+    assert calls == 4
+
+
 def test_custom_config_names_and_individual_probe_headers_are_redacted(tmp_path, monkeypatch):
     from opswatch.config import load_config
 

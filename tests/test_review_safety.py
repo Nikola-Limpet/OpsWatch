@@ -18,6 +18,40 @@ def patch(name, change, *, old=None):
 VISIBLE = patch("logic.py", "+def total(price, n):\n+    return price + n")
 
 
+def test_exclusions_separate_binary_and_locally_filtered_files_without_disclosing_names():
+    binary = "diff --git a/asset.bin b/asset.bin\nBinary files a/asset.bin and b/asset.bin differ\n"
+    raw = VISIBLE + patch(".env", "+hidden()") + binary
+    output = prepare_review(raw, allow_partial=True)
+    counts = output.progress(1)
+    assert counts["binary_files"] == counts["filtered_files"] == 1
+    assert counts["omitted_files"] == 2 and output.batches == (VISIBLE,)
+    assert "asset.bin" not in str(counts) and ".env" not in str(counts)
+    with pytest.raises(ValueError, match="safe complete review"):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_each_patch_uses_one_fresh_set_of_private_values(monkeypatch):
+    from opswatch import redact
+
+    collect = redact._private_values
+    captured = 0
+
+    def snapshot():
+        nonlocal captured
+        captured += 1
+        return collect()
+
+    monkeypatch.setattr(redact, "_private_values", snapshot)
+    for value in ("demo-synthetic-value-first", "another-synthetic-value"):
+        monkeypatch.setenv("EXAMPLE_TEST_SECRET", value)
+        raw = "".join(patch(f"part_{i}.py", f'+name = "{value}"\n+safe()') for i in range(60))
+        result = prepare_review(raw, allow_partial=True)
+        assert result.files == 60 and result.masked_lines == 60
+        assert value not in str(result)
+        assert result.batches[0].count("+safe()") == 60
+    assert captured == 2
+
+
 @pytest.mark.parametrize("allow_partial", [True, False])
 def test_diff_markers_do_not_turn_decorators_into_addresses(allow_partial):
     raw = patch("views.py", '+@app.route("/health")\n+def health(): ...')

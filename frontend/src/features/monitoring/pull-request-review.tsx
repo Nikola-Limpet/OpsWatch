@@ -458,10 +458,14 @@ function coverageNotice(progress: PullRequestReview['review_progress']) {
   const masked = progress?.masked_lines ?? 0;
   const generated = progress?.generated_files ?? 0;
   const locks = progress?.lock_files ?? 0;
-  const other = Math.max(0, omitted - generated - locks);
+  const binary = progress?.binary_files ?? 0;
+  const filtered = progress?.filtered_files ?? 0;
+  const other = Math.max(0, omitted - generated - locks - binary - filtered);
   const details = [
     generated && `${generated} generated ${generated === 1 ? 'asset' : 'assets'} omitted`,
     locks && `${locks} ${locks === 1 ? 'lockfile' : 'lockfiles'} omitted`,
+    binary && `${binary} binary ${binary === 1 ? 'file' : 'files'} omitted`,
+    filtered && `${filtered} ${filtered === 1 ? 'file' : 'files'} filtered locally`,
     other && `${other} ${other === 1 ? 'file' : 'files'} omitted`,
     masked && `${masked} ${masked === 1 ? 'line' : 'lines'} masked`,
   ].filter(Boolean);

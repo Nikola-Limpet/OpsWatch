@@ -9,7 +9,7 @@ from io import StringIO
 from pathlib import Path
 from typing import NamedTuple
 
-from .redact import _DATABASE_URL, _JWT, SECRET_KEY, redact_diff, redact_text
+from .redact import _DATABASE_URL, _JWT, SECRET_KEY, diff_redactor, redact_text
 from .redact import KEY_BOUNDARY as _KEY_BOUNDARY
 from .redact import PROVIDER_TOKEN as _TOKEN
 from .review_batches import HUNK, MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
@@ -45,6 +45,7 @@ _PATH = re.compile(
 )
 _LOCATION = re.compile(r"^[\w./-]+\.\w{1,12}:\d+\b")
 _FILE = re.compile(r"^diff --git ", re.MULTILINE)
+_BINARY = re.compile(r"^(?:Binary files |GIT binary patch)", re.M)
 _HEADER = re.compile(r"diff --git a/([^\s\"\\]+) b/([^\s\"\\]+)")
 _OMITTED = "[line omitted]"
 _GENERATED_LOCKS = {
@@ -114,7 +115,9 @@ def _has_unpaired_minified_line(block):
     return bool(pending_minus)
 
 
-def _generated_kind(block):
+def _excluded_kind(block):
+    if _BINARY.search(block):
+        return "binary_files"
     header = _HEADER.fullmatch(block.partition("\n")[0])
     if not header:
         return None
@@ -162,7 +165,7 @@ _JS_REFERENCE = re.compile(
 )
 
 
-def _code_reference(line, pattern):
+def _code_reference(line, pattern, redact_diff):
     # Exact shapes only. Never exempt a freely chosen literal, comment, default argument,
     # expression continuation or anything matched by a separate credential detector.
     code = line[1:].strip() if line.startswith(("+", "-", " ")) else line.partition("@@ ")[2]
@@ -179,6 +182,7 @@ class ReviewInput(NamedTuple):
     flagged_files: int = 0
     generated_files: int = 0
     lock_files: int = 0
+    binary_files: int = 0
     elided: bool = False
 
     @property
@@ -186,6 +190,7 @@ class ReviewInput(NamedTuple):
         return bool(self.omitted_files or self.masked_lines)
 
     def progress(self, completed: int, corrections: int = 0):
+        filtered = self.omitted_files - self.generated_files - self.lock_files - self.binary_files
         return {
             "batches": len(self.batches),
             "completed": completed,
@@ -195,6 +200,8 @@ class ReviewInput(NamedTuple):
             **({"flagged_files": self.flagged_files} if self.flagged_files else {}),
             **({"generated_files": self.generated_files} if self.generated_files else {}),
             **({"lock_files": self.lock_files} if self.lock_files else {}),
+            **({"binary_files": self.binary_files} if self.binary_files else {}),
+            **({"filtered_files": filtered} if filtered else {}),
             **({"corrections": corrections} if corrections else {}),
         }
 
@@ -233,7 +240,7 @@ def _unsafe_file(block):
     header = _HEADER.fullmatch(block.partition("\n")[0])
     if not header or any(_PATH.search(path) for path in header.groups()):
         return True
-    if _KEY_BOUNDARY.search(block) or re.search(r"^(?:Binary files |GIT binary patch)", block, re.M):
+    if _KEY_BOUNDARY.search(block) or _BINARY.search(block):
         return True
     # Check both sides of a rename. Never try to decode ambiguous Git path quoting.
     for path in re.findall(r"^(?:---|\+\+\+) (.+)$", block, re.M):
@@ -259,7 +266,7 @@ _ENV_CONTEXT = re.compile(
 )
 
 
-def _env_context(line, clean):
+def _env_context(line, clean, redact_diff):
     # Only unchanged, complete declarations without a value. Keep independent
     # redactions, including configured secrets and whole-file matches, in force.
     return (
@@ -270,7 +277,7 @@ def _env_context(line, clean):
     )
 
 
-def _safe_file(block):
+def _safe_file(block, redact_diff):
     if _unsafe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
@@ -289,14 +296,16 @@ def _safe_file(block):
     hidden = 0
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
-        if js_file and _env_context(line, clean):
+        if js_file and _env_context(line, clean, redact_diff):
             lines.write(line)
             continue
         content = line.removesuffix("\n")
         change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
         if change and content.startswith("+"):
             added = True
-        if (line != clean or _sensitive(content)) and not (reference and _code_reference(line, reference)):
+        if (line != clean or _sensitive(content)) and not (
+            reference and _code_reference(line, reference, redact_diff)
+        ):
             if not change or _ambiguous_value(content, yaml_file):
                 return "", 0
             lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
@@ -336,16 +345,17 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
     starts = [match.start() for match in _FILE.finditer(patch)]
     included = []
     masked_lines = flagged_files = 0
-    excluded = {"generated_files": 0, "lock_files": 0}
+    excluded = {"generated_files": 0, "lock_files": 0, "binary_files": 0}
+    redact_diff = diff_redactor()
     for start, end in zip(starts, [*starts[1:], len(patch)], strict=True):
         block = patch[start:end]
-        if allow_partial and (kind := _generated_kind(block)):
+        if allow_partial and (kind := _excluded_kind(block)):
             # Full coverage stays mandatory for repair publication. Standalone
             # reviews report generated inputs separately without sending raw bytes.
             excluded[kind] += 1
             safe, hidden = "", 0
         else:
-            safe, hidden = _safe_file(block)
+            safe, hidden = _safe_file(block, redact_diff)
         if not safe or hidden:
             # Only count strong indicators in additions. Never expose the file, line or value.
             flagged_files += any(

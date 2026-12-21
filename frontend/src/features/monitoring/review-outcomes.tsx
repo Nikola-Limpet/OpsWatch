@@ -25,6 +25,11 @@ interface Period {
     timed: number;
     median_ms: number | null;
     p95_ms: number | null;
+    timed_findings: number;
+    median_to_findings_ms: number | null;
+    p95_to_findings_ms: number | null;
+    prompt_bytes: number;
+    sized: number;
     calls: number;
     batches: number;
     citation_retries: number;
@@ -62,6 +67,12 @@ function measurements({ reviews: r, ratings, repairs, fixes, scans }: Period) {
     'Timed completions': r.timed,
     'Median runtime': runtime(r.median_ms),
     '95th percentile': runtime(r.p95_ms),
+    'Timed reviews with findings': r.timed_findings,
+    'Request to findings · median': runtime(r.median_to_findings_ms),
+    'Request to findings · p95': runtime(r.p95_to_findings_ms),
+    'Review prompt size': r.sized
+      ? `${(r.prompt_bytes / 1024).toFixed(1)} KiB in ${r.sized} jobs`
+      : 'Unmeasured',
     'Reviewer calls': r.measured
       ? `${r.calls} in ${r.measured} jobs`
       : 'Unmeasured',

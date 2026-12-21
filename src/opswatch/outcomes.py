@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 from collections import Counter
@@ -11,7 +10,8 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 
-_FIELDS = ("elapsed_ms", "calls", "batches", "citation_retries", "citation_successes", "over_budget")
+from .review_metrics import parse_metrics
+
 _FINISHED = {"passed", "partial", "changes_requested"}
 _LIMIT = 10000
 
@@ -33,20 +33,11 @@ def _counts(db, table, start, end, *, timestamp="created"):
     )
 
 
-def _parse_metrics(raw):
-    if not isinstance(raw, str) or len(raw) > 2048:
-        return None
-    try:
-        values = json.loads(raw)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(values, dict) or not all(
-        type(values.get(k)) is int and 0 <= values[k] <= 2**31 - 1 for k in _FIELDS
-    ):
-        return None
-    if not values["citation_successes"] <= values["citation_retries"] <= 1 or values["over_budget"] > 1:
-        return None
-    return values
+def _percentiles(measurements):
+    if not measurements:
+        return None, None
+    measurements.sort()
+    return median(measurements), measurements[ceil(len(measurements) * 0.95) - 1]
 
 
 def _review_rows(db, start, end):
@@ -72,6 +63,7 @@ def _review_rows(db, start, end):
 def _reviews(db, start, end):
     counts = Counter()
     elapsed = []
+    to_findings = []
     truncated = False
     for status, raw, delivery, limited in _review_rows(db, start, end):
         if counts["total"] >= _LIMIT:
@@ -83,14 +75,20 @@ def _reviews(db, start, end):
         counts["limited"] += status in _FINISHED and (status == "partial" or bool(limited))
         counts["stopped"] += status in ("blocked", "interrupted")
         counts["failed_delivery"] += delivery == "failed"
-        if status in ("queued", "reviewing") or not (values := _parse_metrics(raw)):
+        if status in ("queued", "reviewing") or not (values := parse_metrics(raw)):
             continue
         counts["measured"] += 1
         for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
             counts[key] += values[key]
         if status in _FINISHED:
             elapsed.append(values["elapsed_ms"])
-    elapsed.sort()
+        if "prompt_bytes" in values:
+            counts["prompt_bytes"] += values["prompt_bytes"]
+            counts["sized"] += 1
+        if status == "changes_requested" and "to_findings_ms" in values:
+            to_findings.append(values["to_findings_ms"])
+    mid, p95 = _percentiles(elapsed)
+    findings_mid, findings_p95 = _percentiles(to_findings)
     return {
         **{
             k: counts[k]
@@ -107,11 +105,16 @@ def _reviews(db, start, end):
                 "citation_retries",
                 "citation_successes",
                 "over_budget",
+                "prompt_bytes",
+                "sized",
             )
         },
         "timed": len(elapsed),
-        "median_ms": median(elapsed) if elapsed else None,
-        "p95_ms": elapsed[ceil(len(elapsed) * 0.95) - 1] if elapsed else None,
+        "median_ms": mid,
+        "p95_ms": p95,
+        "timed_findings": len(to_findings),
+        "median_to_findings_ms": findings_mid,
+        "p95_to_findings_ms": findings_p95,
         "truncated": truncated,
     }
 
@@ -187,6 +190,9 @@ def outcomes_text(report):
             f" · {reviews['stopped']} stopped · {reviews['failed_delivery']} delivery failures",
             f"  Runtime   median {duration(reviews['median_ms'])} · p95 {duration(reviews['p95_ms'])}"
             f" · {reviews['timed']} timed completions",
+            f"  Request to findings   median {duration(reviews['median_to_findings_ms'])}"
+            f" · p95 {duration(reviews['p95_to_findings_ms'])} · {reviews['timed_findings']} timed reviews",
+            f"  Prompt input   {reviews['prompt_bytes']:,} bytes across {reviews['sized']} measured jobs",
             f"  Calls     {reviews['calls']} across {reviews['measured']} measured jobs"
             f" · {reviews['citation_successes']}/{reviews['citation_retries']} citations corrected"
             f" · {reviews['over_budget']} over budget",

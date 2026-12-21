@@ -40,7 +40,14 @@ const kindCounts = {
 } as const;
 
 function findingKey(item: ScanFinding) {
-  return [item.kind, item.rule, item.path, item.line, item.package, item.installed]
+  return [
+    item.kind,
+    item.rule,
+    item.path,
+    item.line,
+    item.package,
+    item.installed,
+  ]
     .map((part) => part ?? '')
     .join('\n');
 }
@@ -339,6 +346,37 @@ function scanNotice({
   return null;
 }
 
+function AdvisoryNotice({
+  worker,
+}: {
+  readonly worker: Snapshot['review_worker'];
+}) {
+  const info = worker?.advisories;
+  if (!info) {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs muted">
+        The worker hasn’t reported the age of its dependency advisories.
+      </p>
+    );
+  }
+  if (info.status === 'current' && info.updated_at) {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs muted">
+        Dependency advisories updated {age(info.updated_at)}.
+      </p>
+    );
+  }
+  return (
+    <p id="scan-advisories" className="basis-full text-xs callout warning">
+      {info.status === 'stale'
+        ? 'Dependency advisories are out of date or the worker clock is incorrect.'
+        : 'Dependency advisories are unavailable.'}{' '}
+      Dependency coverage will be incomplete. Run <code>opswatch scan-db</code>{' '}
+      on the review worker to refresh them.
+    </p>
+  );
+}
+
 export function RepositorySecurity({
   data,
   online,
@@ -412,6 +450,8 @@ export function RepositorySecurity({
   const notice = scanNotice({ data, online, fresh, selected, active });
   const blocked =
     !fresh || !selected || !!active || data.repository_scans === undefined;
+  const showAdvisories =
+    online && data.repository_scans !== undefined && repositories.length > 0;
   return (
     <section
       className="panel agent-workspace"
@@ -460,12 +500,17 @@ export function RepositorySecurity({
         />
         <Button
           disabled={blocked || pending}
-          aria-describedby={blocked ? 'scan-notice' : undefined}
+          aria-describedby={
+            [blocked && 'scan-notice', showAdvisories && 'scan-advisories']
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
           onClick={() => queue.mutate(selected)}
         >
           <ShieldCheck data-icon="inline-start" aria-hidden="true" />
           {pending ? 'Queuing…' : 'Scan repository'}
         </Button>
+        {showAdvisories ? <AdvisoryNotice worker={data.review_worker} /> : null}
         {!repositories.length && !awaitingSnapshot(data) ? (
           <RepositorySetup id="scan-notice" />
         ) : notice ? (
@@ -499,7 +544,10 @@ export function RepositorySecurity({
                   <>
                     {' '}
                     ·{' '}
-                    <CopyableCode text={scan.head_sha} label="Copy scanned commit SHA">
+                    <CopyableCode
+                      text={scan.head_sha}
+                      label="Copy scanned commit SHA"
+                    >
                       <code>{scan.head_sha.slice(0, 12)}</code>
                     </CopyableCode>
                   </>

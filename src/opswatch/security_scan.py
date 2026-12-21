@@ -53,16 +53,24 @@ def database_updated():
     return None
 
 
-def advisory_status():
+def advisory_snapshot():
+    """A worker can have a different cache directory from the dashboard or CLI."""
     try:
         updated = database_updated()
     except ScanFailure:
-        return "unavailable"
+        return {"status": "unavailable", "updated_at": None}
+    return advisory_age(updated, time.time())
+
+
+def advisory_age(updated, now):
     if updated is None:
-        return "missing"
-    if not -300 <= time.time() - updated <= MAX_DB_AGE:
-        return "stale"
-    return "current"
+        return {"status": "missing", "updated_at": None}
+    current = -300 <= now - updated <= MAX_DB_AGE
+    return {"status": "current" if current else "stale", "updated_at": updated}
+
+
+def advisory_status():
+    return advisory_snapshot()["status"]
 
 
 async def refresh_if_needed():

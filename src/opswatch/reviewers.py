@@ -75,15 +75,16 @@ def completed_progress(reviews):
     if all("review_progress" not in review for review in reviews):
         return None
     expected = {"batches", "completed", "files", "omitted_files", "masked_lines"}
+    exclusions = {"generated_files", "lock_files", "binary_files", "filtered_files"}
     progress = reviews[0].get("review_progress")
     for record in reviews:
         counts = record.get("review_progress")
         if (
             not isinstance(counts, dict)
-            or counts.keys() - {"flagged_files", "generated_files", "lock_files", "corrections"} != expected
+            or counts.keys() - exclusions - {"flagged_files", "corrections"} != expected
             or any(type(v) is not int or not 0 <= v <= 2**31 for v in counts.values())
             or counts.get("corrections", 0) > 1
-            or counts.get("generated_files", 0) + counts.get("lock_files", 0) > counts["omitted_files"]
+            or sum(counts.get(k, 0) for k in exclusions) > counts["omitted_files"]
             or (
                 "flagged_files" in counts
                 and not (record.get("coverage_limited") and 0 < counts["flagged_files"] <= counts["files"])
@@ -352,12 +353,20 @@ async def _prepare_batches(config, patch, allow_partial, on_progress, metrics):
     except NoVisibleChanges as exc:
         if on_progress:
             await on_progress(exc.progress)
+        if exc.progress.get("binary_files") == exc.progress["files"]:
+            raise ValueError(
+                "Only binary changes were detected. Verify their source and build output manually. "
+                "Neither reviewer ran."
+            ) from None
         if exc.progress.get("lock_files") or exc.progress.get("generated_files"):
             raise ValueError(
                 "No source changes remained for review. Check generated files manually and scan "
                 "the exact commit for dependency advisories. Neither reviewer ran."
             ) from None
-        raise ValueError("No reviewable changes remain. Neither reviewer ran.") from None
+        raise ValueError(
+            "No reviewable changes remain after safety filtering. Inspect the changes privately. "
+            "Neither reviewer ran."
+        ) from None
     batches = len(prepared.batches)
     limit = config.repair.max_batches_per_review
     if allow_partial and batches > limit:
@@ -440,7 +449,7 @@ async def _review_batches(
             tasks = {}
             for role, reports in by_role.items():
                 prompt = _prompt(role, prepared, context, reports)
-                metrics.calls += 1
+                metrics.count_call(prompt)
                 tasks[role] = group.create_task(_run_review(role, prompt, batch, config, model, env, runner))
         invalid = {}
         failed = False
@@ -470,7 +479,7 @@ async def _review_batches(
                 "If the location cannot be established, return blocked. Never drop a finding to pass.\n"
                 + _prompt(role, prepared, context, by_role[role][:-1])
             )
-            metrics.calls += 1
+            metrics.count_call(prompt)
             metrics.citation_retries += 1
             corrected = await _run_review(role, prompt, batch, config, model, env, runner)
             corrected.pop("_citation", None)

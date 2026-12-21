@@ -90,7 +90,13 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         db.executemany(
             "INSERT INTO pr_reviews(status,created,metrics,review_progress,comment_status) VALUES(?,?,?,?,?)",
             [
-                ("changes_requested", NOW, metrics(250), '{"masked_lines":1}', "failed"),
+                (
+                    "changes_requested",
+                    NOW,
+                    metrics(250, prompt_bytes=9876, to_findings_ms=1500),
+                    '{"masked_lines":1}',
+                    "failed",
+                ),
                 ("partial", NOW, metrics(500, calls=3, citation_retries=1, citation_successes=1), None, None),
                 ("blocked", NOW, metrics(5, over_budget=1, calls=0, batches=0), None, None),
                 ("reviewing", NOW, metrics(0), None, None),
@@ -128,6 +134,11 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "citation_successes": 1,
         "over_budget": 1,
         "timed": 2,
+        "timed_findings": 1,
+        "median_to_findings_ms": 1500,
+        "p95_to_findings_ms": 1500,
+        "prompt_bytes": 9876,
+        "sized": 1,
         "median_ms": 375,
         "p95_ms": 500,
         "truncated": False,

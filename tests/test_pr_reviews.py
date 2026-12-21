@@ -718,6 +718,7 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
         files=4 if filtered else 3,
         omitted_files=int(filtered),
         masked_lines=int(filtered),
+        **({"filtered_files": 1} if filtered else {}),
     )
     assert len(result["reviews"]) == 2
     for n in range(3):
@@ -1068,6 +1069,8 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     assert metrics["calls"] == len(commands.prompts) and metrics["batches"] == 1
     assert metrics["citation_retries"] == int(len(commands.prompts) == 3)
     assert metrics["citation_successes"] == int(outcome == "valid")
+    assert metrics["prompt_bytes"] == sum(len(prompt.encode()) for prompt in commands.prompts)
+    assert ("to_findings_ms" in metrics) == (outcome == "valid")
     assert metrics["elapsed_ms"] >= 0
     assert "metrics" not in result and "elapsed_ms" not in str(result)
     if outcome == "valid":

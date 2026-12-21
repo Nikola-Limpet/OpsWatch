@@ -334,6 +334,10 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
                 coverage.append(f"{_count(progress['generated_files'], 'generated asset')} excluded")
             if progress.get("lock_files"):
                 coverage.append(f"{_count(progress['lock_files'], 'lockfile')} excluded")
+            if progress.get("binary_files"):
+                coverage.append(f"{_count(progress['binary_files'], 'binary file')} excluded")
+            if progress.get("filtered_files"):
+                coverage.append(f"{_count(progress['filtered_files'], 'file')} filtered locally")
         if progress["batches"] > 1:
             coverage.append(f"all {progress['batches']} batches completed")
         lines.append(f"| Coverage | {'⚠️' if limited else '✅'} {' · '.join(coverage)} |")

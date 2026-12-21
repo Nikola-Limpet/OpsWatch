@@ -936,6 +936,22 @@ describe('Local code reviews', () => {
     expect(row.queryByText(/3 files omitted/)).toBeNull();
   });
 
+  it('separates binary changes from files excluded by local filtering', () => {
+    const data = snapshotFixture();
+    data.pr_reviews = [{
+      ...request,
+      status: 'partial',
+      coverage_limited: true,
+      review_progress: {
+        ...reviewProgress, completed: 4, omitted_files: 3, binary_files: 2, filtered_files: 1,
+      },
+    }];
+    mount(<ReviewsPage />, data);
+    const row = within(screen.getByRole('article'));
+    expect(row.getByText(/2 binary files omitted and 1 file filtered locally/)).toBeVisible();
+    expect(row.queryByText(/3 files omitted/)).toBeNull();
+  });
+
   it('retains the last completed batch and filtered line count after a blocked review', () => {
     const data = snapshotFixture();
     data.pr_reviews = [{

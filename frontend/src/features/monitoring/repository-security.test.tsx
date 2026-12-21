@@ -85,6 +85,31 @@ async function mount(
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('warns about incomplete advisory coverage before a scan without hiding other checks', async () => {
+  await mount([], {
+    review_worker: {
+      status: 'running',
+      advisories: { status: 'stale', updated_at: now - 49 * 3600 },
+    },
+  });
+  const scan = screen.getByRole('button', { name: 'Scan repository' });
+  expect(scan).toHaveAccessibleDescription(
+    /Dependency coverage will be incomplete.*opswatch scan-db/,
+  );
+  expect(scan).toBeEnabled();
+});
+
+it('shows the worker advisory age before the first scan', async () => {
+  await mount([], {
+    review_worker: {
+      status: 'running',
+      advisories: { status: 'current', updated_at: now - 1800 },
+    },
+  });
+  expect(screen.getByText(/Dependency advisories updated/)).toBeVisible();
+  expect(screen.queryByText(/opswatch scan-db/)).toBeNull();
+});
+
 it('queues a protected scan by ID only, locks duplicate requests and preserves review state when switching', async () => {
   document.head.innerHTML =
     '<meta name="opswatch-csrf" content="scan-token" />';

@@ -33,6 +33,7 @@ from .health import (
     periodic,
     recent,
     recent_sample,
+    worker_advisories,
 )
 from .nightly_links import attach_threads
 from .outcomes import outcomes
@@ -405,7 +406,7 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
                 key: json.loads(value)
                 for key, value in db.execute(
                     "SELECT name,value FROM state WHERE name IN "
-                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat',"
+                    "('heartbeat','repair_heartbeat','review_heartbeat','studio_heartbeat','scan_advisories',"
                     "'monitor_restart_required','telegram_unavailable')"
                 )
             }
@@ -462,7 +463,10 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
             "restart_required": bool(state.get("monitor_restart_required")),
         },
         "repair_worker": _worker_status(worker_heartbeat, now),
-        "review_worker": _worker_status(state.get("review_heartbeat"), now),
+        "review_worker": {
+            **_worker_status(state.get("review_heartbeat"), now),
+            "advisories": worker_advisories(state, now),
+        },
         # The same limit as studio_snapshot, so two pages never disagree.
         "studio_worker": _worker_status(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT),
         "summary": summary,

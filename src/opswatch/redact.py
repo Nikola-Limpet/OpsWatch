@@ -124,15 +124,16 @@ def display_text(text: str) -> str:
     return _INVALID_DISPLAY.sub("\ufffd", text)
 
 
-def _redact(text: str, email: re.Pattern[str], *, fields=True) -> str:
-    text = _redact_keys(text)
+def _private_values():
+    """Snapshot only for the duration of one synchronous operation. A later job may rotate credentials."""
+    private = set()
     for key, value in os.environ.items():
         if (
             key != "PWD"
             and len(value) >= 8
             and (SECRET_KEY.search(key) or key in _CONFIGURED_NAMES or key in _HEADER_NAMES)
         ):
-            text = text.replace(value, "[redacted]")
+            private.add(value)
             if key in _HEADER_NAMES:
                 try:
                     headers = json.loads(value)
@@ -141,7 +142,15 @@ def _redact(text: str, email: re.Pattern[str], *, fields=True) -> str:
                 if isinstance(headers, dict):
                     for item in headers.values():
                         if isinstance(item, str) and len(item) >= 8:
-                            text = text.replace(item, "[redacted]")
+                            private.add(item)
+    # Masking a prefix first can otherwise leave the rest of a longer value exposed.
+    return sorted(private, key=len, reverse=True)
+
+
+def _redact(text: str, email: re.Pattern[str], private, *, fields=True) -> str:
+    text = _redact_keys(text)
+    for value in private:
+        text = text.replace(value, "[redacted]")
     text = _USERINFO.sub(r"\1[redacted]@", text)
     if fields:
         text = _redact_fields(text)
@@ -153,26 +162,46 @@ def _redact(text: str, email: re.Pattern[str], *, fields=True) -> str:
 
 
 def redact_text(text: str, limit: int = 2000) -> str:
-    return display_text(_redact(text, _EMAIL)[:limit])
+    return display_text(_redact(text, _EMAIL, _private_values())[:limit])
+
+
+def diff_redactor():
+    """Use one consistent set of configured values across all files in an incoming patch."""
+    private = _private_values()
+
+    def redact_diff(block: str, *, fields=True, test_fixture=False) -> str:
+        # Always screen an entire file before splitting it into batches.
+        email = _FIXTURE_EMAIL if test_fixture else _DIFF_EMAIL
+        return display_text(_redact(block, email, private, fields=fields))
+
+    return redact_diff
 
 
 def redact_diff(block: str, *, fields=True, test_fixture=False) -> str:
-    """Scan the entire unified diff, including secrets spanning multiple lines."""
-    return display_text(_redact(block, _FIXTURE_EMAIL if test_fixture else _DIFF_EMAIL, fields=fields))
+    """Redact one standalone diff with the current environment."""
+    return diff_redactor()(block, fields=fields, test_fixture=test_fixture)
 
 
 def sanitize(value: Any, depth: int = 0) -> Any:
+    if not isinstance(value, (str, list, dict)):
+        return "[truncated]" if depth > 6 else value
+    return _sanitize(value, depth, _private_values())
+
+
+def _sanitize(value: Any, depth: int, private) -> Any:
     if depth > 6:
         return "[truncated]"
     if isinstance(value, dict):
         return {
-            display_text(str(k)): "[redacted]" if SECRET_KEY.search(str(k)) else sanitize(v, depth + 1)
+            display_text(str(k)): "[redacted]"
+            if SECRET_KEY.search(str(k))
+            else _sanitize(v, depth + 1, private)
             for k, v in list(value.items())[:30]
         }
     if isinstance(value, list):
-        return [sanitize(v, depth + 1) for v in value[:20]]
+        return [_sanitize(v, depth + 1, private) for v in value[:20]]
     if isinstance(value, str):
-        return redact_text(value)
+        return display_text(_redact(value, _EMAIL, private)[:2000])
     return value
 
 

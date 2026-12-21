@@ -125,6 +125,8 @@ export interface PullRequestReview {
     masked_lines: number;
     flagged_files?: number;
     lock_files?: number;
+    binary_files?: number;
+    filtered_files?: number;
     generated_files?: number;
     corrections?: number;
   } | null;
@@ -220,7 +222,14 @@ export interface Snapshot {
   generated_at: number | null;
   timezone: string;
   monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
-  review_worker?: { status: string; last_cycle?: number | null };
+  review_worker?: {
+    status: string;
+    last_cycle?: number | null;
+    advisories?: {
+      status: 'current' | 'missing' | 'stale' | 'unavailable';
+      updated_at: number | null;
+    } | null;
+  };
   repair_worker?: { status: string; last_cycle?: number | null };
   studio_worker?: { status: string; last_cycle?: number | null };
   summary: {

@@ -27,6 +27,25 @@ def recent_sample(checked: float | None, now: float, interval: int) -> bool:
     return recent(checked, now, interval * 3 + 30)
 
 
+def worker_advisories(state, now):
+    """Never carry forward a positive result from an offline worker or raw state into a relay."""
+    from .security_scan import advisory_age
+
+    data = state.get("scan_advisories")
+    if not recent(state.get("review_heartbeat"), now, REPAIR_TIMEOUT) or not isinstance(data, dict):
+        return None
+    updated = data.get("updated_at")
+    if data.get("status") == "missing" and updated is None:
+        return advisory_age(None, now)
+    if (
+        data.get("status") in ("current", "stale")
+        and type(updated) in (float, int)
+        and 0 < updated < 253402300800
+    ):
+        return advisory_age(updated, now)
+    return {"status": "unavailable", "updated_at": None}
+
+
 def periodic(check: dict) -> bool:
     # Earlier monitors only advanced the file cursor on complete lines.
     # An idle, successful cursor can be old. Incomplete reads still matter.
@@ -92,7 +111,7 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 for name, value in db.execute(
                     "SELECT name, value FROM state WHERE name IN "
                     "('heartbeat', 'repair_heartbeat', 'review_heartbeat', 'auto_review_since', "
-                    "'studio_heartbeat', 'last_external_heartbeat', 'auto_review_scan', "
+                    "'studio_heartbeat', 'last_external_heartbeat', 'auto_review_scan', 'scan_advisories', "
                     "'cloud_bridge_heartbeat', 'cloud_bridge_last_error', "
                     "'telegram_unavailable', 'monitor_restart_required')"
                 )
@@ -199,7 +218,9 @@ def health_report(config: Config) -> dict:
     if state.get("scans_used"):
         from .security_scan import advisory_status
 
-        if (status := advisory_status()) != "current":
+        worker = worker_advisories(state, now)
+        status = worker["status"] if worker else advisory_status()
+        if status != "current":
             problems.append({"check": "scan-db", "status": status})
     if state.get("monitor_restart_required"):
         problems.append({"check": "monitor_settings", "status": "restart_required"})

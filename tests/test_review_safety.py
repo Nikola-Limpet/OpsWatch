@@ -527,6 +527,112 @@ def test_nonliteral_auth_code_remains_visible(name, code):
 @pytest.mark.parametrize(
     ("name", "code"),
     [
+        ("api.ts", "export function authorize(token: Record<string, string>): Promise<Auth | null> {"),
+        ("api.tsx", "readonly credentials: Record<string, Auth | null> | undefined;"),
+        ("api.py", "def verify(token: str, user: User = None) -> Response:"),
+        ("api.py", "if event.pushed or target.ingest_secret_env:"),
+        ("api.py", "token = request.token if allowed else defaults.token"),
+        ("api.py", 'if item["kind"] == "credential":'),
+    ],
+)
+def test_structural_references_keep_independent_privacy_checks(name, code, monkeypatch):
+    raw = patch(name, f"+{code}\n+    keep()")
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+    monkeypatch.setenv("APP_PRIVATE_KEY", code)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    assert code not in str(prepare_review(raw + VISIBLE, allow_partial=True))
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("api.py", 'credentials = {k: values[k] for k in ("CODEX_HOME", "sensitive-input") if k in values}'),
+        ("api.py", 'bridge_token = token if token is not None else secret("sensitive-input")'),
+        ("api.py", 'AUTH = {"Authorization": "sensitive-input"}'),
+        ("api.py", 'token = re.compile(r"[+#]sensitive-input", re.I)'),
+        ("api.py", 'env = configure(Account(token_env="sensitive-input"))'),
+        ("api.py", '"headers": {"token": "sensitive-input"},'),
+        ("api.py", 'response.headers["authorization"] = prefix + "sensitive-input"'),
+        ("api.py", 'assert "password=sensitive-input" in message'),
+        ("api.tsx", "credential: ['sensitive-input', 'credentials'],"),
+        ("api.tsx", "by_kind: { credential: 7, dependency: 4 },"),
+        ("api.js", "csrf = get.value('sensitive-input');"),
+    ],
+)
+@pytest.mark.parametrize("side", ["+", "-", " "])
+def test_closed_expression_is_entirely_hidden_while_neighbors_survive(name, code, side):
+    raw = patch(name, f"{side}{code}\n+keep()")
+    result = prepare_review(raw, allow_partial=True)
+    assert result.batches == (raw.replace(code, "[line omitted]"),)
+    assert "sensitive-input" not in str(result)
+    assert result.masked_lines == 1 and result.limited
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("api.py", 'credentials = {key: value for key, value in (\n+    ("user", "sensitive-input"),\n+)}'),
+        ("api.py", 'token = re.compile(\n+    "sensitive-input"\n+)'),
+        ("api.py", 'secret = load("ignored") # password = (\n+    "sensitive-input"\n+)'),
+        ("api.py", 'key = get(token=\n+   "sensitive-input"\n+)'),
+        ("api.py", 'token = """\n+sensitive-input\n+"""'),
+        ("api.py", 'headers = {"token": "prefix"\n+           "sensitive-input"}'),
+        ("api.tsx", 'credential: [\n+    "sensitive-input",\n+],'),
+        ("api.tsx", 'by_kind: { credential: \n+    "sensitive-input" },'),
+        ("api.tsx", 'csrf = read.value(\n+    "sensitive-input"\n+);'),
+        ("api.yml", "credentials: first\n+   sensitive-input"),
+    ],
+)
+def test_continuations_never_expose_fragments_or_suggest_complete_coverage(name, code):
+    raw = patch(name, f"+{code}\n+keep()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_git_truncated_function_context_is_distinct_from_source_code():
+    signature = "def serve(token: str, credentials: Auth, location=None) ->"
+    raw = patch("api.py", "+keep()").replace("@@\n", f"@@ {signature}\n")
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+    for bad in (patch("api.py", f"+{signature}"), raw.replace("None", '"sensitive-input"')):
+        with pytest.raises(ValueError):
+            prepare_review(bad, allow_partial=False)
+        assert "sensitive-input" not in str(prepare_review(bad + VISIBLE, allow_partial=True))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        '-    token = "prefix"\n+    placeholder = 1\n     # more below\n     r"sensitive-input"',
+        '     token = "prefix"\n-    other()\n+\n+    f"sensitive-input"',
+        '+    token = "prefix"\n-    unrelated()\n+    + "sensitive-input"',
+    ],
+)
+def test_implicit_python_continuation_is_checked_on_each_side(change):
+    raw = patch("api.py", change + "\n+keep()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize("key", ["Authorization", "X-Api-Key", "Cookie", "access_token"])
+def test_subscript_writes_are_screened_in_source_and_reports(key):
+    value = f'headers["{key}"] = "{SECRET}"'
+    assert SECRET not in redact_text(value)
+    assert SECRET not in safe_report_text(value, 500)
+    assert SECRET not in str(prepare_review(patch("net.ts", f"+{value};\n+send()"), allow_partial=True))
+
+
+def test_generic_types_and_control_flow_never_bypass_independent_provider_detection():
+    code = "function canAccess(token: Record<string, " + "ghp_" + SECRET + ">): Promise<Auth | null> {"
+    result = prepare_review(patch("helpers.ts", f"+{code}\n+    keep()") + VISIBLE, allow_partial=True)
+    assert result.flagged_files == 1 and SECRET not in str(result)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
         ("auth.ts", 'function verify(token: string = "sensitive-input") {'),
         ("auth.ts", 'export interface Auth { token: "sensitive-input"; }'),
         ("auth.ts", "token: string; // sensitive-input"),

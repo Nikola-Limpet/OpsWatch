@@ -52,7 +52,7 @@ _QUERY_KEY = re.compile(r"key|code|sig|session(?:[_-]?id)?|auth[_-]?code|code[_-
 _USERINFO = re.compile(r"""(://)[^/?#\s"'<>]+@""")
 _FIELD = re.compile(
     r"""[?&#](?P<param>[^?&#=\s"'<>]+)=|"""
-    r"""(?P<quote>["'])(?P<quoted>[^"'\\\r\n]+)(?P=quote)\s*[:=]\s*|"""
+    r"""(?P<quote>["'])(?P<quoted>[^"'\\\r\n]+)(?P=quote)(?:[ \t]*\])?\s*[:=]\s*|"""
     r"(?<![\w.-])(?P<bare>[\w.-]+)[ \t]*[:=][ \t]*"
 )
 _QUERY_VALUE = re.compile(r"""(["'])[^&#"'\r\n]*\1(?=[&#\s]|$)|[^&#\s"'<>]+""")

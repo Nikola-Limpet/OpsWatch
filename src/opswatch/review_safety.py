@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import mmap
 import re
+import warnings
 from heapq import merge
 from io import StringIO
 from pathlib import Path
@@ -35,7 +37,7 @@ def credential_lines(path: Path):
                 yield line
 
 
-_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?\??[ \t]*[=:][ \t]*""")
+_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)(?:["'](?:[ \t]*\])?)?\??[ \t]*[=:][ \t]*""")
 # Only a self-contained, single-line value may be hidden one line at a time.
 _SCALAR = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*'|[\w./+~-]+)[,;]?[ \t]*""")
 _PATH = re.compile(
@@ -138,19 +140,26 @@ _IDENT = r"[A-Za-z_]\w*"
 _PY_NAME = r"(?:str|bytes|int|bool|float|list|dict|tuple|(?:[a-z_]\w*\.)*[A-Z]\w*)"
 _PY_TYPE = rf"{_PY_NAME}(?:\[{_PY_NAME}(?: *, *{_PY_NAME})*\])?"
 _TYPE = rf"{_PY_TYPE}(?: *\| *{_PY_TYPE})*"
-_PARAM = rf"{_IDENT}(?: *: *{_TYPE})?"
+_PARAM = rf"{_IDENT}(?: *: *{_TYPE})?(?: *= *None)?"
+_ATTR = rf"{_IDENT}(?:\.{_IDENT})*"
+_TEST = rf"(?:not +)?{_ATTR}"
 _REFERENCE = re.compile(
     rf"(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *\)(?: *-> *{_TYPE})? *:"
     rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?,?"
     rf"|(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *,"
     rf"|(?:if|elif) +{_IDENT} *[!=]= *{_IDENT} *:"
+    rf"|(?:if|elif) +{_TEST}(?: +(?:and|or) +{_TEST})+ *:"
+    rf"""|(?:if|elif) +{_IDENT}\[(?:'kind'|"kind")\] *[!=]= *(?:'credentials?'|"credentials?") *:"""
+    rf"|{_IDENT} *= *{_ATTR} +if +{_TEST} +else +{_ATTR}"
     rf"""|{_IDENT} *= *{_IDENT}\.headers\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)"""
     rf"""|cookie *= *f(['"])sid=\{{{_IDENT}\}}\2"""
 )
 
 
 _JS_NAME = r"(?:string|number|boolean|unknown|void|null|undefined|[A-Z]\w*)"
-_JS_TYPE = rf"{_JS_NAME}(?:<{_JS_NAME}>)?(?:\[\])?(?: *\| *{_JS_NAME})*"
+_JS_UNION = rf"{_JS_NAME}(?: *\| *{_JS_NAME}){{0,7}}"
+_JS_ATOM = rf"{_JS_NAME}(?:< *{_JS_UNION}(?: *, *{_JS_UNION}){{0,3}} *>)?(?:\[\])?"
+_JS_TYPE = rf"{_JS_ATOM}(?: *\| *{_JS_ATOM}){{0,7}}"
 _JS_FIELD = rf"{_IDENT}\?? *: *{_JS_TYPE}"
 _JS_PARAMS = rf"{_JS_FIELD}(?: *, *{_JS_FIELD})*"
 _JS_REFERENCE = re.compile(
@@ -166,11 +175,15 @@ _JS_REFERENCE = re.compile(
 
 
 def _code_reference(line, pattern, redact_diff):
-    # Exact shapes only. Never exempt a freely chosen literal, comment, default argument,
+    # Exact shapes only. Never exempt a freely chosen literal, comment, non-null default,
     # expression continuation or anything matched by a separate credential detector.
     code = line[1:].strip() if line.startswith(("+", "-", " ")) else line.partition("@@ ")[2]
     if line.startswith("@@"):
         code = code.partition("@@ ")[2].strip()
+        # Git truncates optional function context. An arrow directly after a complete
+        # signature contributes no value and is never accepted on an actual source line.
+        if pattern is _REFERENCE and code.endswith("->"):
+            code = code[:-2].rstrip() + ":"
     return len(code) <= 512 and pattern.fullmatch(code) and redact_diff(line, fields=False) == line
 
 
@@ -260,6 +273,57 @@ def _ambiguous_value(content, yaml_file):
     return False
 
 
+_JS_LITERAL = r"""(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|\d{1,9})"""
+_JS_COUNT = rf"{_IDENT} *: *\d{{1,9}}"
+_JS_CLOSED = re.compile(
+    rf"{_IDENT} *: *(?:\[ *{_JS_LITERAL}(?: *, *{_JS_LITERAL})* *\]"
+    rf"|\{{ *{_JS_COUNT}(?: *, *{_JS_COUNT})* *\}}) *,?"
+    rf"|(?:(?:const|let) +)?{_IDENT} *= *{_IDENT}\.{_IDENT}\( *{_JS_LITERAL} *\) *;"
+    rf"|const +{_IDENT} *= *\d{{1,5}}(?: *\* *\d{{1,5}}){{1,5}};"
+)
+_NEXT_LITERAL = re.compile(r"""(?:[rubft]{0,2}['"]|\+)""", re.I)
+
+
+def _closed_source_line(content, *, python, js):
+    """Is it safe to hide the whole line instead of the file? Never reveal a value here."""
+    if len(content) > 512 or not (python or js):
+        return False
+    code = content[1:].strip()
+    if js:
+        return bool(_JS_CLOSED.fullmatch(code))
+    # Only structurally complete statements or delimited list, dict or call entries.
+    # No open-ended string, implicit literal concatenation, comment or line continuation.
+    if any(x in code for x in ('"""', "'''", "\r")):
+        return False
+    if not code.startswith("assert ") and not code.endswith((")", "]", "}", ",", "'", '"')):
+        return False
+    if code.startswith("else {"):
+        code = code[5:]
+    if code.endswith(",") and code.startswith(("'", '"')):
+        code = "{" + code + "}"
+    with warnings.catch_warnings():
+        # Parser diagnostics may quote the source. Do not print any portion of the line.
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError, RecursionError, OverflowError):
+            return False
+    if len(tree.body) != 1:
+        return False
+    statement = tree.body[0]
+    if statement.end_col_offset != len(code.encode()):
+        return False  # e.g. a trailing comment with a second assignment
+    if isinstance(statement, ast.Assert):
+        return True
+    if code.endswith(("'", '"')):
+        # A plain key= or bare string inside a container could silently concatenate
+        # a following literal. An attribute assignment must be a standalone statement.
+        return isinstance(statement, ast.Assign) and isinstance(
+            statement.targets[0], (ast.Attribute, ast.Subscript)
+        )
+    return isinstance(statement, (ast.Assign, ast.Expr, ast.Return))
+
+
 _ENV_CONTEXT = re.compile(
     r" [ \t]*const[ \t]+[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*process\.env\.[A-Z_][A-Z0-9_]*"
     r"""(?:[ \t]*(?:\|\||\?\?)[ \t]*(?:""|''))?;[ \t]*\n?"""
@@ -294,22 +358,44 @@ def _safe_file(block, redact_diff):
     python_file = all(path.endswith((".py", ".pyi")) for path in paths)
     reference = _REFERENCE if python_file else _JS_REFERENCE if js_file else None
     hidden = 0
+    pending_literal = set()
+    previous_reference = False
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
+        if previous_reference and line.startswith(("+", "-")) and clean == '"[redacted]"' + line[1:]:
+            # The generic quoted-field detector consumed only Git's marker after a
+            # verified comparison ending in a colon. Screen the following line again.
+            clean = redact_diff(line)
+        previous_reference = False
         if js_file and _env_context(line, clean, redact_diff):
             lines.write(line)
             continue
         content = line.removesuffix("\n")
         change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
+        if pending_literal and change:
+            # Python concatenates adjacent literals across comments and blank lines.
+            # Follow both sides independently, including unchanged context after an edit.
+            sides = "+-" if content[0] == " " else content[0]
+            next_code = content[1:].lstrip()
+            if next_code and not next_code.startswith("#"):
+                if pending_literal.intersection(sides) and _NEXT_LITERAL.match(next_code):
+                    return "", 0
+                pending_literal.difference_update(sides)
         if change and content.startswith("+"):
             added = True
-        if (line != clean or _sensitive(content)) and not (
-            reference and _code_reference(line, reference, redact_diff)
-        ):
-            if not change or _ambiguous_value(content, yaml_file):
+        sensitive = line != clean or _sensitive(content)
+        if sensitive and reference:
+            previous_reference = bool(_code_reference(line, reference, redact_diff))
+        if sensitive and not previous_reference:
+            if not change or (
+                _ambiguous_value(content, yaml_file)
+                and not _closed_source_line(content, python=python_file, js=js_file)
+            ):
                 return "", 0
             lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
             hidden += 1
+            if python_file and content.rstrip().endswith(("'", '"')):
+                pending_literal.update("+-" if content[0] == " " else content[0])
         else:
             lines.write(line)
             if change and content[1:].strip():

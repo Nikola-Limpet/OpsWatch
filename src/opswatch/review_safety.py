@@ -291,6 +291,10 @@ def _closed_source_line(content, *, python, js):
     code = content[1:].strip()
     if js:
         return bool(_JS_CLOSED.fullmatch(code))
+    return _closed_python_statement(code)
+
+
+def _closed_python_statement(code):
     # Only structurally complete statements or delimited list, dict or call entries.
     # No open-ended string, implicit literal concatenation, comment or line continuation.
     if any(x in code for x in ('"""', "'''", "\r")):
@@ -343,73 +347,106 @@ def _env_context(line, clean, pattern, redact_diff):
     )
 
 
+class _FileScreen:
+    """Keep reference and continuation state scoped to one already-redacted diff."""
+
+    def __init__(self, header, paths, redact_diff):
+        self.redact_diff = redact_diff
+        self.yaml = bool(_YAML.search(header))
+        self.python = all(path.endswith((".py", ".pyi")) for path in paths)
+        self.js = all(
+            path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
+        )
+        self.context = self.reference = None
+        if self.python:
+            self.context, self.reference = _PY_ENV_CONTEXT, _REFERENCE
+        elif self.js:
+            self.context, self.reference = _JS_ENV_CONTEXT, _JS_REFERENCE
+        self.hidden = 0
+        self.pending_literal = set()
+        self.previous_reference = False
+        self.added = False
+        self.visible = set()
+
+    def _continues_literal(self, content):
+        # Python concatenates adjacent literals across comments and blank lines.
+        # Follow both sides independently, including unchanged context after an edit.
+        next_code = content[1:].lstrip()
+        if not next_code or next_code.startswith("#"):
+            return False
+        sides = "+-" if content[0] == " " else content[0]
+        if self.pending_literal.intersection(sides) and _NEXT_LITERAL.match(next_code):
+            return True
+        self.pending_literal.difference_update(sides)
+        return False
+
+    def _mask(self, line, content):
+        if _ambiguous_value(content, self.yaml) and not _closed_source_line(
+            content, python=self.python, js=self.js
+        ):
+            return None
+        self.hidden += 1
+        if self.python and content.rstrip().endswith(("'", '"')):
+            self.pending_literal.update("+-" if content[0] == " " else content[0])
+        return content[0] + _OMITTED + ("\n" if line.endswith("\n") else "")
+
+    def _sensitive_value(self, line, clean, content):
+        if line == clean and not _sensitive(content):
+            return False
+        if self.reference and _code_reference(line, self.reference, self.redact_diff):
+            self.previous_reference = True
+            return False
+        return True
+
+    def screen(self, line: str, clean: str) -> str | None:
+        """Return a safe line or None when the entire file must be withheld."""
+        if self.previous_reference and line.startswith(("+", "-")) and clean == '"[redacted]"' + line[1:]:
+            # The generic quoted-field detector consumed only Git's marker after a
+            # verified comparison ending in a colon. Screen the following line again.
+            clean = self.redact_diff(line)
+        self.previous_reference = False
+        if self.context and _env_context(line, clean, self.context, self.redact_diff):
+            return line
+        content = line.removesuffix("\n")
+        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
+        if self.pending_literal and change and self._continues_literal(content):
+            return None
+        if change and content.startswith("+"):
+            self.added = True
+        if self._sensitive_value(line, clean, content):
+            return self._mask(line, content) if change else None
+        if change and content[1:].strip():
+            self.visible.add(content[0])
+        return line
+
+    def reviewable(self, block):
+        # Do not misrepresent a hidden replacement as a deletion.
+        required = "+" if self.added else "-"
+        if self.hidden and required not in self.visible:
+            return False
+        return self.added or "-" in self.visible or bool(_METADATA_CHANGE.search(block))
+
+
 def _safe_file(block, redact_diff):
     if _unsafe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
     # name and value or the ends of a private key in separate reviewer prompts.
-    paths = _HEADER.fullmatch(block.partition("\n")[0]).groups()
+    header = block.partition("\n")[0]
+    paths = _HEADER.fullmatch(header).groups()
     masked = redact_diff(block, test_fixture=all(_test_path(path) for path in paths))
     if block.count("\n") != masked.count("\n"):
         return "", 0
+    screen = _FileScreen(header, paths, redact_diff)
     lines = StringIO()
-    yaml_file = _YAML.search(block.partition("\n")[0])
-    python_file = all(path.endswith((".py", ".pyi")) for path in paths)
-    js_file = all(
-        path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
-    )
-    context = _PY_ENV_CONTEXT if python_file else _JS_ENV_CONTEXT if js_file else None
-    reference = _REFERENCE if python_file else _JS_REFERENCE if js_file else None
-    hidden = 0
-    pending_literal = set()
-    previous_reference = False
-    added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
-        if previous_reference and line.startswith(("+", "-")) and clean == '"[redacted]"' + line[1:]:
-            # The generic quoted-field detector consumed only Git's marker after a
-            # verified comparison ending in a colon. Screen the following line again.
-            clean = redact_diff(line)
-        previous_reference = False
-        if context and _env_context(line, clean, context, redact_diff):
-            lines.write(line)
-            continue
-        content = line.removesuffix("\n")
-        change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
-        if pending_literal and change:
-            # Python concatenates adjacent literals across comments and blank lines.
-            # Follow both sides independently, including unchanged context after an edit.
-            sides = "+-" if content[0] == " " else content[0]
-            next_code = content[1:].lstrip()
-            if next_code and not next_code.startswith("#"):
-                if pending_literal.intersection(sides) and _NEXT_LITERAL.match(next_code):
-                    return "", 0
-                pending_literal.difference_update(sides)
-        if change and content.startswith("+"):
-            added = True
-        sensitive = line != clean or _sensitive(content)
-        if sensitive and reference:
-            previous_reference = bool(_code_reference(line, reference, redact_diff))
-        if sensitive and not previous_reference:
-            if not change or (
-                _ambiguous_value(content, yaml_file)
-                and not _closed_source_line(content, python=python_file, js=js_file)
-            ):
-                return "", 0
-            lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
-            hidden += 1
-            if python_file and content.rstrip().endswith(("'", '"')):
-                pending_literal.update("+-" if content[0] == " " else content[0])
-        else:
-            lines.write(line)
-            if change and content[1:].strip():
-                visible_addition |= content[0] == "+"
-                visible_deletion |= content[0] == "-"
-    # Do not misrepresent a hidden replacement as a deletion.
-    if hidden and not (visible_addition if added else visible_deletion):
+        safe = screen.screen(line, clean)
+        if safe is None:
+            return "", 0
+        lines.write(safe)
+    if not screen.reviewable(block):
         return "", 0
-    if not added and not visible_deletion and not _METADATA_CHANGE.search(block):
-        return "", 0
-    return lines.getvalue(), hidden
+    return lines.getvalue(), screen.hidden
 
 
 def _credential_indicator(line):

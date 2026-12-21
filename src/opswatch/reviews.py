@@ -768,6 +768,15 @@ class PullRequests:
             desktop_viewer = viewer
         return runner, desktop_viewer
 
+    async def _record_progress(self, identity, counts):
+        active = await write_row(
+            self.db,
+            "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
+            (json.dumps(counts), time.time(), identity),
+        )
+        if not active:
+            raise ValueError("This review request is no longer active.")
+
     async def execute(self, job):
         args = [str(job["number"]), "--repo", job["github"]]
         env = _github_environment(repair_environment())
@@ -793,13 +802,7 @@ class PullRequests:
                 started = True
 
             async def progress(counts, *, check_revision=False):
-                active = await write_row(
-                    self.db,
-                    "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
-                    (json.dumps(counts), time.time(), identity),
-                )
-                if not active:
-                    raise ValueError("This review request is no longer active.")
+                await self._record_progress(identity, counts)
                 if check_revision and await self._revision(job, args, env, desktop_viewer) != revision:
                     raise ValueError("PR changed between review batches. Request a new review.")
 

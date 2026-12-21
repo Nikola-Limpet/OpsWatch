@@ -258,7 +258,7 @@ function Shell() {
           ) : null}
           {!studio && data && health ? (
             <>
-              {path !== '/reviews' ? (
+              {path !== '/reviews' && path !== '/queries' ? (
                 <HealthStrip
                   data={data}
                   health={health}

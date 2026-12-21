@@ -214,3 +214,19 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         items, _ = await db.service.collector.collect(db.config.targets[0])
         other.observe_query_poll(db.config.targets[0], items, db.config, db.now - 1)
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
+
+
+async def test_low_volume_is_visible_without_triggering_or_overwriting_an_alert(db):
+    await db.poll(calls=1, mean=1500)
+    assert db.query()["evidence"]["interval_calls"] == 5
+    assert db.incident()["occurrences"] == 1
+    await db.poll(calls=5, mean=20)
+    await db.poll(calls=5, mean=20)
+    assert db.incident()["status"] == "resolved"
+    await db.poll(calls=1, mean=1500)
+    (sample,) = snapshot(db.config)["queries"]
+    assert sample["healthy"] is None
+    assert sample["evidence"]["interval_calls"] == 1
+    assert sample["evidence"]["min_query_calls"] == 5
+    assert len(sample["history"]) >= 2
+    assert not db.store.incidents()

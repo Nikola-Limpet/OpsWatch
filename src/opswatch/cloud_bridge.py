@@ -163,6 +163,10 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
             return [compact(entry) for entry in item]
         return item[:2000] + "…" if isinstance(item, str) and len(item) > 2000 else item
 
+    # Retain recent trends before allowing optional history to displace whole queries.
+    for query in value.get("queries", []):
+        if "history" in query:
+            query["history"] = query["history"][-12:]
     value = compact(value)
     value["history_limited"] = True
     while len(encoded(value)) > REQUEST_LIMIT // 2:

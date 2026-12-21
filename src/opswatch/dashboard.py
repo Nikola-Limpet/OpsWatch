@@ -167,6 +167,7 @@ def _worker_status(heartbeat, now, timeout=REPAIR_TIMEOUT):
 def snapshot(config: Config) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
+    trends = {}
     checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
     worker_heartbeat = None
     state = {}
@@ -197,6 +198,17 @@ def snapshot(config: Config) -> dict:
             heartbeat = state.get("heartbeat")
             worker_heartbeat = state.get("repair_heartbeat")
             checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
+            # Older monitor databases have only the latest interval.
+            if targets and db.execute("SELECT 1 FROM sqlite_master WHERE name='query_history'").fetchone():
+                for point in db.execute(
+                    "SELECT target,key,bucket,round(total_ms/calls,2) AS mean FROM query_history "
+                    "WHERE bucket > ? ORDER BY bucket",
+                    (time.time() - 86400,),
+                ):
+                    if point["target"] in targets:
+                        trends.setdefault((point["target"], point["key"]), []).append(
+                            [point["bucket"], point["mean"]]
+                        )
             open_items = [
                 dict(r)
                 for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
@@ -348,7 +360,11 @@ def snapshot(config: Config) -> dict:
         services.append(service)
         for check in observations:
             if check["kind"] == "query performance":
-                queries.append({**check, "name": service["name"]})
+                query = {**check, "name": service["name"]}
+                history = trends.get((target.id, check["key"]))
+                if history:
+                    query["history"] = history
+                queries.append(query)
     order = {"critical": 0, "warning": 1, "unknown": 2, "stale": 3, "healthy": 4}
     services.sort(key=lambda s: (order[s["status"]], s["name"].lower()))
     summary = {

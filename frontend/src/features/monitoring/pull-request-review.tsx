@@ -29,7 +29,7 @@ import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
 import { awaitingSnapshot, RepositorySetup } from './review-setup';
-import { automaticReviewWarnings, workActive } from './work-status';
+import { automaticReviewWarnings, fixInProgress, workActive } from './work-status';
 
 type ReviewTarget = { repository: string; number: number };
 
@@ -533,6 +533,38 @@ function reviewBadge(
   return <Badge status={reviewTone(job)} label={labels[job.status]} />;
 }
 
+function ReviewBody({
+  job,
+  deliveryOnly,
+  settled,
+  history,
+}: {
+  readonly job: PullRequestReview;
+  readonly deliveryOnly: boolean;
+  readonly settled: boolean;
+  readonly history: boolean;
+}) {
+  const status = <ReviewFixStatus job={job} />;
+  if (deliveryOnly) return status;
+  const details = <ReviewDetails job={job} />;
+  if (!settled) return <>{details}{status}</>;
+
+  const live = fixInProgress(job);
+  return (
+    <>
+      {live && status}
+      <Disclosure
+        key={String(history)}
+        defaultOpen={history}
+        label={`Review history · ${labels[job.status]}`}
+      >
+        {details}
+        {!live && status}
+      </Disclosure>
+    </>
+  );
+}
+
 export function PullRequestReviewRow({
   job,
   current,
@@ -558,12 +590,6 @@ export function PullRequestReviewRow({
   const { pr, comment } = reviewLinks(job, github);
   const delivery = deliveryOnly ? job.comment_status : null;
   const actionable = current && !delivery && !workActive(job) && !settled;
-  const details = (
-    <>
-      {!delivery ? <ReviewDetails job={job} /> : null}
-      <ReviewFixStatus job={job} />
-    </>
-  );
   const pose = settled === 'merged' ? 'complete' : settled;
   return (
     <article className="agent-row">
@@ -582,17 +608,12 @@ export function PullRequestReviewRow({
         {reviewBadge(job, delivery, settled)}
       </div>
       <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
-      {settled && !delivery ? (
-        <Disclosure
-          key={String(history)}
-          defaultOpen={history}
-          label={`Review history · ${labels[job.status]}`}
-        >
-          {details}
-        </Disclosure>
-      ) : (
-        details
-      )}
+      <ReviewBody
+        job={job}
+        deliveryOnly={!!delivery}
+        settled={!!settled}
+        history={history}
+      />
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">

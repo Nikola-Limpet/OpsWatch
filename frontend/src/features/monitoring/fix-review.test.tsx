@@ -261,3 +261,22 @@ it('keeps a newer linked closure ahead of an older open observation', () => {
   expect(screen.getByText('PR closed')).toBeVisible();
   expect(button()).toBeNull();
 });
+
+it.each(['closed', 'merged'] as const)(
+  'keeps a live fix visible under Active when the PR is %s',
+  async (state) => {
+    mount({
+      ...review,
+      pr_state: state,
+      fix: { available: false, checks: 3, job: { ...fix, status: 'coding' } },
+    });
+    await choose(screen.getByLabelText('Filter agent reviews'), 'Active');
+    const history = screen.getByRole('button', { name: /Review history/ });
+    expect(history).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByText('The agent is fixing the findings.')).toBeVisible();
+    expect(button()).toBeNull();
+    await userEvent.click(history);
+    expect(screen.getByText('The agent is fixing the findings.')).toBeVisible();
+    expect(screen.getByText('Handle timeout.')).toBeVisible();
+  },
+);

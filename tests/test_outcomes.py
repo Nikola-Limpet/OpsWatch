@@ -320,6 +320,26 @@ async def authorize(client):
     client.headers.update({"X-OpsWatch-CSRF": token, "Origin": "http://localhost"})
 
 
+async def test_storage_errors_are_private_and_a_failed_rating_can_be_retried(config, client, monkeypatch):
+    def unavailable(*args):
+        raise sqlite3.OperationalError("private-fixture-path")
+
+    with closing(Store(config.data_dir)) as store:
+        seed(config, store)
+        await authorize(client)
+        first = (await local_reports(client))[0]["assessments"][0]
+        body = {"id": first["id"], "previous": None, "decision": "confirmed"}
+        with monkeypatch.context() as failure:
+            failure.setattr("opswatch.dashboard.outcomes", unavailable)
+            failure.setattr("opswatch.dashboard.save_assessment", unavailable)
+            for response in (await client.get("/api/outcomes"), await client.post(RATE, json=body)):
+                assert response.status_code == 503
+                assert "private-fixture-path" not in response.text
+        assert outcomes(config)["current"]["ratings"]["rated"] == 0
+        assert (await client.post(RATE, json=body)).status_code == 200
+        assert outcomes(config)["current"]["ratings"]["confirmed"] == 1
+
+
 async def test_local_ratings_hide_from_relay_and_protect_verdict(config, client):
     with closing(Store(config.data_dir)) as store:
         seed(config, store)

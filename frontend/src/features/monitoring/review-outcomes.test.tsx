@@ -197,8 +197,8 @@ it('resyncs a conflicting rating without replaying it or claiming a save', async
   ]);
 });
 
-it('loads only on demand, compares periods and keeps missing measurements visible', async () => {
-  const period = {
+function unmeasuredPeriod() {
+  return {
     reviews: {
       total: 7,
       finished: 5,
@@ -225,6 +225,43 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
     fixes: { total: 2, pushed: 1 },
     scans: { complete: 2, partial: 1, stopped: 0 },
   };
+}
+
+it('retries an unavailable comparison without changing its period', async () => {
+  const period = unmeasuredPeriod();
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ current: period, previous: period }))
+    .mockResolvedValueOnce(Response.json({ error: 'Unavailable' }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ current: period, previous: period }));
+  vi.stubGlobal('fetch', fetcher);
+  const user = show();
+  await user.click(
+    screen.getByRole('button', { name: 'Compare local outcomes' }),
+  );
+  expect(await screen.findByText('Previous 7 days')).toBeVisible();
+  await choose(
+    screen.getByRole('combobox', { name: 'Comparison period' }),
+    '30 days',
+    user,
+  );
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Could not refresh outcomes.',
+  );
+  expect(screen.queryByRole('table')).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('Previous 30 days')).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    '/api/outcomes?days=7',
+    '/api/outcomes?days=30',
+    '/api/outcomes?days=30',
+  ]);
+});
+
+it('loads only on demand, compares periods and keeps missing measurements visible', async () => {
+  const period = unmeasuredPeriod();
   const fetcher = vi.fn(async () =>
     Response.json({
       current: {

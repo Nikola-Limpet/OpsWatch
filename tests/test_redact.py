@@ -208,3 +208,15 @@ def test_custom_config_names_and_individual_probe_headers_are_redacted(tmp_path,
     assert redact_text(f"failure example-header-value at {url}") == "failure [redacted] at [redacted]"
     monkeypatch.setenv(name, '{"X-Probe": "other-test-value"}')
     assert redact_text("other-test-value") == "[redacted]"
+
+
+@pytest.mark.parametrize("invalid", ['{"missing-brace": 1', '["demo-header-entry"]'])
+def test_invalid_header_configuration_remains_private_and_does_not_disable_other_masks(monkeypatch, invalid):
+    from opswatch import redact
+
+    monkeypatch.setattr(redact, "_HEADER_NAMES", {"PROBE_ONE", "PROBE_TWO"})
+    monkeypatch.setenv("PROBE_ONE", invalid)
+    monkeypatch.setenv("PROBE_TWO", '{"X-Probe": "other-probe-entry"}')
+    assert redact_text(f"configuration {invalid} and other-probe-entry") == (
+        "configuration [redacted] and [redacted]"
+    )

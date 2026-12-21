@@ -180,6 +180,23 @@ def test_asset_headers_are_checked_without_rendering(tmp_path, name, prefix):
 
 
 @pytest.mark.parametrize(
+    "name,header,rule",
+    [
+        ("shape.png", b"\x89PNG\r\n\x1a\n" + bytes(25), "ASSET-HEADER"),
+        ("icon.webp", b"RIFF" + bytes(4) + b"WAVE" + bytes(8), "ASSET-HEADER"),
+        ("icon.webp", b"RIFF" + bytes(4) + b"WEBPVP7 " + bytes(4), "ASSET-HEADER"),
+        ("text.woff", b"wOFF" + bytes(40), "ASSET-SIZE"),
+        ("text.woff2", b"wOF2" + bytes(44), "ASSET-SIZE"),
+    ],
+)
+def test_format_prefix_alone_does_not_validate_media(name, header, rule):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, header)
+    assert tree.assets.checked == 1
+    assert tree.assets.issues == [(name, rule)]
+
+
+@pytest.mark.parametrize(
     "name", ["/absolute", "../parent", ".GIT/config", "bad\\slash", "dir/./file", "a//b", "bad\tfile"]
 )
 def test_snapshot_rejects_ambiguous_names(name):

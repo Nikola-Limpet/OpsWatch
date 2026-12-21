@@ -222,6 +222,21 @@ describe('Monitoring workspace', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await waitFor(() => expect(toggle).toHaveFocus());
   });
+  it('waits for the sheet to release the background before restoring keyboard focus', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    const { user } = renderWorkspace('/projects');
+    const toggle = await screen.findByRole('button', { name: 'Open menu' });
+    await user.click(toggle);
+    const background = toggle.closest('[aria-hidden="true"]')!;
+    background.setAttribute('inert', '');
+    const focus = vi.spyOn(toggle, 'focus');
+    await user.keyboard('{Escape}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(focus).not.toHaveBeenCalled();
+    background.removeAttribute('inert');
+    await waitFor(() => expect(toggle).toHaveFocus());
+    expect(focus).toHaveBeenCalledTimes(1);
+  });
   it('keeps collection gaps separate from recorded health and reports stale workers explicitly', async () => {
     const data = snapshotFixture();
     data.repair_worker = {

@@ -294,6 +294,7 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
         ("https://id.invalid/sso/login?state=private", "relay_login_redirect"),
         ("/login?next=private", "relay_login_redirect"),
         ("https://id.invalid/page?next=/login", "relay_unverified"),
+        ("http://id.invalid/login", "relay_unverified"),
         ("https://[invalid", "relay_unverified"),
         ("https://vercel.com/sso-api?url=https://other.invalid/&nonce=private", "relay_login_redirect"),
         ("https://vercel.com.invalid/sso-api?url=https://example.invalid/&nonce=x", "relay_login_redirect"),

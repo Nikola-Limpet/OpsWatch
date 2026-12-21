@@ -652,6 +652,30 @@ async def test_reactivated_account_cannot_start_withdrawn_manual_request(account
     assert row["started"] is None
 
 
+async def test_withdrawal_between_batches_cannot_record_late_progress_or_a_verdict(account, reviewer):
+    jobs, _, _ = account
+    repo = next(row for row in public(jobs)["review_repositories"] if row["github"] == FIRST)
+    jobs.enqueue(repo["id"], 10)
+
+    async def interrupt(*args, before_start, on_progress, **kwargs):
+        before_start()
+        await on_progress({"batches": 2, "completed": 0})
+        jobs.configure_automatic("off")
+        await enable_account(jobs, "owner", True)
+        await on_progress({"batches": 2, "completed": 1}, check_revision=True)
+        pytest.fail("a withdrawn worker continued into the next batch")
+
+    reviewer.side_effect = interrupt
+    await jobs.execute(jobs.claim())
+    reviewer.assert_awaited_once()
+    row = jobs.db.execute("SELECT * FROM pr_reviews").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["started"] is not None
+    assert json.loads(row["review_progress"]) == {"batches": 2, "completed": 0}
+    assert json.loads(row["reviews"]) == []
+    assert row["comment_status"] != "pending"
+
+
 async def test_delivery_never_revives_an_older_verdict_after_snapshot_truncation(account):
     jobs, _, _ = account
     with jobs.db:

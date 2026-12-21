@@ -696,6 +696,29 @@ async def test_sso_followup_obeys_deadline_and_worker_cancellation(workspace, mo
     assert worker.access_checked is None
 
 
+async def test_access_expiry_during_snapshot_construction_blocks_the_upload(workspace, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    _, config, store = workspace
+    now = 1000
+    worker = bridge(config, store, None)
+    worker.clock = lambda: now
+    worker.anonymous_transport = httpx.MockTransport(lambda _: httpx.Response(403 if now == 1000 else 200))
+
+    def build_snapshot(*args, **kwargs):
+        nonlocal now
+        now += 61
+        return {"value": "private-fixture"}
+
+    monkeypatch.setattr("opswatch.cloud_bridge.relay_snapshot", build_snapshot)
+    exchange = AsyncMock()
+    monkeypatch.setattr(worker, "exchange", exchange)
+    assert not await worker.sync_once()
+    exchange.assert_not_awaited()
+    assert store.get("cloud_bridge_last_error") == {"at": 1061, "code": "relay_access"}
+    assert store.get("cloud_bridge_exposure") is True
+
+
 async def test_access_must_still_be_protected_when_command_arrives(workspace):
     path, config, store = workspace
     now = 1000

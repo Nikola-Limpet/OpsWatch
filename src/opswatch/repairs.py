@@ -25,6 +25,9 @@ from .codex_runtime import check_codex_access, codex_environment, codex_model
 from .config import Config
 from .connectors import epoch
 from .formatting import repair_markup, text_message
+from .nightly import coding_turn, thread_title, use_nightly
+from .nightly_links import ThreadLinks
+from .nightly_reviews import review_runner
 from .process import run
 from .redact import redact_text, sanitize
 from .repair_feedback import (
@@ -39,6 +42,7 @@ from .repair_feedback import (
     review_failure,
     safe_output,
     step_failure,
+    validate_report,
 )
 from .reviewers import review_patch, review_preferences, review_status, skill
 from .selection import refresh_selection
@@ -1251,7 +1255,8 @@ class RepairWorker:
         # Pin both correction passes to this selection, even if /model changes mid-job.
         job["model"] = codex_model(self.config, self.store)
         codex_env = codex_environment(self.config)
-        await check_codex_access(codex_env)
+        if not use_nightly():
+            await check_codex_access(codex_env)
         if not self.jobs.checkpoint(job):
             return
         root = Path(self.config.data_dir) / "repairs" / job["id"]
@@ -1384,7 +1389,11 @@ class RepairWorker:
                     "checks_passed": len(repo.checks),
                     "preferences": preferences,
                 },
-                runner=run,
+                runner=review_runner(
+                    run,
+                    f"{thread_title(job, repo.github)} · Round {review_round}",
+                    ThreadLinks(self.store, job["id"], review_round),
+                ),
                 round_number=review_round,
             )
             if not self.jobs.checkpoint(job):
@@ -1500,14 +1509,7 @@ class RepairWorker:
         self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=base)
         return base
 
-    async def _generate_patch(self, job, repo, tree, task_env, preferences, reviews, failure) -> bool:
-        root = tree.parent
-        task_skill, task_context, requested = self._assignment(job)
-        # Once a review of this patch exists, its findings replace the original request.
-        findings = actionable_findings(reviews) if reviews else requested
-        report = root / ("correction.json" if reviews or failure else "report.json")
-        schema = root / "schema.json"
-        schema.write_text(json.dumps(report_schema(findings)))
+    def _coding_feedback(self, job, reviews, failure, findings):
         feedback, instructions = {}, ""
         if reviews or failure:
             instructions = (
@@ -1535,6 +1537,17 @@ class RepairWorker:
                 "An earlier attempt at this incident did not merge. Its patch is NOT in this worktree. "
                 "Use its recorded outcome as unverified leads, and avoid repeating the same failure.\n"
             )
+        return feedback, instructions
+
+    async def _generate_patch(self, job, repo, tree, task_env, preferences, reviews, failure) -> bool:
+        root = tree.parent
+        task_skill, task_context, requested = self._assignment(job)
+        # Once a review of this patch exists, its findings replace the original request.
+        findings = actionable_findings(reviews) if reviews else requested
+        report = root / ("correction.json" if reviews or failure else "report.json")
+        schema = root / "schema.json"
+        schema.write_text(json.dumps(report_schema(findings)))
+        feedback, instructions = self._coding_feedback(job, reviews, failure, findings)
         prompt = (
             skill(task_skill) + "\nRead applicable AGENTS.md. The controller has already run setup. "
             "Use the local worktree and history. Shell commands have no network access. "
@@ -1562,44 +1575,63 @@ class RepairWorker:
             failed_check=failure.check if failure else None,
         )
         model = job["model"]
-        await run(
-            [
-                "codex",
-                "exec",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--ephemeral",
-                "--no-subagents",
-                "--sandbox",
-                "workspace-write",
-                "-c",
-                'approval_policy="never"',
-                "-c",
-                "sandbox_workspace_write.network_access=false",
-                "-c",
-                'shell_environment_policy.inherit="core"',
-                "-c",
-                'shell_environment_policy.filters={CODEX_API_KEY="exclude", CODEX_HOME="exclude"}',
-                "-c",
-                "shell_environment_policy.ignore_default_excludes=false",
-                "--model",
-                model,
-                "-c",
-                f'model_reasoning_effort="{self.config.agent.reasoning}"',
-                "--output-schema",
-                str(schema),
-                "--output-last-message",
-                str(report),
-                "-",
-            ],
-            env=task_env,
-            timeout=self.config.repair.timeout_seconds,
-            cwd=str(tree),
-            stdin=prompt,
-        )
+        nightly = use_nightly()
+        if nightly:
+            output = await coding_turn(
+                links=ThreadLinks(self.store, job["id"]),
+                job=job,
+                github=repo.github,
+                tree=tree,
+                schema=schema,
+                prompt=prompt.replace(
+                    "Shell commands have no network access.",
+                    "Work locally in this project only. Do not use the network, commit, push or delegate.",
+                    1,
+                ),
+                model=model,
+                config=self.config,
+                env=repair_environment(),
+            )
+            self.jobs.update(job["id"], "coding", t3_thread_id=job["t3_thread_id"])
+        else:
+            await run(
+                [
+                    "codex",
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--ephemeral",
+                    "--no-subagents",
+                    "--sandbox",
+                    "workspace-write",
+                    "-c",
+                    'approval_policy="never"',
+                    "-c",
+                    "sandbox_workspace_write.network_access=false",
+                    "-c",
+                    'shell_environment_policy.inherit="core"',
+                    "-c",
+                    'shell_environment_policy.filters={CODEX_API_KEY="exclude", CODEX_HOME="exclude"}',
+                    "-c",
+                    "shell_environment_policy.ignore_default_excludes=false",
+                    "--model",
+                    model,
+                    "-c",
+                    f'model_reasoning_effort="{self.config.agent.reasoning}"',
+                    "--output-schema",
+                    str(schema),
+                    "--output-last-message",
+                    str(report),
+                    "-",
+                ],
+                env=task_env,
+                timeout=self.config.repair.timeout_seconds,
+                cwd=str(tree),
+                stdin=prompt,
+            )
         if not self.jobs.checkpoint(job):
             return False
-        result = read_report(report)
+        result = validate_report(output) if nightly else read_report(report)
         notes = correction_notes(findings, result)
         # Reserve room for the accounting. A long summary must not push it out.
         summary = safe_output(result["summary"], max(400, 1990 - len(notes)))

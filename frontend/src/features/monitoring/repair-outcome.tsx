@@ -3,6 +3,7 @@ import { Hint } from '@/components/hint';
 import { Badge, External, safeURL } from '../../components';
 import type { Incident, PullRequestReview, Repair } from '../../types';
 import { RevisionValue, verificationTone } from './incident-timeline';
+import { NightlyThreadLinks } from './nightly-threads';
 import { repairNextStep } from './repair-next-step';
 import { ReviewFindings } from './review-findings';
 
@@ -97,6 +98,7 @@ export function RepairOutcome({
   const nextStep = current ? repairNextStep(job, canRetry) : null;
   return (
     <>
+      <NightlyThreadLinks job={job} />
       {job.superseded_by ? (
         <p className="agent-summary">Covered by {job.superseded_by}.</p>
       ) : null}

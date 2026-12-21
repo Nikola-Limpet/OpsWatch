@@ -1,4 +1,4 @@
-"""Local safety review. Never start a provider or open the monitor database."""
+"""Offline safety review with an explicit, credential-free relay access check."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 
 from .codex_runtime import codex_model
-from .config import Config, Target, load_config
+from .config import Config, Target, load_config, relay_origin
 
 
 def _loopback(host: str | None) -> bool:
@@ -107,7 +108,39 @@ def _target_findings(config: Config, targets: list[Target], live: bool):
             yield _finding("block_token_missing", "Set the firewall webhook token or use dry run.", target.id)
 
 
-def safety_report(config: Config) -> dict:
+def _relay_checks():
+    try:
+        origin = relay_origin(os.environ.get("OPSWATCH_RELAY_URL", ""))
+    except ValueError:
+        yield _finding("relay_origin", "Configure the private dashboard origin in OPSWATCH_RELAY_URL.")
+        return
+    for label, path in (("dashboard", "/"), ("snapshot", "/api/snapshot")):
+        # Never use bridge headers, prior cookies, environment proxies, or redirect destinations.
+        # The status is sufficient. Do not load or log dashboard data or browser tokens.
+        try:
+            with httpx.stream(
+                "GET", origin + path, follow_redirects=False, trust_env=False, timeout=5
+            ) as response:
+                status = response.status_code
+        except (httpx.HTTPError, httpx.InvalidURL):
+            status = None
+        if status in {401, 403}:
+            continue
+        if status and 200 <= status < 300:
+            yield _finding(
+                "relay_access",
+                "An anonymous request succeeded. Verify access protection on all dashboard deployments.",
+                label,
+            )
+        else:
+            yield _finding(
+                "relay_unverified",
+                "Could not confirm an anonymous access denial. Check deployment protection.",
+                label,
+            )
+
+
+def safety_report(config: Config, *, check_relay: bool = False) -> dict:
     controls = _controls(config)
     targets = [t for t in config.targets if t.enabled]
     findings = [
@@ -120,6 +153,10 @@ def safety_report(config: Config) -> dict:
             codex_model(config)
         except ValueError as error:
             findings.append(_finding("repair_model", str(error)))
+    if check_relay:
+        relay = list(_relay_checks())
+        controls["relay"] = "review" if relay else "anonymous_requests_denied"
+        findings.extend(relay)
     return {"status": "review" if findings else "ok", "controls": controls, "findings": findings}
 
 
@@ -133,9 +170,9 @@ def _safety_text(report: dict) -> str:
     return "\n".join(lines)
 
 
-def safety_command(path: str, as_json: bool) -> int:
+def safety_command(path: str, as_json: bool, *, check_relay: bool = False) -> int:
     try:
-        report = safety_report(load_config(path))
+        report = safety_report(load_config(path), check_relay=check_relay)
     except (OSError, ValueError, KeyError, yaml.YAMLError):
         message = "Could not inspect local settings. Check configuration and file access."
         print(json.dumps({"status": "unavailable", "error": message}) if as_json else message)

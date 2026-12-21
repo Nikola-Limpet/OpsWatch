@@ -16,14 +16,13 @@ import re
 import signal
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
 import yaml
 
 from .cloud_store import READ_RESULT_RETENTION, valid_review_command, valid_scan_command
-from .config import Config, load_config, secret
+from .config import Config, load_config, relay_origin, secret
 from .dashboard import public_repair, public_review_fix, snapshot
 from .favicons import Favicons
 from .redact import display_text
@@ -247,26 +246,7 @@ class CloudBridge:
         publish_icons: bool = True,
     ):
         self.config, self.store, self.client, self.clock = config, store, client, clock
-        relay = (url if url is not None else secret("OPSWATCH_RELAY_URL")).rstrip("/")
-        try:
-            parsed = urlsplit(relay)
-            valid = (
-                parsed.hostname
-                and not parsed.username
-                and not parsed.password
-                and not parsed.query
-                and not parsed.fragment
-                and parsed.path in {"", "/"}
-                and (
-                    parsed.scheme == "https"
-                    or (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"})
-                )
-            )
-            _ = parsed.port  # Reject malformed ports without including the URL in errors.
-        except ValueError:
-            valid = False
-        if not valid:
-            raise ValueError("Relay URL must be an HTTPS origin without credentials or query parameters")
+        relay = relay_origin(url if url is not None else secret("OPSWATCH_RELAY_URL"))
         self.url = relay + "/api/bridge/sync"
         bridge_token = token if token is not None else secret("OPSWATCH_RELAY_BRIDGE_TOKEN")
         self.headers = {

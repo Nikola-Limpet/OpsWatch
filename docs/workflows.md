@@ -41,6 +41,28 @@ have separate eligibility rules. A warning's first escalation to critical can tr
 diagnosis within the existing budget and cooldown. In Telegram's important mode, warnings
 that clear before the configured delay remain available in the dashboard.
 
+With `telegram.interactive_controls` enabled, both standalone polling and the Hermes
+gateway accept incident and repair buttons from the configured chat and allowlisted
+users. A duplicate callback cannot run the same action twice. Turn off controls for
+links and text commands only. To alert sooner in important mode, set
+`telegram.important_error_threshold` to the number of observed HTTP 5xx log errors
+or Sentry updates for the same incident. Zero keeps the normal warning delay.
+The reminder limit still applies. Failed repair messages retry independently after
+15 seconds with a doubling delay up to one hour. A new status skips its predecessor’s
+delay. A bot-wide rate limit pauses delivery for the requested interval.
+Only a delivered suggestion starts the automatic diagnosis cooldown. Failed provider
+calls still count against the hourly budget.
+
+### Slow query follow-up
+
+The dashboard keeps the latest measured interval and timestamp. PostgreSQL statistics
+cover up to 200 statements by cumulative execution time. A missing query or an interval
+below `min_query_calls` displays **No recent sample**. After 15 minutes of comparable
+polls and at least two consecutive observations, the incident can move to **Quiet**.
+Higher configured recovery counts also apply. A statistics reset, failed collection
+or long gap interrupts that window. Quiet leaves current speed unknown. A measured
+recovery requires enough consecutive qualifying intervals below or at the threshold.
+
 ## Review code on this machine
 
 The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
@@ -61,7 +83,9 @@ Inference sends the diff and relevant context to the Codex provider. Only enable
 you can share with it.
 
 The worker screens each complete file diff locally before dividing it into batches. It
-hides lines with detected secrets or email addresses. Git's `+` and `-` markers leave
+hides lines with detected secrets or email addresses. In test files, a small set of quoted
+fixtures such as `alice@example.invalid` can pass the address check. The other secret checks
+still apply. Git's `+` and `-` markers leave
 decorators such as `@pytest.mark.parametrize` visible. A sensitive argument still hides
 the entire line. The worker omits credential files, files with ambiguous multiline values,
 private keys, binary data or unreadable text. It also excludes cloud credential files such
@@ -204,18 +228,19 @@ line numbers and marking fragments of very long lines with UTF-8 byte offsets. E
 reviewer receives its own last four filtered summaries as context. **Agent reviews**
 shows completed batches, changed files, excluded files and masked lines.
 
-Standalone PR reviews count generated lockfiles, minified JavaScript or CSS and bundled
-assets separately. The models receive the counts without the file contents. Any such
+Standalone PR reviews count lockfiles, bundles and source maps, new minified assets and
+minified output under build directories separately. The models receive the counts
+without the file contents. Long replacements
+in ordinary source stay paired, with matching edges trimmed to focus on changes. Any file
 omission means partial coverage. Run the repository scan on a checkout of the exact PR
 commit for dependency advisories. A scan of the default branch may cover different code.
 When no source remains the worker stops before spending a review slot. Repair publication
 continues to require a complete, single-batch review.
 
 The worker checks the PR identity, open state, base branch and both commit IDs around the
-fetch, between batches and after review. A changed revision, invalid response or process
-failure stops the review and prevents a GitHub comment. If an agent cannot assess a
-particular fragment, the reviewers continue with the remaining changes; the incomplete
-verdict and any findings stay local. The dashboard and combined comment show up to 20
+fetch, between batches and after review. A changed revision, invalid report or failed
+invocation stops the review. An inconclusive verdict permits inspection of later batches.
+That verdict and any findings stay local. The dashboard and combined comment show up to 20
 distinct findings from each reviewer, with a count when more findings were reported.
 A review never starts a fix by itself.
 
@@ -234,9 +259,10 @@ repair worker. Progress appears on the review.
 4. The worker pushes one commit to the PR branch, then requests another review of the whole
    PR. The commit uses your GitHub no-reply address, not your local Git email.
 
-**Setup and checks run the code of the PR on your computer.** So the worker fixes only a PR
-that the signed-in GitHub account opened and wrote every commit of. Fix someone else's PR by
-hand after you read it.
+**Setup and checks run the code of the PR on your computer.** The signed-in account
+must have opened the PR and authored every commit. The worker stops if GitHub returns
+incomplete commit or author information, omits the reviewed tip or returns 100 or more
+commits. Inspect the branch before running it.
 
 A repository without an entry in `repair.repositories` has no local checks. The dashboard says
 so before you start, and only the two reviews run before the push.

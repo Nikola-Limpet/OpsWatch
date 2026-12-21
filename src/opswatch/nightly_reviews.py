@@ -14,18 +14,32 @@ class ReviewRejected(RuntimeError):
     """The provider declined the input. Do not resubmit the same batch."""
 
 
-def _failure_summary(detail: str) -> str:
-    detail = detail.lower()
-    if "invalid prompt" in detail or "invalid_prompt" in detail:
-        raise ReviewRejected("Provider rejected the review input")
-    return "Nightly review failed"
-
-
 def _unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
         raise ValueError("Duplicate Nightly report field")
     return fields
+
+
+def _diagnostic(error) -> str:
+    # A CLI failure may echo the whole diff. Only trust the error's own code
+    # or a provider diagnostic at the start of its message.
+    code = error.get("code") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    prefix = message.lstrip()[:64].lower() if isinstance(message, str) else ""
+    if code == "invalid_prompt" or prefix.startswith(
+        ("invalid prompt:", "provider error: invalid prompt:", "error: invalid prompt:")
+    ):
+        raise ReviewRejected("Provider rejected the review input")
+    return "Nightly review failed"
+
+
+def _failure_summary(detail: str) -> str:
+    try:
+        value = json.loads(detail, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return _diagnostic(detail)
+    return _diagnostic(value.get("error", value) if isinstance(value, dict) else value)
 
 
 def _response(raw):
@@ -37,7 +51,7 @@ def _response(raw):
     if not isinstance(value, dict):
         raise ValueError("Invalid Nightly response")
     if error := value.get("error"):
-        raise RuntimeError(_failure_summary(str(error)))
+        raise RuntimeError(_diagnostic(error))
     return value
 
 
@@ -166,7 +180,7 @@ class NightlyReviews:
         if any(other != role and thread == identity for other, thread in self.threads.items()):
             raise ValueError("Review roles require separate threads")
         state = await self._verify(command, role, identity, model, run_id=run_id)
-        report = _final_report(state, run_id)
+        # A verified turn advances the desktop thread even when its JSON is invalid.
         self.threads[role] = identity
         self.last_runs[identity] = run_id
-        return report
+        return _final_report(state, run_id)

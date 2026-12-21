@@ -83,11 +83,93 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         assert sorted(sends) == ["bugs", "quality"]
 
 
-async def test_rejected_prompt_blocks_without_leaking_diagnostics(monkeypatch):
+@pytest.mark.parametrize("scenario", ["changed before send", "repeated receipt", "malformed reply"])
+async def test_reuse_requires_a_fresh_run_and_can_recover_after_bad_json(monkeypatch, tmp_path, scenario):
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}")
+    thread = {
+        "threadId": "bugs",
+        "projectId": "project",
+        "runtimeMode": "full-access",
+        "providerInstanceId": "codex",
+        "model": "model",
+        "status": "completed",
+    }
+    calls = []
+
     async def desktop(argv, **kwargs):
         if argv[1] == "--version":
             return "v1-nightly"
-        kwargs["failure_summary"]("Invalid prompt: private evidence")
+        if argv[2] == "show":
+            run_id = thread["latestRunId"]
+            if argv[argv.index("--messages") + 1] == "0":
+                return json.dumps({"thread": thread})
+            text = "{" if scenario == "malformed reply" and len(calls) == 2 else json.dumps({"run": run_id})
+            message = {"role": "assistant", "runId": run_id, "text": text}
+            return json.dumps({"thread": thread, "messages": [message]})
+        calls.append(argv[2])
+        run_id = "1" if scenario == "repeated receipt" else str(len(calls))
+        thread["latestRunId"] = run_id
+        return json.dumps({"status": "completed", "threadId": "bugs", "runId": run_id})
+
+    monkeypatch.setattr(nightly_reviews, "run", desktop)
+    runner = nightly_reviews.NightlyReviews("project", "owner/cart PR #4")
+    args = ("bugs", PATCH, schema, "model", Config())
+    assert await runner.review(*args) == {"run": "1"}
+    if scenario == "changed before send":
+        thread["latestRunId"] = "unrelated"
+        with pytest.raises(ValueError, match="run changed"):
+            await runner.review(*args)
+        assert calls == ["start"]
+    elif scenario == "repeated receipt":
+        with pytest.raises(ValueError, match="receipt"):
+            await runner.review(*args)
+        assert calls == ["start", "send"]
+    else:
+        with pytest.raises(ValueError, match="Invalid Nightly report JSON"):
+            await runner.review(*args)
+        assert await runner.review(*args) == {"run": "3"}
+        assert calls == ["start", "send", "send"]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        'Transport failed. Evidence: {"code":"invalid_prompt"}',
+        "Connection lost\nInvalid prompt: private evidence",
+        json.dumps({"error": {"message": "Transport failed: invalid prompt", "code": "network"}}),
+        json.dumps({"error": "Connection lost", "evidence": {"code": "invalid_prompt"}}),
+    ],
+)
+async def test_echoed_review_evidence_is_not_a_provider_rejection(monkeypatch, detail):
+    async def desktop(argv, **kwargs):
+        if argv[1] == "--version":
+            return "v1-nightly"
+        raise RuntimeError(kwargs["failure_summary"](detail))
+
+    monkeypatch.setattr(nightly_reviews, "run", desktop)
+    runner = nightly_reviews.NightlyReviews("review-project", "owner/cart PR #4")
+    results = await review_patch(Config(), "model", PATCH, {}, runner=runner, allow_partial=True)
+    assert review_status(results) == "blocked"
+    for result in results:
+        assert "could not run. Check T3 Code Nightly" in result["summary"]
+        assert detail not in str(result)
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "Invalid prompt: private evidence",
+        "Provider error: Invalid prompt: private evidence",
+        json.dumps({"error": {"code": "invalid_prompt", "message": "private evidence"}}),
+        json.dumps({"error": {"message": "Invalid prompt: private evidence"}}),
+    ],
+)
+async def test_rejected_prompt_blocks_without_leaking_diagnostics(monkeypatch, diagnostic):
+    async def desktop(argv, **kwargs):
+        if argv[1] == "--version":
+            return "v1-nightly"
+        raise RuntimeError(kwargs["failure_summary"](diagnostic))
 
     monkeypatch.setattr(nightly_reviews, "run", desktop)
     runner = nightly_reviews.NightlyReviews("review-project", "owner/cart PR #4")

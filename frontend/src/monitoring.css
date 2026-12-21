@@ -1133,26 +1133,21 @@
     grid-column: 1 / -1;
   }
 }
-.agent-row,
-.query-card {
+.agent-row {
   padding: 16px var(--panel-x);
 }
-.agent-row + .agent-row,
-.query-card + .query-card {
+.agent-row + .agent-row {
   border-top: 1px solid var(--border);
 }
 .agent-row-heading,
 .agent-identity,
-.agent-row-meta,
-.query-heading,
-.query-meta {
+.agent-row-meta {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.agent-row-heading,
-.query-heading {
+.agent-row-heading {
   justify-content: space-between;
 }
 .agent-identity {
@@ -1163,14 +1158,12 @@
   min-width: 0;
 }
 .agent-service,
-.agent-row-meta,
-.query-meta {
+.agent-row-meta {
   font-size: 12px;
   color: var(--subtle);
   overflow-wrap: break-word;
 }
-.agent-row-meta,
-.query-meta {
+.agent-row-meta {
   margin-top: 12px;
   gap: 8px 16px;
 }
@@ -1183,11 +1176,6 @@
 }
 .agent-actions {
   margin-top: 16px;
-}
-.query-meta strong {
-  font-weight: 550;
-  color: var(--foreground);
-  font-variant-numeric: tabular-nums;
 }
 .repair-progress {
   display: flex;

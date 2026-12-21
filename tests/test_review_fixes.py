@@ -548,6 +548,24 @@ async def test_direct_lookup_is_newer_than_observation_during_inventory(flow, mo
     assert not review["fix"]["available"]
 
 
+def test_open_refresh_writes_one_row_across_revisions(flow):
+    requests = flow.jobs.requests
+    with flow.store.db as db:
+        db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated) "
+            "SELECT repository,github,base,number,status,created,updated FROM pr_reviews LIMIT 1",
+            [()] * 500,
+        )
+    requests.record_state("owner/web", 10, "OPEN", 1_000_000_000)
+    before = db.total_changes
+    requests.record_state("OWNER/Web", 10, "OPEN", 3_000_000_000)
+    assert db.total_changes - before == 1
+    assert requests.record_state("owner/web", 10, "CLOSED", 2_000_000_000) == "stale_open"
+    reviews = snapshot(flow.config)["pr_reviews"]
+    assert len(reviews) == 20
+    assert all(review["open_observed_at"] == 3 for review in reviews)
+
+
 def test_new_revision_inherits_merge_and_cannot_reopen(flow):
     requests = flow.jobs.requests
     requests.record_state("owner/web", 10, "MERGED", 20)

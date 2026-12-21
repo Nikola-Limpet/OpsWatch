@@ -80,6 +80,7 @@ def _public(row):
     except ValueError:
         reports, progress = [], None
         status, error = "blocked", "Saved review data is unreadable. Request a new review."
+    observed = next((row[key] for key in ("pull_observed_ns", "pr_observed_ns") if key in row.keys()), None)
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -88,10 +89,8 @@ def _public(row):
             else row["repository"],
             "number": row["number"],
             "pr_state": row["pr_state"] if "pr_state" in row.keys() else None,
-            "open_observed_at": row["pr_observed_ns"] / 1_000_000_000
-            if "pr_observed_ns" in row.keys()
-            and row["pr_observed_ns"] is not None
-            and row["pr_state"] is None
+            "open_observed_at": observed / 1_000_000_000
+            if observed is not None and row["pr_state"] is None
             else None,
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
@@ -136,6 +135,12 @@ def _visible_reviews(db, repos, scope):
     delivery = "r.comment_status" if "comment_status" in columns else "NULL"
     if "pr_state" in columns:
         delivery = f"CASE WHEN r.pr_state IS NULL THEN {delivery} END"
+    # The newest observation may belong to a revision outside the current mapping.
+    observation = "NULL"
+    if "pr_observed_ns" in columns:
+        observation = """(SELECT h.pr_observed_ns FROM pr_reviews h
+            WHERE h.github=r.github COLLATE NOCASE AND h.number=r.number
+            ORDER BY (h.pr_state IS 'merged') DESC, h.pr_observed_ns DESC, h.id DESC LIMIT 1)"""
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
@@ -165,7 +170,7 @@ def _visible_reviews(db, repos, scope):
                 OR id IN (SELECT id FROM ranked WHERE id=latest_id AND id!=newest_id
                           AND revision=observed ORDER BY newest_id DESC LIMIT 20)
             )
-            SELECT r.*, s.mapped_repository, s.latest_id,
+            SELECT r.*, s.mapped_repository, s.latest_id, {observation} AS pull_observed_ns,
                    (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
             FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
         (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
@@ -220,6 +225,14 @@ class PullRequests:
                 self.db.execute("UPDATE pr_reviews SET started=updated WHERE head_sha IS NOT NULL")
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_reviews_lifecycle ON pr_reviews("
+                "github COLLATE NOCASE,number,(pr_state IS 'merged') DESC,pr_observed_ns DESC,id DESC)"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_reviews_state "
+                "ON pr_reviews(github COLLATE NOCASE,number,pr_state)"
             )
 
     def _last_observation(self, github, number):
@@ -278,9 +291,20 @@ class PullRequests:
             # A newer OPEN may follow a close and reopen on a different head.
             # Never authorize work with the earlier response's metadata.
             return previous or "stale_open"
+        # Seek only the other states, including mixed histories from older workers.
+        # The newest row carries the PR clock even when no revision changed state.
+        for other in (None, "closed", "merged"):
+            if other != value:
+                self.db.execute(
+                    "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
+                    "WHERE github=? COLLATE NOCASE AND number=? AND pr_state IS ?",
+                    (value, observed_ns, github, number, other),
+                )
         self.db.execute(
-            "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? WHERE github=? COLLATE NOCASE AND number=?",
-            (value, observed_ns, github, number),
+            "UPDATE pr_reviews SET pr_observed_ns=? WHERE id=("
+            "SELECT max(id) FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=?) "
+            "AND pr_observed_ns IS NOT ?",
+            (observed_ns, github, number, observed_ns),
         )
 
         return value or "open"

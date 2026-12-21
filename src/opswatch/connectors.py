@@ -891,6 +891,7 @@ class Collector:
                 {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
             )
         )
+        query_samples = []
         low_volume = []
         current, previous = {}, self.store.get(f"pg:{target.id}", {})
         sampled_at = time.time()
@@ -920,7 +921,7 @@ class Collector:
                 continue
             enough_calls = calls >= target.min_query_calls
             mean = round(elapsed / calls, 2)
-            samples = observations if enough_calls else low_volume
+            samples = query_samples if enough_calls else low_volume
             samples.append(
                 Observation(
                     target.id,
@@ -947,7 +948,8 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        self.store.save_query_baseline(target.id, current, sampled_at, poll_started, low_volume)
+        if self.store.save_query_baseline(target.id, current, sampled_at, poll_started, low_volume):
+            observations.extend(query_samples)
         return observations, []
 
     async def server(self, target: Target):

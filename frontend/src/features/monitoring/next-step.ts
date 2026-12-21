@@ -16,7 +16,7 @@ const actions: Record<string, string> = {
 export function nextStepText(value?: string | null) {
   return (value || 'Review the recorded evidence.')
     .replace(
-      /(?<!\S)([("'\x60“‘]*)(?:(Use|Run|Send)\s+)?\/(diagnose|fix|incident)(?:\s+OW-[0-9]+)?([.,;:!?)"'\x60”’]*)(?!\S)/gi,
+      /(?<!\S)([(\["'\x60“‘]*)(?:(Use|Run|Send)\s+)?\/(diagnose|fix|incident)(?:\s+OW-[0-9]+)?([.,;:!?)\]"'\x60”’]*)(?!\S)/gi,
       (_match, opening: string, verb: string | undefined, command: string, closing: string) =>
         opening + (verb ? actions : nouns)[command.toLowerCase()] + closing,
     )

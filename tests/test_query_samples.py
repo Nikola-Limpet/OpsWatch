@@ -234,6 +234,26 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_late_slow_poll_cannot_return_stale_query_alerts(db):
+    target = db.config.targets[0]
+    older_start = db.now + 1
+    await db.poll(calls=5, mean=10)
+    baseline = db.store.get("pg:db")
+    assert db.query()["successes"] == 1
+
+    # The earlier request finishes last, after another five slow calls.
+    db.calls += 5
+    db.elapsed += 5000
+    db.now += 1
+    items, _ = await db.service.collector.collect(target, poll_started=older_start)
+    assert any(item.key == "query-statistics" and item.healthy for item in items)
+    assert not any(item.kind == "query performance" for item in items)
+    assert db.store.get("pg:db") == baseline
+
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    assert any(item.kind == "query performance" and item.healthy is False for item in items)
+
+
 async def test_postgres_collector_stores_the_supplied_poll_start_separately_from_sample_time(db):
     target = db.config.targets[0]
     started = db.now + 10

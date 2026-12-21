@@ -219,13 +219,13 @@ class Store:
         sampled_at: float,
         started: float,
         low_volume: tuple[Observation, ...] | list[Observation] = (),
-    ):
+    ) -> bool:
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             if started <= self.get(f"pg_started:{target}", 0) or started <= self.get(
                 f"pg_window:{target}", {}
             ).get("through", 0):
-                return
+                return False
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES (?,?)", (f"pg_started:{target}", json.dumps(started))
             )
@@ -243,6 +243,7 @@ class Store:
                     self._record_query_history(item, sampled_at)
                 else:
                     self._save_check(item, json.dumps(sanitize(item.evidence)), sampled_at)
+        return True
 
     def _record_query_history(self, item: Observation, now: float):
         calls = item.evidence.get("interval_calls")

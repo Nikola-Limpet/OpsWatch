@@ -246,6 +246,23 @@ async def test_late_failed_poll_cannot_erase_a_newer_baseline_or_recovery(db):
     assert db.query()["successes"] == 1
 
 
+async def test_interruption_rejects_old_and_in_flight_polls_until_a_fresh_sample(db):
+    await db.poll(calls=5, mean=10)
+    baseline = db.store.get("pg:db")
+    assert baseline
+    db.now += 10
+    db.store.interrupt_quiet("db")
+    for started in (db.now - 11, db.now - 1, db.now):
+        db.store.save_query_baseline("db", baseline, db.now + 1, started)
+        db.store.observe_query_poll(db.config.targets[0], [], db.config, started)
+        assert db.store.get("pg:db") is None
+        assert db.store.get("pg_sample:db") is None
+        assert db.store.get("pg_window:db") == {"through": db.now}
+    await db.poll(calls=5, mean=10)
+    assert db.store.get("pg:db")
+    assert db.store.get("pg_window:db")["through"] == db.now
+
+
 async def test_failure_between_baseline_save_and_window_update_is_ignored(db):
     await db.poll(calls=5, mean=10)
     target = db.config.targets[0]

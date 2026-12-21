@@ -187,9 +187,16 @@ class Store:
 
     def interrupt_quiet(self, target: str):
         with self.db:
-            self._interrupt_quiet(target)
+            self.db.execute("BEGIN IMMEDIATE")
+            # Discard continuity, but fence out every poll already in flight.
+            through = max(
+                time.time(),
+                self.get(f"pg_started:{target}", 0),
+                self.get(f"pg_window:{target}", {}).get("through", 0),
+            )
+            self._interrupt_quiet(target, through)
 
-    def _interrupt_quiet(self, target: str):
+    def _interrupt_quiet(self, target: str, through: float):
         self.db.execute(
             """UPDATE checks SET successes=0 WHERE target=? AND successes>0
             AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
@@ -197,8 +204,12 @@ class Store:
             (target, target),
         )
         self.db.execute(
-            "DELETE FROM state WHERE name IN (?,?,?,?)",
-            (f"pg_started:{target}", f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
+            "DELETE FROM state WHERE name IN (?,?,?)",
+            (f"pg_started:{target}", f"pg_sample:{target}", f"pg:{target}"),
+        )
+        self.db.execute(
+            "INSERT OR REPLACE INTO state VALUES (?,?)",
+            (f"pg_window:{target}", json.dumps({"through": through})),
         )
 
     def save_query_baseline(
@@ -262,10 +273,7 @@ class Store:
             healthy = all(key in checks and checks[key].healthy is True for key in required)
             epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
             if not epoch:
-                self._interrupt_quiet(target.id)
-                db.execute(
-                    "INSERT OR REPLACE INTO state VALUES (?,?)", (name, json.dumps({"through": started}))
-                )
+                self._interrupt_quiet(target.id, started)
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})

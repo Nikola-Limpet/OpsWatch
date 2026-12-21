@@ -126,6 +126,8 @@ class Flow:
             )
         if argv[:3] == ["gh", "pr", "view"]:
             return json.dumps(self.pull)
+        if argv[:3] == ["gh", "api", "repos/owner/web/pulls/10"]:
+            return json.dumps({"count": 1, "head": self.head, "base": "b" * 40})
         if argv == ["gh", "api", "user"]:
             return json.dumps({"login": "octo", "id": 42, "email": "private@school.example"})
         if argv[0] == "codex":
@@ -434,3 +436,99 @@ def test_interrupted_fix_is_recorded_and_can_be_requested_again(flow):
     assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == "FX-0002"
     assert PullRequests(flow.config, flow.store).claim() is None
     assert time.time() - flow.jobs.get("FX-0002")["created"] < 60
+
+
+def automatic_review(flow, number=10, status="changes_requested"):
+    from opswatch.account_reviews import account_targets
+
+    scope = {"account": "owner", "repositories": ["owner/web"], "post_comments": True}
+    flow.store.set(ACCOUNT, scope)
+    flow.store.set(AUTO_SINCE, 1)
+    repo = next(iter(account_targets(scope)))
+    ref = flow.save_review(repo, number, status)
+    heads = flow.store.get("review_heads", {})
+    heads[f"owner/web#{number}"] = [flow.head, 1, 1]
+    flow.store.set("review_heads", heads)
+    with flow.store.db as db:
+        db.execute(
+            "UPDATE pr_reviews SET auto_since=1, expected_head=head_sha,base_sha=? WHERE id=?",
+            ("b" * 40, int(ref[3:])),
+        )
+    return ref
+
+
+def test_automatic_fixes_opt_in_dedupe_and_revocation(flow):
+    ref = automatic_review(flow)
+    flow.jobs.schedule_pr_fixes()
+    assert not flow.jobs.list()
+    flow.jobs.configure_pr_fixes("on")
+    flow.jobs.schedule_pr_fixes()
+    flow.jobs.schedule_pr_fixes()
+    assert [j["incident"] for j in flow.jobs.list()] == [ref]
+    flow.jobs.configure_pr_fixes("off")
+    assert not flow.jobs.claim()
+    flow.jobs.configure_pr_fixes("on")
+    flow.jobs.schedule_pr_fixes()
+    assert not flow.jobs.claim()
+
+
+@pytest.mark.parametrize("status", ["blocked", "partial", "passed", "reviewing"])
+def test_no_fix_after_a_newer_review_or_incomplete_result(flow, status):
+    automatic_review(flow)
+    automatic_review(flow, status=status)
+    flow.jobs.configure_pr_fixes("on")
+    flow.jobs.schedule_pr_fixes()
+    assert not flow.jobs.list()
+
+
+def test_automatic_fixes_share_limits_and_recheck_heads(flow):
+    flow.config.repair.max_per_day = 1
+    automatic_review(flow)
+    automatic_review(flow, 11)
+    flow.jobs.configure_pr_fixes("on")
+    flow.jobs.schedule_pr_fixes()
+    assert len(flow.jobs.list()) == 1
+    flow.store.set("review_heads", {})
+    assert not flow.jobs.claim()
+    flow.store.set(AUTO_SINCE, 2)
+    assert not flow.jobs.automatic_scope()
+
+
+async def test_repeated_automatic_fixes_stop_at_pass(flow, monkeypatch):
+    async def owner(*args):
+        return "owner", 42
+
+    monkeypatch.setattr(flow.worker, "_account", owner)
+    flow.pull.update(author={"login": "owner"}, commits=[{"authors": [{"login": "owner"}]}])
+    automatic_review(flow)
+    flow.jobs.configure_pr_fixes("on")
+    for value in (3, 4):
+        flow.jobs.schedule_pr_fixes()
+        job = flow.jobs.claim()
+        assert job["head_sha"] == flow.head
+        flow.edits = [(f"value = {value}\n", {})]
+        await flow.worker.execute(job)
+        result = flow.jobs.get(job["id"])
+        assert result["status"] == "pushed", result
+        flow.head = flow.tip()
+        flow.pull["headRefOid"] = flow.head
+        automatic_review(flow, status="passed" if value == 4 else "changes_requested")
+    flow.jobs.schedule_pr_fixes()
+    assert len(flow.pushed()) == 2 and not flow.jobs.claim()
+
+
+@pytest.mark.parametrize("change", [{"isDraft": True}, {"commits": []}, {"commits": [{"authors": [None]}]}])
+async def test_auto_fix_rejects_drafts_and_incomplete_ownership(flow, monkeypatch, change):
+    async def owner(*args):
+        return "owner", 42
+
+    monkeypatch.setattr(flow.worker, "_account", owner)
+    flow.pull.update(author={"login": "owner"}, commits=[{"authors": [{"login": "owner"}]}])
+    flow.pull.update(change)
+    automatic_review(flow)
+    flow.jobs.configure_pr_fixes("on")
+    flow.jobs.schedule_pr_fixes()
+    job = flow.jobs.claim()
+    await flow.worker.execute(job)
+    assert flow.jobs.get(job["id"])["status"] == "blocked"
+    assert not flow.prompts and not flow.pushed()

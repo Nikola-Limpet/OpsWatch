@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import sqlite3
@@ -24,6 +25,8 @@ from .repairs import (
     repair_environment,
 )
 from .reviews import PullRequests, review_snapshot
+
+AUTO_FIXES = "automatic_pr_fixes"
 
 REVIEW_REF = re.compile(r"PR-[0-9]{4,17}", re.ASCII)
 FIX_LIMIT = "Daily PR fix limit reached"
@@ -99,7 +102,77 @@ class ReviewFixes(Repairs):
         super().__init__(config, store)
         self.requests = PullRequests(config, store)
 
-    def enqueue(self, ref: str, user: str, repository=None):
+    def automatic_scope(self):
+        setting = self.store.get(AUTO_FIXES)
+        scope = self.store.get(ACCOUNT)
+        if (
+            setting
+            and scope
+            and setting["since"] == self.store.get(AUTO_SINCE)
+            and setting["account"] == scope["account"]
+        ):
+            return setting
+        return None
+
+    def configure_pr_fixes(self, action):
+        if action == "off":
+            self.store.set(AUTO_FIXES, None)
+        elif action == "on" and not self.automatic_scope():
+            scope = self.store.get(ACCOUNT)
+            since = self.store.get(AUTO_SINCE)
+            if not self.config.repair.enabled or not scope or since is None:
+                raise ValueError("Enable repairs and automatic account reviews first")
+            self.store.set(AUTO_FIXES, {"account": scope["account"], "since": since, "id": uuid.uuid4().hex})
+        setting = self.automatic_scope()
+        return {
+            "enabled": bool(setting),
+            "account": setting["account"] if setting else None,
+            "max_per_day": self.config.repair.max_per_day,
+        }
+
+    def _current(self, row, setting):
+        if not row or not setting or setting != self.automatic_scope():
+            return False
+        key = f"{row['github'].casefold()}#{row['number']}"
+        head = self.store.get("review_heads", {}).get(key)
+        return bool(
+            row["auto_since"] == setting["since"]
+            and row["status"] == "changes_requested"
+            and ("pr_state" not in row.keys() or row["pr_state"] is None)
+            and head
+            and head[0] == row["head_sha"] == row["expected_head"]
+            and _SHA.fullmatch(str(row["head_sha"]))
+            and not self.store.db.execute(
+                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? AND id>?",
+                (row["github"], row["number"], row["id"]),
+            ).fetchone()
+        )
+
+    def schedule_pr_fixes(self):
+        setting = self.automatic_scope()
+        if not setting or not self.config.repair.enabled:
+            return
+        # Use the durable history, not the dashboard's truncated list. One attempt
+        # per reviewed head, including after cancellation or a worker restart.
+        candidates = self.store.db.execute(
+            """SELECT r.id FROM pr_reviews r WHERE auto_since=? AND status='changes_requested'
+            AND NOT EXISTS (SELECT 1 FROM pr_reviews n WHERE n.github=r.github COLLATE NOCASE
+                AND n.number=r.number AND n.id>r.id)
+            AND NOT EXISTS (SELECT 1 FROM review_fixes f WHERE f.incident=printf('PR-%04d',r.id))
+            ORDER BY r.id""",
+            (setting["since"],),
+        ).fetchall()
+        for row in candidates:
+            try:
+                self.enqueue(f"PR-{row['id']:04d}", "automatic", automatic=setting)
+            except DailyLimitReached:
+                break
+            except ValueError as exc:
+                logging.getLogger(__name__).debug(
+                    "Skipping automatic PR fix %s (%s)", row["id"], type(exc).__name__
+                )
+
+    def enqueue(self, ref: str, user: str, repository=None, *, automatic=None):
         if not self.config.repair.enabled:
             raise ValueError("Repairs are not enabled")
         if not isinstance(ref, str) or not REVIEW_REF.fullmatch(ref):
@@ -110,8 +183,19 @@ class ReviewFixes(Repairs):
             config = self._execution_config()
             if config is None or not config.repair.enabled:
                 raise ValueError("Cannot verify saved repair settings or repairs are disabled")
-            reviews = review_snapshot(config, db)["pr_reviews"]
-            review = next((item for item in reviews if item["id"] == ref), None)
+            if automatic:
+                row = db.execute("SELECT * FROM pr_reviews WHERE id=?", (int(ref[3:]),)).fetchone()
+                if not self._current(row, automatic):
+                    return None
+                review = dict(
+                    row,
+                    id=ref,
+                    superseded=False,
+                    pr_url=f"https://github.com/{row['github']}/pull/{row['number']}",
+                )
+            else:
+                reviews = review_snapshot(config, db)["pr_reviews"]
+                review = next((item for item in reviews if item["id"] == ref), None)
             if not review:
                 raise ValueError(FIX_MISSING)
             active = [
@@ -122,6 +206,8 @@ class ReviewFixes(Repairs):
                     (review["number"], _github(review)),
                 )
             ]
+            if automatic and any(job["head_sha"] == review["head_sha"] for job in active):
+                return None
             # A repeated click returns the same work instead of starting another agent.
             for job in active:
                 if job["status"] in RUNNING | {"queued"}:
@@ -142,6 +228,7 @@ class ReviewFixes(Repairs):
                 raise DailyLimitReached(FIX_LIMIT)
             payload = {
                 "requested_by": user,
+                **({"automatic_scope": automatic} if automatic else {}),
                 "evidence": {},
                 "github": repo.github,
                 "number": review["number"],
@@ -173,6 +260,8 @@ class ReviewFixes(Repairs):
             return "Cannot verify saved repair settings"
         if not self.config.repair.enabled or not config.repair.enabled:
             return "Repairs are disabled"
+        if job.get("automatic_scope") and not self._current(self.review(job), job["automatic_scope"]):
+            return "Automatic PR fixes were disabled or the reviewed commit changed"
         if not self.review(job):
             return "The saved review is no longer available"
         try:
@@ -227,6 +316,8 @@ class ReviewFixWorker(RepairWorker):
             raise ValueError(f"Could not verify the pull request. {self.UNPUBLISHED}")
         if info.get("state") != "OPEN":
             raise ValueError(f"The pull request is no longer open. {self.UNPUBLISHED}")
+        if job.get("automatic_scope") and info.get("isDraft") is not False:
+            raise ValueError(f"Automatic fixes require a ready pull request. {self.UNPUBLISHED}")
         if info.get("isCrossRepository") is not False:
             raise ValueError(f"The pull request comes from a fork. Fix it locally. {self.UNPUBLISHED}")
         if info.get("headRefOid") != job["head_sha"]:
@@ -234,7 +325,41 @@ class ReviewFixWorker(RepairWorker):
         # Setup and checks run the branch's code on this machine. Only run code the
         # signed-in account wrote: another collaborator's PR is fixed locally by hand.
         login = (await self._account(command, github_env))[0].casefold()
+        if job.get("automatic_scope") and login != job["automatic_scope"]["account"].casefold():
+            raise ValueError(f"The signed-in account changed. {self.UNPUBLISHED}")
         commits = info.get("commits")
+        if job.get("automatic_scope"):
+            # GitHub can truncate the inline commit list. Require independent
+            # confirmation of its length and the exact reviewed base and head.
+            summary = json.loads(
+                await command(
+                    [
+                        "gh",
+                        "api",
+                        f"repos/{repo.github}/pulls/{job['number']}",
+                        "--jq",
+                        "{count:.commits,head:.head.sha,base:.base.sha}",
+                    ],
+                    environment=github_env,
+                )
+            )
+            review = self.jobs.review(job)
+            if (
+                not review
+                or not review["base_sha"]
+                or not isinstance(commits, list)
+                or summary != {"count": len(commits), "head": job["head_sha"], "base": review["base_sha"]}
+                or any(
+                    not isinstance(c, dict)
+                    or not isinstance(c.get("authors"), list)
+                    or not c["authors"]
+                    or any(not isinstance(a, dict) for a in c["authors"])
+                    for c in commits
+                )
+            ):
+                raise ValueError(
+                    f"Cannot confirm the reviewed base and complete commit list. {self.UNPUBLISHED}"
+                )
         authors = [
             str(author.get("login") or "").casefold()
             for commit in commits

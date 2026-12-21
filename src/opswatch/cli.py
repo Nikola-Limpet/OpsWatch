@@ -75,6 +75,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("scan-db", help="Download or refresh the local Trivy advisory database")
     scans = commands.add_parser("scans", help="Read recent repository scans from the local worker")
     scans.add_argument("id", nargs="?", help="Show one recent scan such as SC-0001")
+    fixes = commands.add_parser("auto-pr-fixes", help="Automatically fix and push reviewed account PRs")
+    fixes.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
     automatic = commands.add_parser("auto-reviews", help="Control local discovery of new GitHub PRs")
     automatic.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
     automatic.add_argument("--account", help="Include repositories owned by this signed-in GitHub account")
@@ -233,6 +235,11 @@ async def execute(args, config: Config, store: Store):
                 if not result:
                     raise ValueError("Scan is outside the recent history or current review scope.")
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    if args.command == "auto-pr-fixes":
+        from .review_fixes import ReviewFixes
+
+        print(json.dumps(ReviewFixes(config, store).configure_pr_fixes(args.action), indent=2))
         return
     if args.command in {"review-pr", "reviews", "auto-reviews"}:
         from .reviews import PullRequests, review_snapshot

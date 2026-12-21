@@ -1520,6 +1520,7 @@ class RepairWorker:
                         self.store.set("repair_heartbeat", time.time())
                         if time.time() >= next_automatic:
                             self.jobs.enqueue_automatic()
+                            owners[1].jobs.schedule_pr_fixes()
                             next_automatic = time.time() + 30
                         if task and task.done():
                             await asyncio.gather(task, return_exceptions=True)

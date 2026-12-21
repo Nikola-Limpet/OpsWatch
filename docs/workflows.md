@@ -250,6 +250,26 @@ repairs. The repair worker runs one job at a time and takes incident repairs fir
 `opswatch repairs` to list fixes and `opswatch cancel-repair FX-0001` to stop one before it
 is pushed.
 
+### Automatically fix reviewed pull requests
+
+With repairs and automatic account reviews enabled, run `opswatch auto-pr-fixes on`
+to authorize the repair worker to push fixes across the monitored account. This
+includes existing current reviews that requested changes. Use
+`opswatch auto-pr-fixes status` to inspect the setting or `opswatch auto-pr-fixes off`
+to revoke it. Changing the review account or disabling automatic reviews invalidates
+the authorization. A push already in progress can still finish.
+
+The worker checks for eligible reviews every 30 seconds. Only a ready, same-repository
+PR opened and authored by the signed-in owner can be fixed. Setup and checks execute
+branch code locally. Repositories without configured commands still require both patch
+reviews. The worker rechecks ownership, the branch and the reviewed commits before pushing.
+
+Each pushed fix triggers the normal automatic review of the entire PR. A new review
+requesting changes can start the next fix. A pass ends the loop. A blocked or partial
+review with no actionable verdict is not a pass and requires inspection. A failed or
+cancelled fix is not automatically retried on the same commit. Daily review and fix
+limits still apply. The worker never merges a PR.
+
 ### Choose automatic review coverage
 
 Discovery starts disabled. Run the command for the coverage you want on the worker machine.

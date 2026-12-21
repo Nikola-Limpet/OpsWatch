@@ -215,8 +215,9 @@ Read results in **Agent reviews** or run `opswatch reviews`.
    available under **Unrated** and **Uncategorized**.
 2. Read the problem, proposed fix and regression check. New findings must cite a changed
    line visible in that batch or file-level metadata. Exact duplicates share the highest
-   severity and retain a security label if either reviewer assigned it. Differently worded
-   reports may still describe the same issue.
+   severity and retain a security label if either reviewer assigned it. Reports from
+   different reviewers at one line in the same category share a row. You can still filter,
+   read and rate each distinct explanation. Masked reports stay separate.
 3. On a current review with requested changes, **Copy fix brief** copies the reviewed
    commit and only the findings shown. Check the repository, revision and findings
    before handing the brief to a coding agent. Nothing is sent automatically.
@@ -350,10 +351,12 @@ OpsWatch calculates the score from the recorded findings. The reviewers do not c
 | 4 | Only low severity findings, or a partial review with no findings |
 | 3 | At least one medium or unrated finding |
 | 2 | One high severity finding |
-| 1 | Several high severity findings, a high severity security finding, or possible credentials |
+| 1 | Several distinct high severity reports, a high severity security finding, or possible credentials |
 
-When both reviewers report the same category on the same line, they share one finding and
-OpsWatch keeps both descriptions. High and medium findings also appear on the exact added or deleted line, up to ten per
+When both reviewers report the same category on the same side of a line, GitHub shows
+one thread. A shared location can contain two different problems. The confidence score
+counts both high severity reports unless they are exact duplicates. High and medium
+findings also appear on the exact added or deleted line, up to ten per
 review. The summary keeps their description and points to the inline comment for the fix.
 Low findings, and findings without a confirmed line, stay in the summary. If GitHub rejects
 an inline position, OpsWatch posts the complete summary without inline comments. Each new

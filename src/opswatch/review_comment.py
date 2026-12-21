@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from .process import run
 from .repairs import _github_environment, repair_environment
-from .review_report import PRIORITY, section_limits, split_finding
+from .review_report import PRIORITY, masked_finding, section_limits, split_finding
 from .review_safety import safe_report_text
 from .reviewers import CombinedReview, Review, completed_progress, completed_security
 
@@ -87,7 +87,7 @@ class _Finding:
     detail: str
     roles: set[str]
     side: str = ""
-    related: _Finding | None = None  # The other reviewer's report of the same defect.
+    related: _Finding | None = None  # Independent report at the same location.
 
     def split(self) -> tuple[str, str]:
         """Separate a safe path:line reference from the description."""
@@ -126,10 +126,13 @@ class _Finding:
         heading, parts = self._parts(linked=True)
         if inline and len(parts) > 1:
             parts = [parts[0], "*Fix and verification are in the inline comment.*"]
-        elif self.related:
-            parts.append(
-                f"*{self.related.source()} also reported* · {self.related._parts(linked=False)[1][0]}"
-            )
+        elif self.related and not inline:
+            # A rejected inline position must not lose the second reviewer's fix
+            # or regression check. Suppress only steps already printed verbatim.
+            _, (problem, *steps) = self.related._parts(linked=False)
+            additions = [step for step in steps if step not in parts]
+            parts.append(f"*{self.related.source()} also reported* · {problem}")
+            parts.extend(additions)
         return "<br>".join([f"{number}. {heading}", *parts])
 
     def comment(self) -> dict | None:
@@ -146,7 +149,10 @@ class _Finding:
 
 def _score(findings: list[_Finding], *, limited: bool, flagged: bool) -> int:
     """Apply fixed rules to the recorded findings. A model never chooses the score."""
-    high = [item for item in findings if item.severity == "High"]
+    # A shared line is not proof that two different high-impact reports are one defect.
+    high = [
+        report for item in findings for report in (item, item.related) if report and report.severity == "High"
+    ]
     if flagged or len(high) > 1 or any(item.category == "Security" for item in high):
         return 1
     if high:
@@ -200,7 +206,8 @@ def _pair(items: list[_Finding]) -> list[_Finding]:
                 for other in paired
                 if item.severity
                 and ":" in location
-                and "[redacted]" not in item.detail + other.detail
+                and not masked_finding(item.detail)
+                and not masked_finding(other.detail)
                 and (other.split()[0], other.category, other.side) == (location, item.category, item.side)
                 and other.related is None
                 and not other.roles & item.roles
@@ -227,7 +234,7 @@ def _findings(results: dict[str, Review], records: dict[str, dict]) -> list[_Fin
             side = anchors.get(location[1], "") if location else ""
             # Compare entire reports before truncation. Redaction may hide distinct issues.
             key = split_finding(raw)[2]
-            previous = seen.get(key) if "[redacted]" not in detail else None
+            previous = seen.get(key) if not masked_finding(detail) else None
             if previous:
                 previous.roles.add(role)
                 if side and previous.side and side != previous.side:
@@ -242,7 +249,7 @@ def _findings(results: dict[str, Review], records: dict[str, dict]) -> list[_Fin
                 continue
             item = _Finding(severity, category, detail, {role}, side)
             items.append(item)
-            if "[redacted]" not in detail:
+            if not masked_finding(detail):
                 seen[key] = item
     items.sort(key=lambda item: (PRIORITY.get(item.severity, 3), item.category != "Security"))
     return _pair(items)
@@ -308,6 +315,8 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
         "",
         f"`{'■' * score}{'□' * (5 - score)}` · {total} · commit `{head[:12]}`",
     ]
+    if any(item.related and item.related.severity == "High" for item in findings):
+        lines.extend(("", "Two high severity reports share a location. Check both before merging."))
     if flagged:
         lines.extend(("", "> [!CAUTION]", "> **Possible credential material in additions.** "))
         lines[-1] += "Inspect privately before merging."
@@ -380,7 +389,7 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
             "- **4** · Only low severity findings, or a partial review with no findings",
             "- **3** · At least one medium or unrated finding",
             "- **2** · One high severity finding",
-            "- **1** · Several high severity findings, a high severity security finding, "
+            "- **1** · Several high severity reports, a high severity security finding, "
             "or possible credentials",
             "",
             "The score summarizes this review. It is not an approval or a substitute for CI or human review.",

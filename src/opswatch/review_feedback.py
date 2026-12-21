@@ -10,7 +10,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from .review_report import split_finding
+from .review_report import masked_finding, split_finding
 from .reviews import review_history
 
 _CHOICES = (None, "confirmed", "false_positive")
@@ -31,7 +31,7 @@ def _finding_id(job, report, index, finding):
     # Exact repeats across roles share a decision. Redaction can make two different issues look alike.
     _, _, detail = split_finding(finding)
     identity = [job["id"], job["pr_url"], job["head_sha"], detail]
-    if "[redacted]" in detail or "[omitted]" in detail:
+    if masked_finding(detail):
         identity.extend([report["role"], index])
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 

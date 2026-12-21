@@ -7,7 +7,7 @@ import { Badge } from '../../components';
 import { keyed, severityTone } from '../../severity';
 import type { CodeReview, FindingAssessment } from '../../types';
 import { ReviewSecurity } from './review-security';
-import { rankedFindings } from './review-triage';
+import { groupFindings } from './review-triage';
 
 const verdicts = {
   pass: { status: 'healthy', label: 'Passed' },
@@ -19,7 +19,7 @@ const visibleOnly = {
   label: 'No findings in visible changes',
 };
 
-type RankedFinding = ReturnType<typeof rankedFindings>[number];
+type RankedFinding = ReturnType<typeof groupFindings>[number]['primary'];
 
 function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
   const client = useQueryClient();
@@ -73,9 +73,11 @@ function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
 function Finding({
   finding,
   expanded,
+  sameLine = false,
 }: {
   readonly finding: RankedFinding;
   readonly expanded: boolean;
+  readonly sameLine?: boolean;
 }) {
   const { raw, severity, category, detail, roles } = finding;
   const rating = finding.assessment ? (
@@ -90,11 +92,11 @@ function Finding({
         : 'Code quality';
   if (severity === 'Unrated')
     return (
-      <li>
+      <>
         <span>{attribution}</span>
         <p>{raw}</p>
         {rating}
-      </li>
+      </>
     );
   const location =
     /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9][\d,–-]*)?) (?:— |(?=\[redacted\]))/.exec(
@@ -103,12 +105,12 @@ function Finding({
   const text = detail.slice(location?.[0].length ?? 0);
   const parts = /^(.*?) Fix: (.*?) Verify: (.+)$/.exec(text);
   return (
-    <li>
+    <>
       <div className="finding-meta">
         <strong className={severityTone(severity)}>
           {severity} · {category}
         </strong>
-        {location ? <code>{location[1]}</code> : null}
+        {location && !sameLine ? <code>{location[1]}</code> : null}
         <span>{attribution}</span>
       </div>
       <p className="finding-problem">{parts ? parts[1] : text}</p>
@@ -127,7 +129,7 @@ function Finding({
         </Disclosure>
       ) : null}
       {rating}
-    </li>
+    </>
   );
 }
 
@@ -138,7 +140,7 @@ function Findings({
   readonly reviews: readonly CodeReview[];
   readonly limited: boolean;
 }) {
-  const items = keyed(rankedFindings(reviews), (finding) => finding.raw);
+  const items = keyed(groupFindings(reviews), ({ primary }) => primary.raw);
   return (
     <div className="review-findings">
       {reviews.map((review) => (
@@ -159,8 +161,15 @@ function Findings({
       ))}
       {items.length ? (
         <ul>
-          {items.map(({ key, item }, index) => (
-            <Finding key={key} finding={item} expanded={index === 0} />
+          {items.map(({ key, item: { primary, related } }, index) => (
+            <li key={key}>
+              <Finding finding={primary} expanded={index === 0} />
+              {related ? (
+                <div className="mt-4 border-l-2 border-border pl-3">
+                  <Finding finding={related} expanded={false} sameLine />
+                </div>
+              ) : null}
+            </li>
           ))}
         </ul>
       ) : null}

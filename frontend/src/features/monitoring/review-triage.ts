@@ -47,6 +47,8 @@ type RankedFinding = ReturnType<typeof parseFinding> & {
   originals: string[];
 };
 
+const masked = /\[(?:redacted|omitted|line omitted)\]/;
+
 // Preserve both independent verdicts, but present one task for an exact repeat.
 // Never combine two reports just because masking left them with identical text.
 export function rankedFindings(reviews: readonly CodeReview[] = []) {
@@ -64,8 +66,7 @@ export function rankedFindings(reviews: readonly CodeReview[] = []) {
           originals: [raw],
         };
         items.push(item);
-        if (!/\[(?:redacted|omitted)\]/.test(parsed.detail))
-          seen.set(parsed.detail, item);
+        if (!masked.test(parsed.detail)) seen.set(parsed.detail, item);
         continue;
       }
       previous.roles.add(review.role);
@@ -88,6 +89,40 @@ export function rankedFindings(reviews: readonly CodeReview[] = []) {
       severities.indexOf(a.severity) - severities.indexOf(b.severity) ||
       Number(b.category === 'Security') - Number(a.category === 'Security'),
   );
+}
+
+// Share a row for the same line and category. Each differently worded report
+// still has its own severity, fix, verification, filter matches and rating.
+export function groupFindings(reviews: readonly CodeReview[]) {
+  type Group = { primary: RankedFinding; related?: RankedFinding };
+  const groups: Group[] = [];
+  const waiting = new Map<string, Group[]>();
+  for (const finding of rankedFindings(reviews)) {
+    const { category, detail, roles } = finding;
+    const location = /^([\w.-]+(?:\/[\w.-]+)*:[1-9]\d{0,8}) — /.exec(detail);
+    if (
+      !location ||
+      roles.size !== 1 ||
+      category === 'Uncategorized' ||
+      masked.test(detail)
+    ) {
+      groups.push({ primary: finding });
+      continue;
+    }
+    const key = location[1] + ' ' + category;
+    const pending = waiting.get(key) ?? [];
+    const other = pending[0];
+    if (other && other.primary.roles.has('bugs') !== roles.has('bugs')) {
+      other.related = finding;
+      pending.shift();
+    } else {
+      const group = { primary: finding };
+      groups.push(group);
+      pending.push(group);
+      waiting.set(key, pending);
+    }
+  }
+  return groups;
 }
 
 export function filterReview(

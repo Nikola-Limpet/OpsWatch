@@ -28,6 +28,11 @@ def split_finding(text: str) -> tuple[str, str, str]:
     return "", "", text.strip()
 
 
+def masked_finding(detail: str) -> bool:
+    """Withheld evidence cannot establish that two reports describe the same issue."""
+    return any(marker in detail for marker in ("[redacted]", "[omitted]", "[line omitted]"))
+
+
 def section_limits(sizes: list[int], budget: int) -> list[int]:
     """Preserve short sections, then divide the remaining space between longer ones."""
     limits = sizes.copy()

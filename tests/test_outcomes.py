@@ -93,12 +93,21 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
                 (
                     "changes_requested",
                     NOW,
-                    metrics(250, prompt_bytes=9876, to_findings_ms=1500),
+                    metrics(
+                        250,
+                        prompt_bytes=9876,
+                        to_findings_ms=1500,
+                        queue_wait_ms=1250,
+                        usage_calls=1,
+                        input_tokens=180,
+                        cached_input_tokens=50,
+                        output_tokens=22,
+                    ),
                     '{"masked_lines":1}',
                     "failed",
                 ),
                 ("partial", NOW, metrics(500, calls=3, citation_retries=1, citation_successes=1), None, None),
-                ("blocked", NOW, metrics(5, over_budget=1, calls=0, batches=0), None, None),
+                ("blocked", NOW, metrics(5, over_budget=1, calls=0, batches=0, queue_wait_ms=0), None, None),
                 ("reviewing", NOW, metrics(0), None, None),
                 ("interrupted", NOW, "not json", "{", None),
                 ("passed", NOW, metrics(True), None, None),
@@ -129,11 +138,18 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "failed_delivery": 1,
         "measured": 3,
         "calls": 5,
+        "usage_calls": 1,
+        "input_tokens": 180,
+        "cached_input_tokens": 50,
+        "output_tokens": 22,
         "batches": 2,
         "citation_retries": 1,
         "citation_successes": 1,
         "over_budget": 1,
         "timed": 2,
+        "timed_queue": 2,
+        "median_queue_wait_ms": 625,
+        "p95_queue_wait_ms": 1250,
         "timed_findings": 1,
         "median_to_findings_ms": 1500,
         "p95_to_findings_ms": 1500,
@@ -143,11 +159,38 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "p95_ms": 500,
         "truncated": False,
     }
+    assert "usage reported for 1/5 calls" in outcomes_text(total)
+    assert "180 input (50 cached)" in outcomes_text(total)
     monkeypatch.setattr("opswatch.outcomes._LIMIT", 1)
     limited = outcomes(config)
     assert limited["current"]["reviews"]["total"] == 1
     assert not limited["previous"]["reviews"]["truncated"]
     assert "latest 1 requests" in outcomes_text(limited)
+
+
+def test_ratings_follow_the_review_cohort_on_correction_and_exclude_orphans(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute("CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT, created REAL)")
+        db.executemany(
+            "INSERT INTO pr_reviews VALUES(?, 'changes_requested', ?)",
+            [(1, NOW - 7 * DAY), (2, NOW - 2), (3, NOW - 1)],
+        )
+        db.execute("CREATE TABLE finding_feedback(review_id INTEGER, decision TEXT, updated REAL)")
+        db.executemany(
+            "INSERT INTO finding_feedback VALUES(?, 'confirmed', ?)",
+            [(1, NOW - 7 * DAY), (2, NOW), (4, NOW)],
+        )
+        db.commit()
+        assert outcomes(config)["previous"]["ratings"]["confirmed"] == 1
+        db.execute(
+            "UPDATE finding_feedback SET decision='false_positive', updated=? WHERE review_id=1", (NOW,)
+        )
+    result = outcomes(config)
+    assert result["previous"]["ratings"] == {"confirmed": 0, "false_positive": 1}
+    assert result["current"]["ratings"] == {"confirmed": 1, "false_positive": 0}
+    monkeypatch.setattr("opswatch.outcomes._LIMIT", 1)
+    assert outcomes(config)["current"]["ratings"] == {"confirmed": 0, "false_positive": 0}
 
 
 def test_only_matched_merged_repairs_can_count_as_verified(config, tmp_path, monkeypatch):

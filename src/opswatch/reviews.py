@@ -815,7 +815,7 @@ class PullRequests:
                     time.time(),
                     json.dumps(reviews),
                     error,
-                    metrics.record(status, job["created"], began),
+                    metrics.record(status, job["created"], began, job["updated"]),
                     _delivery(job, status),
                     identity,
                 ),

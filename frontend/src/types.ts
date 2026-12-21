@@ -184,6 +184,16 @@ export interface ReviewFix extends NightlyJob {
   updated: number;
 }
 export interface PullRequestReview extends NightlyJob {
+  local_metrics?: {
+    queue_wait_ms?: number;
+    elapsed_ms: number;
+    to_findings_ms?: number;
+    calls: number;
+    usage_calls?: number;
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    output_tokens?: number;
+  };
   pr_state?: 'merged' | 'closed' | null;
   open_observed_at?: number | null;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };

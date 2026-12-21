@@ -62,6 +62,7 @@ def _review_rows(db, start, end):
 
 def _reviews(db, start, end):
     counts = Counter()
+    queue = []
     elapsed = []
     to_findings = []
     truncated = False
@@ -80,6 +81,10 @@ def _reviews(db, start, end):
         counts["measured"] += 1
         for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
             counts[key] += values[key]
+        for key in ("usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
+            counts[key] += values.get(key, 0)
+        if "queue_wait_ms" in values:
+            queue.append(values["queue_wait_ms"])
         if status in _FINISHED:
             elapsed.append(values["elapsed_ms"])
         if "prompt_bytes" in values:
@@ -88,6 +93,7 @@ def _reviews(db, start, end):
         if status == "changes_requested" and "to_findings_ms" in values:
             to_findings.append(values["to_findings_ms"])
     mid, p95 = _percentiles(elapsed)
+    queue_mid, queue_p95 = _percentiles(queue)
     findings_mid, findings_p95 = _percentiles(to_findings)
     return {
         **{
@@ -101,6 +107,10 @@ def _reviews(db, start, end):
                 "failed_delivery",
                 "measured",
                 "calls",
+                "usage_calls",
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
                 "batches",
                 "citation_retries",
                 "citation_successes",
@@ -110,6 +120,9 @@ def _reviews(db, start, end):
             )
         },
         "timed": len(elapsed),
+        "timed_queue": len(queue),
+        "median_queue_wait_ms": queue_mid,
+        "p95_queue_wait_ms": queue_p95,
         "median_ms": mid,
         "p95_ms": p95,
         "timed_findings": len(to_findings),
@@ -121,13 +134,19 @@ def _reviews(db, start, end):
 
 def _ratings(db, start, end):
     counts = Counter()
-    if {"updated", "decision"} <= _columns(db, "finding_feedback"):
+    # Attribute a decision to its original review, even after a later correction.
+    if {"review_id", "decision"} <= _columns(db, "finding_feedback") and {
+        "id",
+        "created",
+        "status",
+    } <= _columns(db, "pr_reviews"):
         counts.update(
             dict(
                 db.execute(
-                    "SELECT decision,count(*) FROM finding_feedback "
-                    "WHERE updated>? AND updated<=? GROUP BY decision",
-                    (start, end),
+                    "SELECT decision,count(*) FROM finding_feedback WHERE review_id IN ("
+                    "SELECT id FROM pr_reviews WHERE created>? AND created<=? ORDER BY id DESC LIMIT ?"
+                    ") GROUP BY decision",
+                    (start, end, _LIMIT),
                 )
             )
         )
@@ -212,15 +231,24 @@ def outcomes_text(report):
         reviews, ratings = period["reviews"], period["ratings"]
         scans, fixes, repairs = period["scans"], period["fixes"], period["repairs"]
         verification = period["verification"]
+        usage = (
+            f"{reviews['input_tokens']:,} input ({reviews['cached_input_tokens']:,} cached)"
+            f" · {reviews['output_tokens']:,} output"
+            if reviews["usage_calls"]
+            else "unmeasured"
+        )
         lines += [
             f"{label} {report['days']} days",
             f"  Reviews   {reviews['finished']} of {reviews['total']} finished · {reviews['limited']} limited"
             f" · {reviews['stopped']} stopped · {reviews['failed_delivery']} delivery failures",
+            f"  Queue     median {duration(reviews['median_queue_wait_ms'])}"
+            f" · p95 {duration(reviews['p95_queue_wait_ms'])} · {reviews['timed_queue']} timed jobs",
             f"  Runtime   median {duration(reviews['median_ms'])} · p95 {duration(reviews['p95_ms'])}"
             f" · {reviews['timed']} timed completions",
             f"  Request to findings   median {duration(reviews['median_to_findings_ms'])}"
             f" · p95 {duration(reviews['p95_to_findings_ms'])} · {reviews['timed_findings']} timed reviews",
             f"  Prompt input   {reviews['prompt_bytes']:,} bytes across {reviews['sized']} measured jobs",
+            f"  Tokens    {usage} · usage reported for {reviews['usage_calls']}/{reviews['calls']} calls",
             f"  Calls     {reviews['calls']} across {reviews['measured']} measured jobs"
             f" · {reviews['citation_successes']}/{reviews['citation_retries']} citations corrected"
             f" · {reviews['over_budget']} over budget",

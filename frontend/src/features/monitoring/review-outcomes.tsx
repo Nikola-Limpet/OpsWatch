@@ -12,6 +12,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { request } from '../../api';
+import type { PullRequestReview } from '../../types';
 
 interface Period {
   reviews: {
@@ -23,6 +24,9 @@ interface Period {
     failed_delivery: number;
     measured: number;
     timed: number;
+    timed_queue: number;
+    median_queue_wait_ms: number | null;
+    p95_queue_wait_ms: number | null;
     median_ms: number | null;
     p95_ms: number | null;
     timed_findings: number;
@@ -31,6 +35,10 @@ interface Period {
     prompt_bytes: number;
     sized: number;
     calls: number;
+    usage_calls: number;
+    input_tokens: number;
+    cached_input_tokens: number;
+    output_tokens: number;
     batches: number;
     citation_retries: number;
     citation_successes: number;
@@ -39,7 +47,12 @@ interface Period {
   };
   ratings: { confirmed: number; false_positive: number };
   repairs: { total: number; merged: number };
-  verification: { tracked: number; verified: number; recurred: number; rolled_back: number } | null;
+  verification: {
+    tracked: number;
+    verified: number;
+    recurred: number;
+    rolled_back: number;
+  } | null;
   fixes: { total: number; pushed: number };
   scans: { complete: number; partial: number; stopped: number };
 }
@@ -50,14 +63,55 @@ const periods = [
   { value: '30', label: '30 days' },
 ];
 
-function runtime(ms: number | null) {
+function runtime(ms?: number | null) {
   if (ms == null) return 'Unmeasured';
   if (ms < 1000) return `${ms} ms`;
   if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
+  if (ms >= 3600000) return `${(ms / 3600000).toFixed(1)} h`;
   return `${(ms / 60000).toFixed(1)} min`;
 }
 
-function measurements({ reviews: r, ratings, repairs, verification, fixes, scans }: Period) {
+export function ReviewTiming({
+  metrics: m,
+}: {
+  readonly metrics: NonNullable<PullRequestReview['local_metrics']>;
+}) {
+  return (
+    <Disclosure label="Review time and usage">
+      <div className="space-y-1 text-sm tabular-nums text-muted-foreground">
+        <p>
+          Queue wait · {runtime(m.queue_wait_ms)} · Runtime ·{' '}
+          {runtime(m.elapsed_ms)}
+        </p>
+        {m.to_findings_ms != null && (
+          <p>Request to findings · {runtime(m.to_findings_ms)}</p>
+        )}
+        <p>
+          {m.calls === 0
+            ? 'No reviewer calls'
+            : `Token usage reported for ${m.usage_calls ?? 0} of ${m.calls} calls`}
+        </p>
+        {m.usage_calls ? (
+          <p>
+            {m.input_tokens?.toLocaleString()} input tokens (
+            {m.cached_input_tokens?.toLocaleString()} cached)
+            {' · '}
+            {m.output_tokens?.toLocaleString()} output tokens
+          </p>
+        ) : null}
+      </div>
+    </Disclosure>
+  );
+}
+
+function measurements({
+  reviews: r,
+  ratings,
+  repairs,
+  verification,
+  fixes,
+  scans,
+}: Period) {
   const rated = ratings.confirmed + ratings.false_positive;
   return {
     'Reviews finished': `${r.finished} of ${r.total}`,
@@ -65,9 +119,12 @@ function measurements({ reviews: r, ratings, repairs, verification, fixes, scans
     'Limited coverage': r.limited,
     'Stopped reviews': r.stopped,
     'Failed deliveries': r.failed_delivery,
+    'Timed queue waits': r.timed_queue,
+    'Queue wait · median': runtime(r.median_queue_wait_ms),
+    'Queue wait · p95': runtime(r.p95_queue_wait_ms),
     'Timed completions': r.timed,
     'Median runtime': runtime(r.median_ms),
-    '95th percentile': runtime(r.p95_ms),
+    'Runtime · p95': runtime(r.p95_ms),
     'Timed reviews with findings': r.timed_findings,
     'Request to findings · median': runtime(r.median_to_findings_ms),
     'Request to findings · p95': runtime(r.p95_to_findings_ms),
@@ -76,6 +133,18 @@ function measurements({ reviews: r, ratings, repairs, verification, fixes, scans
       : 'Unmeasured',
     'Reviewer calls': r.measured
       ? `${r.calls} in ${r.measured} jobs`
+      : 'Unmeasured',
+    'Calls reporting usage': r.calls
+      ? `${r.usage_calls ?? 0} of ${r.calls}`
+      : 'Unmeasured',
+    'Reported input tokens': r.usage_calls
+      ? r.input_tokens.toLocaleString()
+      : 'Unmeasured',
+    'Of which cached': r.usage_calls
+      ? r.cached_input_tokens.toLocaleString()
+      : 'Unmeasured',
+    'Reported output tokens': r.usage_calls
+      ? r.output_tokens.toLocaleString()
       : 'Unmeasured',
     'Batches started': r.measured ? r.batches : 'Unmeasured',
     'Citations corrected': r.measured
@@ -91,9 +160,10 @@ function measurements({ reviews: r, ratings, repairs, verification, fixes, scans
     'Review fixes pushed': `${fixes.pushed} of ${fixes.total}`,
     'Incident repairs merged': `${repairs.merged} of ${repairs.total}`,
     'Verified recoveries': verification
-      ? `${verification.verified} of ${repairs.merged} merged` : 'Untracked',
-    'Recurrences': verification?.recurred ?? 'Untracked',
-    'Rollbacks': verification?.rolled_back ?? 'Untracked',
+      ? `${verification.verified} of ${repairs.merged} merged`
+      : 'Untracked',
+    Recurrences: verification?.recurred ?? 'Untracked',
+    Rollbacks: verification?.rolled_back ?? 'Untracked',
     'Complete scans': scans.complete,
     'Partial scans': scans.partial,
     'Stopped scans': scans.stopped,
@@ -145,9 +215,10 @@ function Comparison({
         </TableBody>
       </Table>
       <p className="mt-3 text-xs text-muted-foreground">
-        Jobs use the request date. Ratings and scans use their last update.
-        Ratings cover only findings you marked locally. They never change a
-        verdict or trigger a fix.
+        Jobs and ratings use the request date. Scans use their last update.
+        Queue wait includes retries before the final attempt. Token counts cover
+        only calls that reported usage. Local ratings never change a verdict or
+        trigger a fix.
       </p>
     </>
   );

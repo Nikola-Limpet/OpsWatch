@@ -28,6 +28,7 @@ import { CopyFixBrief } from './copy-fix-brief';
 import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
+import { ReviewTiming } from './review-outcomes';
 import { awaitingSnapshot, RepositorySetup } from './review-setup';
 import { automaticReviewWarnings, fixInProgress, workActive } from './work-status';
 
@@ -516,6 +517,7 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
           job.status === 'reviewing' && (job.review_progress?.batches ?? 1) <= 1
         }
       />
+      {job.local_metrics && <ReviewTiming metrics={job.local_metrics} />}
     </>
   );
 }

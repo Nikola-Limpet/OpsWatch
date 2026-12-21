@@ -1,0 +1,65 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from opswatch import review_metrics
+from opswatch.review_metrics import ReviewMetrics, parse_metrics
+
+USAGE = {"input_tokens": 15, "cached_input_tokens": 5, "output_tokens": 7}
+RECEIPT = json.dumps({"type": "turn.completed", "usage": USAGE})
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        None,
+        b"not text",
+        "",
+        "{}",
+        "[]",
+        "null",
+        "{" + "z" * 1024**2,
+        "{" + "\n" + RECEIPT,
+        RECEIPT + "\n" + RECEIPT,
+        '{"type":"turn.completed","usage":{}}',
+        json.dumps({"type": "item.completed", "text": f"\u2028{RECEIPT}\u2028"}, ensure_ascii=False),
+        *[
+            json.dumps({"type": "turn.completed", "usage": {**USAGE, **bad}})
+            for bad in (
+                {"input_tokens": 3},
+                {"output_tokens": 1.1},
+                {"output_tokens": -2},
+                {"cached_input_tokens": True},
+                {"cached_input_tokens": "5"},
+                {"input_tokens": 2**31},
+                {"input_tokens": None},
+            )
+        ],
+    ],
+)
+def test_unsupported_or_ambiguous_receipts_are_unmeasured(events):
+    metrics = ReviewMetrics(calls=1)
+    metrics.count_usage(events)
+    data = parse_metrics(metrics.record("passed", 5, review_metrics.time.monotonic(), 4))
+    assert data["calls"] == 1 and "usage_calls" not in data
+    assert "input_tokens" not in data and "queue_wait_ms" not in data
+
+
+def test_timing_boundaries_and_combined_receipts(monkeypatch):
+    monkeypatch.setattr(review_metrics, "time", SimpleNamespace(time=lambda: 116.25, monotonic=lambda: 51.25))
+    metrics = ReviewMetrics(calls=3)
+    for events in (RECEIPT, "not JSON", RECEIPT):
+        metrics.count_usage(events)
+    assert metrics.record("queued", 100, 50, 115) is None
+    for start in (False, None, "x", float("nan"), 2**1024):
+        damaged_clock = parse_metrics(metrics.record("changes_requested", start, 50, 115))
+        assert "queue_wait_ms" not in damaged_clock and "to_findings_ms" not in damaged_clock
+    data = parse_metrics(metrics.record("changes_requested", 100, 50, 115))
+    assert (data["queue_wait_ms"], data["elapsed_ms"], data["to_findings_ms"]) == (15000, 1250, 16250)
+    assert data["usage_calls"] == 2 and data["output_tokens"] == 14
+    assert data["input_tokens"] == 30 and data["cached_input_tokens"] == 10
+    for damaged in ({"usage_calls": 4}, {"cached_input_tokens": 31}, {"input_tokens": "private"}):
+        parsed = parse_metrics(json.dumps({**data, **damaged, "queue_wait_ms": False, "body": "private"}))
+        assert "usage_calls" not in parsed and "output_tokens" not in parsed and "queue_wait_ms" not in parsed
+        assert parsed["elapsed_ms"] == 1250 and "private" not in str(parsed)

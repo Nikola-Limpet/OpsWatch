@@ -20,6 +20,18 @@ function dashboard(
     pr_url: 'https://github.com/owner/cart/pull/9',
     status: 'changes_requested',
     updated: 19,
+    local_metrics: local
+      ? {
+          calls: 2,
+          usage_calls: 1,
+          input_tokens: 500,
+          cached_input_tokens: 30,
+          output_tokens: 52,
+          queue_wait_ms: 7200000,
+          elapsed_ms: 90000,
+          to_findings_ms: 7290000,
+        }
+      : undefined,
     reviews: [
       {
         role: 'bugs',
@@ -72,7 +84,26 @@ it('keeps feedback and local analytics off the relay', () => {
     screen.queryByRole('button', { name: 'Compare local outcomes' }),
   ).toBeNull();
   expect(screen.queryByRole('group', { name: 'Local rating' })).toBeNull();
+  expect(
+    screen.queryByRole('button', { name: 'Review time and usage' }),
+  ).toBeNull();
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('separates time in the queue from runtime and labels partial usage', async () => {
+  const user = show();
+  await user.click(
+    screen.getByRole('button', { name: 'Review time and usage' }),
+  );
+  expect(
+    screen.getByText('Queue wait · 2.0 h · Runtime · 1.5 min'),
+  ).toBeVisible();
+  expect(
+    screen.getByText('Token usage reported for 1 of 2 calls'),
+  ).toBeVisible();
+  expect(
+    screen.getByText('500 input tokens (30 cached) · 52 output tokens'),
+  ).toBeVisible();
 });
 
 it('keeps the correct finding after filtering and allows clearing a local rating', async () => {
@@ -148,6 +179,7 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
       failed_delivery: 0,
       measured: 0,
       timed: 0,
+      timed_queue: 0,
       timed_findings: 0,
       sized: 0,
       median_ms: null,
@@ -172,6 +204,13 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
           ...period.reviews,
           measured: 2,
           timed: 2,
+          timed_queue: 2,
+          median_queue_wait_ms: 30000,
+          p95_queue_wait_ms: 60000,
+          usage_calls: 3,
+          input_tokens: 450,
+          cached_input_tokens: 12,
+          output_tokens: 30,
           timed_findings: 1,
           median_to_findings_ms: 240000,
           p95_to_findings_ms: 240000,
@@ -191,6 +230,15 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
     screen.getByRole('button', { name: 'Compare local outcomes' }),
   );
   const table = within(await screen.findByRole('table'));
+  expect(
+    table.getByRole('row', { name: 'Queue wait · median 30.0 s Unmeasured' }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', { name: 'Calls reporting usage 3 of 5 Unmeasured' }),
+  ).toBeVisible();
+  expect(
+    table.getByRole('row', { name: 'Reported input tokens 450 Unmeasured' }),
+  ).toBeVisible();
   expect(
     table.getByRole('row', {
       name: 'Request to findings · median 4.0 min Unmeasured',

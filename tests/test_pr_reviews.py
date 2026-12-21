@@ -1405,6 +1405,50 @@ async def test_busy_mapped_scan_saves_queue_and_receipt_once(workspace, transien
     assert jobs.claim()["number"] == 17
 
 
+async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, monkeypatch):
+    from opswatch.cloud_bridge import relay_snapshot
+    from opswatch.dashboard import snapshot
+    from opswatch.health import health_report
+    from opswatch.outcomes import outcomes
+
+    config, store, jobs = workspace
+    jobs.enqueue("web", 17)
+    with store.db as db:
+        db.execute("UPDATE pr_reviews SET created=created-7200")
+
+    async def runner(argv, **kwargs):
+        result = await commands.run(argv, **kwargs)
+        if argv[0] != "codex":
+            return result
+        assert "--json" in argv and "--output-last-message" in argv
+        if len(commands.prompts) == 2:
+            return "unavailable"
+        return (
+            '{"type":"item.completed","item":{"text":"private-marker"}}\n'
+            '{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":234,'
+            '"output_tokens":100,"extra":"private-marker"}}\n'
+        )
+
+    monkeypatch.setattr("opswatch.reviews.run", runner)
+    job = jobs.claim()
+    await jobs.execute(job)
+    local = snapshot(config, include_feedback=True)["pr_reviews"][0]
+    assert local["status"] == "passed"
+    measurements = local["local_metrics"]
+    assert measurements["queue_wait_ms"] == round(1000 * (job["updated"] - job["created"]))
+    assert measurements["elapsed_ms"] < 7200000 <= measurements["queue_wait_ms"]
+    assert "to_findings_ms" not in measurements
+    assert measurements["calls"] == 2 and measurements["usage_calls"] == 1
+    assert measurements["input_tokens"] == 500 and measurements["cached_input_tokens"] == 234
+    assert measurements["output_tokens"] == 100
+    for result in (health_report(config)["review_metrics"], outcomes(config)["current"]["reviews"]):
+        assert result["usage_calls"] == 1 and result["input_tokens"] == 500 and result["timed_queue"] == 1
+    assert "private-marker" not in store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    for public in (snapshot(config), relay_snapshot(config)):
+        assert "local_metrics" not in json.dumps(public)
+        assert "input_tokens" not in json.dumps(public)
+
+
 async def test_health_aggregates_only_numeric_local_metrics(workspace, commands):
     from opswatch.health import health_report
 

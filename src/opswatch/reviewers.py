@@ -145,7 +145,7 @@ def _invalid_response(exc):
     return "returned an invalid structured report. Check the output schema before requesting another review"
 
 
-async def _run_review(role, prompt, batch, config, model, env, runner):
+async def _run_review(role, prompt, batch, config, model, env, runner, metrics):
     try:
         with tempfile.TemporaryDirectory(prefix="opswatch-review-") as directory:
             schema, report = Path(directory) / "schema.json", Path(directory) / "result.json"
@@ -155,13 +155,14 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
                 output = await runner.review(role, prompt, schema, model, config)
                 report_data = response.model_validate(output)
             else:
-                await runner(
+                events = await runner(
                     [
                         "codex",
                         "exec",
                         "--ignore-user-config",
                         "--ignore-rules",
                         "--ephemeral",
+                        "--json",
                         "--no-subagents",
                         "--skip-git-repo-check",
                         "--sandbox",
@@ -189,6 +190,7 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
                     stdin=prompt,
                     timeout=config.repair.timeout_seconds,
                 )
+                metrics.count_usage(events)
                 report_data = response.model_validate_json(report.read_bytes())
             if len(report_data.findings) > Review.max_findings:
                 return _blocked(
@@ -485,7 +487,9 @@ async def _review_batches(
             for role, reports in by_role.items():
                 prompt = _prompt(role, prepared, context, reports)
                 metrics.count_call(prompt)
-                tasks[role] = group.create_task(_run_review(role, prompt, batch, config, model, env, runner))
+                tasks[role] = group.create_task(
+                    _run_review(role, prompt, batch, config, model, env, runner, metrics)
+                )
         invalid = {}
         failed = False
         for role, task in tasks.items():
@@ -518,7 +522,7 @@ async def _review_batches(
             )
             metrics.count_call(prompt)
             metrics.citation_retries += 1
-            corrected = await _run_review(role, prompt, batch, config, model, env, runner)
+            corrected = await _run_review(role, prompt, batch, config, model, env, runner, metrics)
             corrected.pop("_citation", None)
             retry_failed = corrected.pop("execution_failed", False)
             corrected_controls = sorted(

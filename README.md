@@ -132,8 +132,8 @@ not refresh this heartbeat. Collection and processing results expire after three
 intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
 coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
 Vercel health URLs and unavailable query statistics. It expects a heartbeat in the last
-60 seconds for enabled repairs, automatic PR reviews and queued or running PR reviews,
-repository scans or Studio work.
+60 seconds for enabled repairs, automatic PR reviews and queued or running PR reviews
+or repository scans. Studio work uses a 30-second limit.
 It flags saved monitor settings that need a restart, unavailable standalone Telegram
 commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
@@ -284,18 +284,44 @@ uv run opswatch reviews
 Activation records existing PRs without reviewing them. The worker checks every two
 minutes while online. By default, manual and automatic requests share four PR reviews
 per rolling 24 hours. One PR revision uses one slot and two Codex calls per batch.
-A diff near the 32 MiB input limit can use hundreds of calls. Excess automatic requests
+By default a request can use 16 batches and one extra call to correct an invalid citation,
+up to 33 calls in total. Larger requests stop before inference. Excess automatic requests
 wait for capacity. Run
 `uv run opswatch auto-reviews off` to stop discovery and pending comments. See the
 [review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
 drafts, revision checks and delivery retries.
 
-For local performance data, `opswatch health --json` includes `review_metrics` once
+### Compare local outcomes
+
+Open **Compare local outcomes** in Agent reviews or run `opswatch outcomes --days 7`
+to compare the last week with the previous week. Use `--days 30` for two 30-day
+windows or `--json` for the numbers. **Review time and usage** shows the breakdown
+for each measured request.
+
+- Queue time runs from request to final claim, including quota waits and earlier
+  GitHub read retries. Runtime covers the last attempt. Request to findings ends
+  at the revision-checked verdict, before GitHub delivery.
+- Token counts come from [Codex CLI completion events](https://developers.openai.com/codex/noninteractive).
+  Cached input is part of total input. Missing or ambiguous receipts, including
+  Nightly calls, stay unmeasured. Check the number of reporting calls before
+  comparing totals. Prompt bytes describe input size only. No billing estimate is made.
+- Mark individual findings **Confirmed** or **False positive** on this machine.
+  Select the same rating again to clear it. Editing a rating updates the original
+  review period. Ratings never change the verdict or start a fix. Unrated findings
+  do not count toward either label.
+- Counts reflect retained records. Jobs use the request date and scans use their
+  last update. A merge only counts as a verified recovery after deployment and
+  observation. Time saved and real-world accuracy require separate evidence.
+
+`opswatch health --json` includes `review_metrics` once
 a PR review finishes. Totals cover up to 1,000 recent requests, including blocked
 requests. Divide `elapsed_ms` by `reviews` for mean worker time including GitHub
 reads. `batches` and `calls` count attempts, including failed reviewer calls.
 `citation_retries`, `citation_successes` and `over_budget` count extra attempts,
-accepted corrections and batch-limit rejections. These counts stay local.
+accepted corrections and batch-limit rejections. `timed_queue` and `usage_calls`
+are the sample counts for queue time and tokens. Review measurements and ratings
+stay in local SQLite and are omitted from comments and the cloud relay. No CLI
+event logs or prompts are saved with the measurements.
 
 ## Repository security
 

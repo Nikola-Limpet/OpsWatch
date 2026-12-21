@@ -43,6 +43,7 @@ from .repairs import Repairs, missing_failure_evidence, requires_local_review, r
 from .repository_scans import RepositoryScans
 from .review_feedback import attach_assessments, save_assessment, valid_assessment
 from .review_fixes import REVIEW_REF, ReviewFixes, fix_snapshot
+from .review_metrics import attach_metrics
 from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
 from .storage import Store, retry_write
@@ -455,6 +456,7 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
                 attach_threads(db, repairs, review_data["pr_reviews"])
             if include_feedback:
                 attach_assessments(db, review_data["pr_reviews"])
+                attach_metrics(db, review_data["pr_reviews"])
     else:
         review_data = review_snapshot(config, None)
     monitor = monitor_status(heartbeat, now)

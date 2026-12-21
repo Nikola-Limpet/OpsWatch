@@ -163,6 +163,65 @@ async def test_automatic_review_commits_result_before_one_pinned_delivery(accoun
     assert jobs.claim()["expected_head"] == "f" * 40
 
 
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("reviews", "{"),
+        ("reviews", "null"),
+        ("reviews", '["private fragment"]'),
+        ("review_progress", '{"batches":1}'),
+        ("review_progress", "[]"),
+    ],
+)
+async def test_damaged_delivery_stays_local_and_does_not_block_the_next(
+    account, reviewer, publisher, monkeypatch, column, value
+):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+    await jobs.execute(jobs.claim())
+    with jobs.db as db:
+        db.execute(f"UPDATE pr_reviews SET {column}=?", (value,))
+    await deliver_one(jobs)
+    publisher.assert_not_called()
+    item = public(jobs)["pr_reviews"][0]
+    assert item["status"] == "blocked"
+    assert item["comment_status"] == "skipped"
+    assert "unreadable" in item["error"]
+    assert "private fragment" not in str(item)
+    # Another valid pending job must still be delivered.
+    revision = Revision(BASE, "f" * 40, 1, "release/next", 1, 1)
+    set_head(repos, revision.head)
+    await scan(jobs)
+    monkeypatch.setattr(jobs, "_revision", AsyncMock(return_value=revision))
+    await jobs.execute(jobs.claim())
+    await deliver_one(jobs)
+    publisher.assert_awaited_once()
+    assert publisher.await_args.args[3] == revision.head
+
+
+async def test_broken_reviewer_subtask_blocks_one_job_without_replaying_it(account, reviewer, publisher):
+    jobs, repos, _ = account
+    set_head(repos)
+    await scan(jobs)
+
+    async def broken(*args, before_start, **kwargs):
+        before_start()
+        raise ExceptionGroup("private review", [TypeError("private response")])
+
+    reviewer.side_effect = broken
+    await jobs.execute(jobs.claim())
+    await scan(jobs)
+    await deliver_one(jobs)
+    assert jobs.claim() is None
+    reviewer.assert_awaited_once()
+    publisher.assert_not_called()
+    item = public(jobs)["pr_reviews"][0]
+    assert item["status"] == "blocked"
+    assert item["comment_status"] == "skipped"
+    assert "private" not in str(item)
+
+
 async def test_quota_keeps_newest_revision_and_preserves_backlog_across_scans(account):
     jobs, repos, _ = account
     jobs.config.repair.max_reviews_per_day = 1

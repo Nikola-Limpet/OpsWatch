@@ -205,7 +205,7 @@ destination tracking is cancelled on upgrade. Confirm the mapping and queue it a
 If a request becomes ineligible during a push, inspect the recorded branch before retrying.
 
 Setup and checks use a private home directory for each job. Put dependency installation in the
-configured setup commands. The coding agent uses the saved Codex login and runs shell commands
+configured setup commands. By default, the coding agent uses the saved Codex login and runs shell commands
 with networking disabled. GitHub credentials are reserved for the controller's GitHub operations.
 Use trusted repositories and commands. Setup and checks still run locally under the worker's
 operating-system account, with its file access and network privileges.
@@ -216,6 +216,23 @@ trigger CI before draft review. Keep [workflow permissions](https://docs.github.
 narrow even for ordinary application patches. The controller pushes one commit containing
 the validated tree on the original base. The draft describes the incident
 reference and check count. Review the detailed summary and command list locally before merging.
+
+### Open a thread in T3 Code Nightly
+
+On the local dashboard, open **Agent work** or **Agent reviews** and choose **Coding**,
+**Bug review** or **Quality & security** under **Open in T3 Code Nightly**. The browser
+may ask to open the desktop app. Each reviewer keeps one thread across batches. A new
+review round has its own links. Jobs without a recorded thread have no links.
+
+For desktop routing, install Nightly’s bundled CLI at `~/.t3/bin/t3` and keep the app
+running. Set `OPSWATCH_CODING_BACKEND=t3-nightly` on the repair worker for coding.
+Set `OPSWATCH_NIGHTLY_REVIEW_PROJECT` to the ID of a dedicated empty Nightly project
+on both workers for reviews. Restart the affected workers when idle.
+
+Nightly runs with full desktop access and retains prompts in thread history. The
+diff-only review instructions do not enforce a read-only sandbox. A worker timeout
+or cancellation can leave the desktop turn running. Check its thread before retrying.
+The cloud dashboard does not receive these thread links.
 
 ## Pull request reviews
 

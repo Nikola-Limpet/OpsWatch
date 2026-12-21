@@ -76,7 +76,12 @@ export interface CodeReview {
   summary: string;
   findings: string[];
 }
+export type NightlyThreads = Partial<
+  Record<'coding' | 'bugs' | 'quality' | 'bugs2' | 'quality2', string>
+>;
+
 export interface ReviewFix {
+  nightly_threads?: NightlyThreads;
   id: string;
   status:
     | 'queued'
@@ -101,6 +106,7 @@ export interface ReviewFix {
 }
 export interface PullRequestReview {
   pr_state?: 'merged' | 'closed' | null;
+  nightly_threads?: NightlyThreads;
   id: string;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };
   automatic?: boolean;
@@ -173,6 +179,7 @@ export interface RepositoryScan {
   findings?: ScanFinding[];
 }
 export interface Repair {
+  nightly_threads?: NightlyThreads;
   id: string;
   incident: string;
   status: string;

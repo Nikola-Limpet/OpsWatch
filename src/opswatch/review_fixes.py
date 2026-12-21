@@ -42,6 +42,33 @@ FIX_REJECTED = (
 _SHA = re.compile(r"[a-f0-9]{40}")
 
 
+def _authored_by(info: dict, login: str) -> bool:
+    """Require affirmative author evidence for the PR and every commit, including the tip."""
+
+    def matches(author):
+        return (
+            isinstance(author, dict)
+            and isinstance(author.get("login"), str)
+            and author["login"].casefold() == login
+        )
+
+    commits = info.get("commits")
+    # gh lists at most 100 commits. A longer list may hide another author.
+    if not matches(info.get("author")) or not isinstance(commits, list) or not 0 < len(commits) < 100:
+        return False
+    verified = set()
+    for commit in commits:
+        if not isinstance(commit, dict):
+            return False
+        oid, authors = commit.get("oid"), commit.get("authors")
+        if not isinstance(oid, str) or not _SHA.fullmatch(oid) or oid in verified:
+            return False
+        if not isinstance(authors, list) or not authors or not all(map(matches, authors)):
+            return False
+        verified.add(oid)
+    return info["headRefOid"] in verified
+
+
 def configured_steps(config, github: str, base: str | None = None):
     """Find local setup and checks. A repository known only by its account has none."""
     matches = [r for r in config.repair.repositories if r.github.casefold() == github.casefold()]
@@ -238,23 +265,7 @@ class ReviewFixWorker(RepairWorker):
         # Setup and checks run the branch's code on this machine. Only run code the
         # signed-in account wrote: another collaborator's PR is fixed locally by hand.
         login = (await self._account(command, github_env))[0].casefold()
-        commits = info.get("commits")
-        authors = [
-            str(author.get("login") or "").casefold()
-            for commit in commits
-            if isinstance(commits, list) and isinstance(commit, dict)
-            for author in (commit.get("authors") or [{}])
-            if isinstance(author, dict)
-        ]
-        if (
-            str((info.get("author") or {}).get("login") or "").casefold() != login
-            or not isinstance(commits, list)
-            or not commits
-            # gh lists at most 100 commits. A longer list may hide another author.
-            or len(commits) >= 100
-            or not authors
-            or any(author != login for author in authors)
-        ):
+        if not _authored_by(info, login):
             raise ValueError(
                 f"Only pull requests whose commits are all by the signed-in account can be fixed here. "
                 f"{self.UNPUBLISHED}"
@@ -299,8 +310,13 @@ class ReviewFixWorker(RepairWorker):
 
     async def _account(self, command, github_env) -> tuple[str, int]:
         user = json.loads(await command(["gh", "api", "user"], environment=github_env))
-        login, number = user.get("login"), user.get("id")
-        if type(number) is not int or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", str(login)):
+        login, number = (user.get("login"), user.get("id")) if isinstance(user, dict) else (None, None)
+        if (
+            type(number) is not int
+            or number <= 0
+            or not isinstance(login, str)
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
+        ):
             raise ValueError(f"Could not verify the signed-in GitHub account. {self.UNPUBLISHED}")
         return login, number
 

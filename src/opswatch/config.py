@@ -257,6 +257,31 @@ class Config(Model):
         return next(a for a in getattr(self, f"{target.kind}_accounts") if a.name == target.account)
 
 
+def relay_origin(url: str) -> str:
+    """Accept only an origin, with HTTP restricted to local development."""
+    try:
+        parsed = urlsplit(url)
+        valid = (
+            parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+            and parsed.path in {"", "/"}
+            and not any(c.isspace() or c in "\\?#" or ord(c) < 32 for c in url)
+            and (
+                parsed.scheme == "https"
+                or (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"})
+            )
+        )
+        _ = parsed.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Relay URL must be an HTTPS origin without credentials or query parameters")
+    return url.rstrip("/")
+
+
 def secret(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:

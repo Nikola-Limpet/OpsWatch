@@ -21,6 +21,8 @@ from .account_reviews import (
 )
 from .codex_runtime import codex_model
 from .config import Config
+from .nightly_links import ThreadLinks
+from .nightly_reviews import review_runner
 from .process import run
 from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
@@ -45,13 +47,35 @@ def _repositories(config):
     return {repo.id: repo for repo in config.repair.repositories if repo.id in enabled}
 
 
+def saved_review(row):
+    """Decode a single job without letting damaged records break the entire queue."""
+    try:
+        reports = json.loads(row["reviews"])
+        progress = (
+            json.loads(row["review_progress"])
+            if "review_progress" in row.keys() and row["review_progress"]
+            else None
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("Unreadable review data") from None
+    if not isinstance(reports, list) or not all(isinstance(report, dict) for report in reports):
+        raise ValueError("Invalid review reports")
+    if progress is not None and (
+        not isinstance(progress, dict)
+        or not {"masked_lines", "omitted_files"} <= progress.keys()
+        or any(type(v) is not int or v < 0 for v in progress.values())
+    ):
+        raise ValueError("Invalid review progress")
+    return reports, progress
+
+
 def _public(row):
-    reports = json.loads(row["reviews"])
-    progress = (
-        json.loads(row["review_progress"])
-        if "review_progress" in row.keys() and row["review_progress"]
-        else None
-    )
+    status, error = row["status"], row["error"]
+    try:
+        reports, progress = saved_review(row)
+    except ValueError:
+        reports, progress = [], None
+        status, error = "blocked", "Saved review data is unreadable. Request a new review."
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -63,7 +87,7 @@ def _public(row):
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
-            "status": row["status"],
+            "status": status,
             "superseded": "latest_id" in row.keys() and row["id"] != row["latest_id"],
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
@@ -72,7 +96,7 @@ def _public(row):
             "review_progress": progress,
             "coverage_limited": any(r.get("coverage_limited") for r in reports)
             or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),
-            "error": row["error"],
+            "error": error,
         }
     )
 
@@ -557,7 +581,11 @@ class PullRequests:
                 model,
                 patch,
                 context,
-                runner=run,
+                runner=review_runner(
+                    run,
+                    f"{job['github']} PR #{job['number']} · {job['id']}",
+                    ThreadLinks(self.store, job["id"]),
+                ),
                 before_start=begin_review,
                 allow_partial=True,
                 on_progress=progress,
@@ -572,6 +600,10 @@ class PullRequests:
             raise
         except (ValueError, OSError, RuntimeError) as exc:
             status, error = self._failure(job, started, exc)
+        except (LookupError, TypeError, AttributeError, OverflowError, ExceptionGroup):
+            # A malformed response from one reviewer must not cancel a concurrent scan
+            # or trigger another paid run. Diagnostics may include private source.
+            status, error, reviews = "blocked", "The review could not finish. Request a new review.", []
         finally:
             await write_row(
                 self.db,

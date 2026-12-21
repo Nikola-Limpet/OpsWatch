@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from itertools import batched
+from itertools import batched, islice
 
 import yaml
 
@@ -239,6 +239,15 @@ class PullRequests:
                 "ON pr_reviews(github COLLATE NOCASE,number,pr_state)"
             )
 
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_refresh_account ON pr_reviews(github COLLATE NOCASE,number) "
+                "WHERE pr_state IS NOT 'merged'"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_refresh_service ON pr_reviews("
+                "github COLLATE NOCASE,repository,base,number) WHERE pr_state IS NOT 'merged'"
+            )
+
     def _last_observation(self, github, number):
         """Read the PR-wide lifecycle under the caller's write lock."""
         row = self.db.execute(
@@ -336,35 +345,62 @@ class PullRequests:
             return PullRequests._select_targets(db, mapped, open_keys, cursor)
 
     @staticmethod
+    def _target_query(mapping):
+        repository, github, base = mapping
+        query = "SELECT number FROM pr_reviews WHERE github=? COLLATE NOCASE AND pr_state IS NOT 'merged'"
+        if base:
+            return query + " AND repository=? AND base=?", (github, repository, base)
+        return query, (github,)
+
+    @staticmethod
+    def _direct_numbers(db, mapping, open_keys, lower, upper):
+        query, params = PullRequests._target_query(mapping)
+        query += " AND number>? AND number<=? ORDER BY number LIMIT 1"
+        # Seek past every revision of the preceding PR in one index lookup.
+        remaining = STATE_LOOKUPS_PER_SCAN
+        while remaining and (row := db.execute(query, (*params, lower, upper)).fetchone()):
+            lower = row[0]
+            key = (mapping[1].casefold(), lower)
+            if key not in open_keys:
+                yield key
+                remaining -= 1
+
+    @staticmethod
     def _select_targets(db, mapped, open_keys, cursor):
-        cursor_repo, cursor_number = cursor or ("", 0)
-        # The dashboard truncates both history and failed deliveries. Select only
-        # distinct PR keys here, without loading reports or holding a read cursor
-        # across GitHub calls. Inventory matches do not consume lookup slots.
-        rows = db.execute(
-            """WITH mapped(repository,github,base) AS (
-                   SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
-                   FROM json_each(?)
-               ), targets AS (
-                   SELECT lower(m.github) AS github, r.number, min(m.repository) AS repository
-                   FROM mapped m JOIN pr_reviews r ON r.github=m.github COLLATE NOCASE
-                   WHERE (m.base='' OR (m.repository=r.repository AND m.base=r.base))
-                     AND r.pr_state IS NOT 'merged'
-                   GROUP BY lower(m.github), r.number
-               )
-               SELECT github, number, repository FROM targets
-               ORDER BY (github, number) <= (?, ?), github, number""",
-            (json.dumps(mapped), cursor_repo, cursor_number),
-        )
-        mappings = {mapping[0]: mapping for mapping in mapped}
-        matches, direct = [], []
-        for github, number, repository in rows:
-            key = (github, number)
-            if key in open_keys:
-                matches.append((key, mappings[repository]))
-            elif len(direct) < STATE_LOOKUPS_PER_SCAN:
-                direct.append((key, mappings[repository]))
-        return matches, direct
+        by_github = {}
+        for mapping in sorted(mapped):
+            by_github.setdefault(mapping[1].casefold(), []).append(mapping)
+        matches = []
+        for key in sorted(open_keys):
+            for mapping in by_github.get(key[0], ()):
+                query, params = PullRequests._target_query(mapping)
+                if db.execute(query + " AND number=? LIMIT 1", (*params, key[1])).fetchone():
+                    matches.append((key, mapping))
+                    break
+
+        direct = PullRequests._direct_targets(db, by_github, open_keys, cursor)
+        return matches, list(islice(direct, STATE_LOOKUPS_PER_SCAN))
+
+    @staticmethod
+    def _target_ranges(repositories, cursor):
+        """Walk the tail first, then wrap through the cursor exactly once."""
+        repo, number = cursor or ("", 0)
+        for github in repositories:
+            if github >= repo:
+                yield github, number if github == repo else 0, 2**63 - 1
+        for github in repositories:
+            if github > repo:
+                break
+            yield github, 0, number if github == repo else 2**63 - 1
+
+    @staticmethod
+    def _direct_targets(db, by_github, open_keys, cursor):
+        for github, lower, upper in PullRequests._target_ranges(sorted(by_github), cursor):
+            candidates = {}
+            for mapping in by_github[github]:
+                for key in PullRequests._direct_numbers(db, mapping, open_keys, lower, upper):
+                    candidates.setdefault(key, mapping)
+            yield from sorted(candidates.items())
 
     async def _apply_inventory(self, matches, open_keys, since):
         for batch in batched(matches, STATE_BATCH_SIZE):

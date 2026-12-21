@@ -802,6 +802,8 @@ async def test_history_selection_allows_heartbeat_and_limits_lookups(flow, monke
         assert reader is not db
         loop.call_soon_threadsafe(heartbeat.set)
         assert heartbeat.wait(timeout=3)
+        # Abort a full history walk or sort, even if only four results are returned.
+        reader.set_progress_handler(lambda: 1, 2000)
         return select(reader, *args)
 
     async def view(args, **kwargs):
@@ -811,7 +813,11 @@ async def test_history_selection_allows_heartbeat_and_limits_lookups(flow, monke
     monkeypatch.setattr(PullRequests, "_select_targets", staticmethod(check_heartbeat))
     monkeypatch.setattr("opswatch.reviews.run", view)
     await requests.refresh_states({}, 123)
-    assert len(calls) == 4
+    await requests.refresh_states({}, 123)
+    assert calls == [str(number) for number in range(10, 18)]
+    requests._state_cursor = ("owner/web", 1008)
+    await requests.refresh_states({}, 123)
+    assert calls[-4:] == ["1009", "1010", "10", "11"]
 
 
 async def test_cancelled_fix_lookup_cannot_settle_reviews(flow, monkeypatch):

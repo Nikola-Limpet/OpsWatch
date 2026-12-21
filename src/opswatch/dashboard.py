@@ -47,6 +47,7 @@ from .reviews import PullRequests, review_snapshot
 from .selection import projects, refresh_selection, set_selection
 from .storage import Store
 from .studio_api import read_studio_action
+from .verification import load_read_only_timelines, valid_sha
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
@@ -125,6 +126,10 @@ def public_repair(job: dict) -> dict:
         details["reviewable"] = reviewable_outcome(job)
         if not job.get("destination"):
             details["legacy_destination"] = True
+    if merge_sha := valid_sha(job.get("merge_commit_sha")):
+        details["merge_commit_sha"] = merge_sha
+    if type(job.get("merged_at")) in (int, float) and job["merged_at"] > 0:
+        details["merged_at"] = job["merged_at"]
     return sanitize(
         {
             "id": job["id"],
@@ -393,6 +398,7 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
     state = {}
     investigations = []
     repair_incidents = []
+    now = time.time()
     database = Path(config.data_dir).resolve() / "opswatch.sqlite3"
     if database.exists():
         # A separate read-only connection per request coexists with the running monitor.
@@ -430,6 +436,20 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
                 )
                 incidents = [incident_record(r, config) for r in rows]
             repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
+            if targets:
+                timelines, verifications = load_read_only_timelines(
+                    db,
+                    config,
+                    [*incidents, *repair_incidents],
+                    now,
+                    repair_ids=[job["id"] for job in repairs],
+                )
+                for item in (*incidents, *repair_incidents):
+                    if timeline := timelines.get(item["ref"]):
+                        item["timeline"] = timeline
+                for job in repairs:
+                    if verification := verifications.get(job["id"]):
+                        job["verification"] = verification
             investigations = _recent_investigations(db, targets)
             if include_nightly:
                 attach_threads(db, repairs, review_data["pr_reviews"])
@@ -437,7 +457,6 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
                 attach_assessments(db, review_data["pr_reviews"])
     else:
         review_data = review_snapshot(config, None)
-    now = time.time()
     monitor = monitor_status(heartbeat, now)
     live = monitor == "running"
     services, queries = [], []
@@ -582,7 +601,13 @@ def application(config: Config) -> FastAPI:
                     db.row_factory = sqlite3.Row
                     row = db.execute("SELECT * FROM incidents WHERE id=?", (int(ref[3:]),)).fetchone()
                     if row and any(t.id == row["target"] and t.enabled for t in config.targets):
-                        return JSONResponse(incident_record(row, config))
+                        record = incident_record(row, config)
+                        timelines, _ = load_read_only_timelines(
+                            db, config, [record], time.time(), include_summaries=False
+                        )
+                        if timeline := timelines.get(record["ref"]):
+                            record["timeline"] = timeline
+                        return JSONResponse(record)
             except sqlite3.Error:
                 return JSONResponse({"error": "Monitor data is temporarily unavailable."}, status_code=503)
         return JSONResponse({"error": "Incident not found"}, status_code=404)

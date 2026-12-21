@@ -296,7 +296,22 @@ async def execute(args, config: Config, store: Store):
             queue = ReviewFixes if args.id.upper().startswith("FX-") else Repairs
             print(repair_message(queue(config, store).cancel(args.id.upper())))
         else:
-            jobs = Repairs(config, store).list() + ReviewFixes(config, store).list()
+            import time
+
+            from .verification import load_read_only_timelines
+
+            jobs = Repairs(config, store).list()
+            _, verifications = load_read_only_timelines(
+                store.db,
+                config,
+                [],
+                time.time(),
+                repair_ids=[job["id"] for job in jobs],
+            )
+            for job in jobs:
+                if verification := verifications.get(job["id"]):
+                    job["verification"] = verification
+            jobs = jobs + ReviewFixes(config, store).list()
             print("\n\n".join(repair_message(j) for j in jobs) or "No repair jobs.")
     elif args.command == "discover":
         targets, inventory = await discover(config, args.providers)
@@ -348,6 +363,15 @@ async def execute(args, config: Config, store: Store):
         if args.command == "diagnose":
             print(await agent.diagnose("Suggest a fix for this incident.", item))
         else:
+            import time
+
+            from .verification import load_read_only_timelines
+
+            timelines, _ = load_read_only_timelines(
+                store.db, config, [item], time.time(), include_summaries=False
+            )
+            if timeline := timelines.get(item["ref"]):
+                item = {**item, "timeline": timeline}
             print(plain(incident_message(item, config)))
     elif args.command == "model":
         print(agent.set_model(args.id) if args.id else agent.model())

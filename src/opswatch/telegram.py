@@ -116,7 +116,8 @@ class Telegram:
                         ):
                             self.store.delivered(row["id"])
                             continue
-                        item = {**current, "event": item.get("event")}
+                        preserved = {k: item[k] for k in ("event", "recurrence") if k in item}
+                        item = {**current, **preserved}
                         if not Notifications(self.config, self.store).eligible(item):
                             self.store.delivered(row["id"])
                             continue

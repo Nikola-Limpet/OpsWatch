@@ -19,6 +19,10 @@ import {
   RepairOutcome,
   originalEvidence,
 } from './repair-outcome';
+import {
+  IncidentTimelineSection,
+  verificationTone,
+} from './incident-timeline';
 import { action, request, useSnapshot } from '../../api';
 import {
   age,
@@ -407,10 +411,19 @@ export function IncidentsPage({
                       : ''}
                   </span>
                   {job ? (
-                    <Badge
-                      status={jobPresentation(job).tone}
-                      label={jobPresentation(job).label}
-                    />
+                    job.status === 'merged' && job.verification ? (
+                      <Badge
+                        status={verificationTone(job.verification.status)}
+                        label={job.verification.label}
+                      />
+                    ) : (
+                      <Badge
+                        status={jobPresentation(job).tone}
+                        label={jobPresentation(job).label}
+                      />
+                    )
+                  ) : incident.timeline?.status === 'recurred' ? (
+                    <Badge status="critical" label="Recurred" />
                   ) : (
                     <Badge
                       status={monitoring ? 'warning' : incidentState(incident)}
@@ -726,6 +739,11 @@ function IncidentDetail({
             <output>{repair.message}</output>
           </p>
         ) : null}
+        <IncidentTimelineSection
+          timeline={item.timeline}
+          timezone={data.timezone}
+          onSelect={onSelect}
+        />
         {repair.job ? (
           <section className="detail-section repair-section">
             <div className="section-heading">

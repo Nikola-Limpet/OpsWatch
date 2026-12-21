@@ -1,7 +1,8 @@
 import { CopyableCode } from '@/components/copy-button';
 import { Hint } from '@/components/hint';
-import { External, safeURL } from '../../components';
+import { Badge, External, safeURL } from '../../components';
 import type { Incident, PullRequestReview, Repair } from '../../types';
+import { RevisionValue, verificationTone } from './incident-timeline';
 import { NightlyThreadLinks } from './nightly-threads';
 import { repairNextStep } from './repair-next-step';
 import { ReviewFindings } from './review-findings';
@@ -173,6 +174,37 @@ export function RepairOutcome({
             </Hint>
           </CopyableCode>
         </p>
+      ) : null}
+      {job.merge_commit_sha ? (
+        <p className="agent-summary">
+          Merge commit{' '}
+          <Hint label={job.merge_commit_sha}>
+            <code>{job.merge_commit_sha.slice(0, 8)}</code>
+          </Hint>
+          .
+        </p>
+      ) : null}
+      {job.verification ? (
+        <div className="agent-summary timeline-verification-inline">
+          <div className="timeline-verification-inline-head">
+            <Badge
+              status={verificationTone(job.verification.status)}
+              label={job.verification.label}
+            />
+            {job.verification.provider_revision ? (
+              <RevisionValue revision={job.verification.provider_revision} />
+            ) : null}
+          </div>
+          {job.verification.summary ? <p>{job.verification.summary}</p> : null}
+          {job.verification.last_known_working_revision ? (
+            <p>
+              Last known working revision:{' '}
+              <RevisionValue
+                revision={job.verification.last_known_working_revision}
+              />
+            </p>
+          ) : null}
+        </div>
       ) : null}
       <ReviewFindings
         reviews={job.reviews}

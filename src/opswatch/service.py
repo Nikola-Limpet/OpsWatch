@@ -20,6 +20,7 @@ from .selection import refresh_selection
 from .storage import QUIET_KINDS, QUIET_SECONDS, Store, retry_write
 from .telegram import Telegram
 from .types import Observation
+from .verification_delay import clear_verified, defer_verification, pending_verification
 
 log = logging.getLogger("opswatch")
 
@@ -131,9 +132,8 @@ class Service:
             except sqlite3.OperationalError as error:
                 if not _database_busy(error):
                     raise
-                # An outstanding writer also prevents recording the deferral in
-                # SQLite. Keep it in memory and log it for one-shot callers.
                 self.verification_deferred.add(target.id)
+                defer_verification(self.store.directory, one_shot=not self.daemon)
                 log.warning("verification_deferred: %s checks saved, verification database busy", target.id)
             else:
                 self.verification_deferred.discard(target.id)
@@ -158,15 +158,27 @@ class Service:
         # Target polls already verify their own observations. React to commits by
         # other connections (e.g. a newly merged PR) and periodically re-evaluate
         # time-based evidence and same-connection events even on an idle database.
+        pending = pending_verification(self.store.directory)
         version = self.store.db.execute("PRAGMA data_version").fetchone()[0]
         now = time.monotonic()
         if (
-            not self.verification_deferred
+            not pending
+            and not self.verification_deferred
             and self._verified_version == version
             and now < self._next_verification
         ):
             return
-        await retry_write(self._verify, max_attempts=6)
+        try:
+            await retry_write(self._verify, max_attempts=6)
+        except sqlite3.OperationalError as error:
+            if not _database_busy(error):
+                raise
+            defer_verification(self.store.directory, one_shot=not self.daemon)
+            if self.daemon:
+                raise
+            log.warning("verification_deferred: checks saved, verification database busy")
+            return
+        clear_verified(self.store.directory, pending)
         # Keep the pre-read version so a concurrent commit still triggers another pass.
         self._verified_version = version
         self._next_verification = now + 30
@@ -308,6 +320,10 @@ class Service:
                         ),
                         self.config,
                     )
+        # A later one-shot check can also settle a delay from a previous process.
+        if all_targets and not self.daemon and not self.verification_deferred:
+            if pending_verification(self.store.directory):
+                await self._verify_changes()
         if self.telegram and not self.daemon:
             await self.telegram.deliver()
 

@@ -1,9 +1,11 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -18,6 +20,12 @@ from opswatch.service import Service
 from opswatch.storage import Store
 from opswatch.studio import studio_snapshot
 from opswatch.types import Observation
+from opswatch.verification_delay import (
+    clear_verified,
+    defer_verification,
+    pending_verification,
+    verification_problem,
+)
 
 
 @pytest.fixture
@@ -39,6 +47,65 @@ def test_no_database_or_enabled_targets_does_not_create_a_workspace(tmp_path):
     assert report["monitor"] == "not_started"
     assert {"check": "targets", "status": "none_enabled"} in report["problems"]
     assert not Path(config.data_dir).exists()
+
+
+def test_verification_delay_preserves_first_failure_and_newer_checks(workspace):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=False)
+    assert not health_report(config)["problems"]
+    (marker,) = root.glob("verification-*.pending")
+    began = time.time() - 123
+    os.utime(marker, (began, began))
+    assert verification_problem(root, began + 119) is None
+    assert verification_problem(root, began + 121)["seconds"] == 121
+    before = pending_verification(root)
+    defer_verification(root, one_shot=False)
+    defer_verification(root, one_shot=True)
+    clear_verified(root, before)
+    later = pending_verification(root)
+    assert len(later) == 2
+    assert later[marker.name].since_ns == before[marker.name].since_ns
+    health = health_report(config)
+    assert health["status"] == "attention"
+    assert health["problems"][0]["seconds"] >= 123
+    clear_verified(root, later)
+    assert not health_report(config)["problems"]
+
+
+def test_invalid_verification_marker_cannot_modify_a_link_target(workspace, caplog):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=True)
+    previous = pending_verification(root)
+    (marker,) = root.glob("verification-*.pending")
+    other = root / "private-marker"
+    other.write_text("private-data")
+    marker.unlink()
+    marker.symlink_to(other)
+    assert pending_verification(root) == {}
+    assert health_report(config)["problems"] == [{"check": "verification", "status": "unknown"}]
+    defer_verification(root, one_shot=True)
+    clear_verified(root, previous)
+    assert marker.is_symlink()
+    assert other.read_text() == "private-data"
+    assert "private-marker" not in caplog.text
+    assert "private-data" not in caplog.text
+
+
+async def test_next_one_shot_check_settles_previous_delay_only_after_a_full_pass(workspace):
+    config, store = workspace
+    defer_verification(store.directory, one_shot=True)
+    async with httpx.AsyncClient() as client:
+        service = Service(config, store, client)
+        service.collector.collect = AsyncMock(return_value=([], []))
+        service._verify = Mock(wraps=service._verify)
+        await service.cycle(all_targets=True)
+        assert service._verify.call_args_list[0].args == ("api",)
+        assert service._verify.call_args_list[1].args == ()
+        service.collector.collect.assert_awaited_once()
+        assert not pending_verification(store.directory)
+        assert health_report(config)["status"] == "ok"
 
 
 def test_unreachable_telegram_setup_is_an_independent_health_problem(workspace):

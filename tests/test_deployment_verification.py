@@ -19,6 +19,7 @@ from opswatch.config import Config
 from opswatch.connectors import Collector
 from opswatch.dashboard import application, snapshot
 from opswatch.formatting import incident_message
+from opswatch.health import health_report, health_text
 from opswatch.repairs import Repairs, RepairWorker
 from opswatch.service import Service
 from opswatch.storage import Store, retry_write
@@ -970,14 +971,56 @@ async def test_busy_verification_after_collection_does_not_create_a_false_incide
             await service.cycle(all_targets=True)
             assert service.verification_deferred == {"web"}
             assert "verification_deferred" in caplog.text
+            # Health opens a different read-only connection while the original writer is still busy.
+            health = health_report(cfg)
+            warning = next(p for p in health["problems"] if p["check"] == "verification")
+            assert warning["status"] == "deferred"
+            assert "opswatch check" in health_text(health)
             assert service.telegram.deliver.await_count >= 1
             assert not any(i["kind"] == "monitoring" for i in store.incidents(status="open"))
             assert not store.db.in_transaction
             writer.db.rollback()
             await service._verify_changes()
             assert not service.verification_deferred
+            assert all(p["check"] != "verification" for p in health_report(cfg)["problems"])
             assert VerificationTracker(cfg, store).get("RF-0001")["status"] == "verified"
             collect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("daemon", [True, False])
+async def test_global_busy_delay_survives_restart_and_recovers_without_a_new_poll(tmp_path, daemon):
+    cfg = _config(tmp_path)
+    with closing(Store(cfg.data_dir, timeout=0)) as store, closing(Store(cfg.data_dir)) as writer:
+        now = time.time()
+        _create_merged_repair(cfg, store, now=now - 120)
+        store.set("heartbeat", now)
+        _observe_probes_and_coverage(store, cfg, now)
+        _observe_deployment(
+            store, cfg, deployment_id="current", commit_sha=SHA_MERGED, now=now, deployed_at=now - 60
+        )
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, store, client)
+            service.daemon = daemon
+            writer.db.execute("BEGIN IMMEDIATE")
+            if daemon:
+                with pytest.raises(sqlite3.OperationalError):
+                    await service._verify_changes()
+            else:
+                await service._verify_changes()
+            assert not store.db.in_transaction
+            writer.db.rollback()
+        assert any(p["check"] == "verification" for p in health_report(cfg)["problems"]) is not daemon
+        (marker,) = tmp_path.glob("verification-*.pending")
+        assert marker.read_bytes() == b""
+        assert marker.stat().st_mode & 0o077 == 0
+    with closing(Store(cfg.data_dir)) as restarted:
+        async with httpx.AsyncClient() as client:
+            service = Service(cfg, restarted, client)
+            service.collector.collect = AsyncMock()
+            await service._verify_changes()
+            service.collector.collect.assert_not_awaited()
+            assert not marker.exists()
+            assert VerificationTracker(cfg, restarted).get("RF-0001")["status"] == "verified"
 
 
 async def test_global_verification_follows_external_writes_expiry_and_failed_refresh(tmp_path, monkeypatch):

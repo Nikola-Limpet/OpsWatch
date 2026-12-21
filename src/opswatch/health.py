@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import Config, Target
 from .review_metrics import recent_totals
+from .verification_delay import verification_problem
 
 # The monitor runs its loop even between infrequent target checks.
 MONITOR_TIMEOUT = 180
@@ -192,6 +193,8 @@ def health_report(config: Config) -> dict:
     if not targets:
         problems.append({"check": "targets", "status": "none_enabled"})
     problems.extend(_coverage_problems(targets, checks, now))
+    if delayed := verification_problem(Path(config.data_dir), now):
+        problems.append(delayed)
     for key, enabled, limit in (
         ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
         ("review_heartbeat", state.get("auto_review_since") or state.get("review_work"), REPAIR_TIMEOUT),
@@ -247,4 +250,9 @@ def health_text(report: dict) -> str:
         name = " / ".join(filter(None, (problem.get("target"), problem["check"])))
         count = f" ({problem['count']})" if "count" in problem else ""
         lines.append(f"- {name} · {problem['status'].replace('_', ' ')}{count}")
+        if problem["check"] == "verification" and problem["status"] == "deferred":
+            lines.append(
+                f"  Checks saved. Verification pending for {problem['seconds']}s. "
+                "Check database contention and let the monitor retry or run opswatch check."
+            )
     return "\n".join(lines)

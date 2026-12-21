@@ -138,6 +138,12 @@ It flags saved monitor settings that need a restart, unavailable standalone Tele
 commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
 
+If a database writer delays deployment verification after checks are saved,
+`health` flags `verification` as `deferred` after two minutes in the monitor
+or immediately after a one-shot check. Empty owner-only markers in the data
+directory preserve the warning across restarts. A successful full verification
+clears it. Let the monitor retry or run `opswatch check` after contention subsides.
+
 If the monitor's machine sleeps or loses power, a local command cannot alert you. To use
 an independent missing-heartbeat alert, set `heartbeat_url_env: OPSWATCH_HEARTBEAT_URL`
 in the local YAML and store the private HTTPS ping URL in that environment variable.

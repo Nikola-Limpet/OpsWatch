@@ -974,6 +974,10 @@ class Collector:
                 continue
             calls = row["calls"] - old["calls"]
             elapsed = row["total_exec_time"] - old["time"]
+            # Without per-statement epochs, higher counters could belong to a
+            # delayed pre-reset read. Let a non-overlapping poll measure them.
+            if overlap and row.get("stats_since") is None and (calls or elapsed):
+                return None
             if calls < 0 or elapsed < 0:
                 # Completion order need not match the order of database reads.
                 # Within one epoch a regressing overlap may be an older snapshot.

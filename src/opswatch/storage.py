@@ -295,7 +295,11 @@ class Store:
             if clock != self.get(f"pg_clock:{target}", 0):
                 return False
             previous_start = self.get(f"pg_started:{target}", 0)
-            if started <= previous_start or started <= self.get(f"pg_window:{target}", {}).get("through", 0):
+            # A newer registration can finish a tied poll whose window is still open.
+            saved_clock = self.get(f"pg_saved_clock:{target}", 0)
+            if (started, clock) <= (previous_start, saved_clock):
+                return False
+            if started <= self.get(f"pg_window:{target}", {}).get("through", 0):
                 return False
             # A concurrent successful poll advanced the counters. Leave them
             # intact until the collector computes only the remaining interval.

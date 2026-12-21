@@ -236,6 +236,23 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_equal_start_after_first_save_advances_recovery_once(db, reverse):
+    target = db.config.targets[0]
+    db.now += 30
+    completed = []
+    for _ in range(2):
+        started, clock = db.store.begin_query_poll("db")
+        items, _ = await db.service.collector.collect(target, poll_started=started, clock=clock)
+        completed.append((items, clock))
+    if reverse:
+        completed.reverse()
+    for items, clock in completed:
+        db.store.observe_query_poll(target, items, db.config, started, clock=clock)
+    assert db.store.get("pg_window:db")["through"] == db.now
+    assert db.query()["evidence"]["no_sample_polls"] == 1
+
+
 async def test_same_time_late_failure_cannot_erase_newer_success(db):
     await db.poll(calls=5, mean=10)
     target = db.config.targets[0]
@@ -361,13 +378,15 @@ async def test_delayed_populated_read_cannot_replace_empty_baseline(db, monkeypa
     assert db.store.query_baseline("db") == ({}, started, started - 1, newer_reset)
 
 
-@pytest.mark.parametrize("reset_field", [None, "stats_since", "reset", "empty"])
+@pytest.mark.parametrize("reset_field", [None, "stats_since", "reset", "empty", "unknown"])
 async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, monkeypatch, reset_field):
     target = db.config.targets[0]
     newer, _, generation, _ = db.store.query_baseline("db")
     counter = next(iter(newer.values()))
     empty = reset_field == "empty"
-    if reset_field and not empty:
+    if reset_field == "unknown":
+        counter.update(calls=2, time=20)
+    elif reset_field and not empty:
         # The pre-reset snapshot has larger counters and an earlier time in UTC.
         setattr(db, reset_field, "2026-12-21T13:00:00+07:00")
         counter[reset_field] = "2026-12-21T06:01:00Z"
@@ -391,7 +410,8 @@ async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, mon
         items, _ = await db.service.collector.collect(target, poll_started=started)
     assert any(item.key == "query-statistics" and item.healthy for item in items)
     assert db.store.get("pg:db") == newer
-    if reset_field and not empty:
+    assert not any(item.kind == "query performance" for item in items)
+    if reset_field in {"stats_since", "reset"}:
         setattr(db, reset_field, counter[reset_field])
     db.calls = counter["calls"] + 5
     db.elapsed = counter["time"] + 5000

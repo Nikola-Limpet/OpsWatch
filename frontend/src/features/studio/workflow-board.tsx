@@ -1,3 +1,4 @@
+import { AppLink } from "@/components/app-link";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { ArrowRight, ArrowUpRight, Bot, ChevronRight } from "lucide-react";
@@ -86,7 +87,7 @@ function TaskRow({
 }) {
   const external = !task.href.startsWith("/");
   const href = external ? safeURL(task.href) : task.href;
-  const link = external ? { target: "_blank", rel: "noopener noreferrer" } : {};
+  const label = `${task.action}: ${task.ref ?? task.title}`;
   return (
     <li className="workflow-task">
       {showStage ? (
@@ -112,18 +113,22 @@ function TaskRow({
         ) : null}
         {href ? (
           <Button asChild variant={task.investigate && fresh ? "ghost" : "outline"}>
-            <a
-              href={href}
-              aria-label={`${task.action}: ${task.ref ?? task.title}`}
-              {...link}
-            >
-              {task.action}
-              {external ? (
+            {external ? (
+              <a
+                href={href}
+                aria-label={label}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {task.action}
                 <ArrowUpRight data-icon="inline-end" aria-hidden="true" />
-              ) : (
+              </a>
+            ) : (
+              <AppLink href={href} aria-label={label}>
+                {task.action}
                 <ArrowRight data-icon="inline-end" aria-hidden="true" />
-              )}
-            </a>
+              </AppLink>
+            )}
           </Button>
         ) : null}
       </div>
@@ -154,7 +159,7 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
   return (
     <section className="panel workflow-board" aria-label="Your work">
       <ol className="workflow-stages" aria-label="Workflow stages">
-        {stages.map((item) => {
+        {stages.map((item, index) => {
           const waiting = work.tasks.filter(
             (task) => task.stage === item.id,
           ).length + (item.id === "review" ? omitted : 0);
@@ -174,7 +179,12 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
                   setLimit(PAGE);
                 }}
               >
-                <span className="workflow-stage-label">{item.label}</span>
+                <span className="workflow-stage-label">
+                  <span className="workflow-stage-step" aria-hidden="true">
+                    {index + 1}
+                  </span>
+                  {item.label}
+                </span>
                 <strong>{waiting}</strong>
                 <span className="workflow-stage-note">{note}</span>
               </Button>
@@ -195,21 +205,21 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
             </p>
           </div>
           {stage ? (
-            <a className="text-link" href={stage.link.href}>
+            <AppLink className="text-link" href={stage.link.href}>
               {stage.link.label} <ArrowRight size={14} aria-hidden="true" />
-            </a>
+            </AppLink>
           ) : null}
         </header>
         {!fresh ? (
-          <output className="block warning workflow-notice">
+          <output className="callout warning workflow-notice">
             The monitor is not confirmed online. This is the last recorded state,
             so newer failures may be missing.
           </output>
         ) : null}
         {showWarnings ? (
-          <output className="block warning workflow-notice">
+          <output className="callout warning workflow-notice">
             {warnings.join(" ")}{" "}
-            {!stage ? <a href="/reviews">Check Agent reviews</a> : null}
+            {!stage ? <AppLink href="/reviews">Check Agent reviews</AppLink> : null}
           </output>
         ) : null}
         {tasks.length ? (
@@ -244,7 +254,7 @@ export function WorkflowBoard({ problems }: { problems: Problem[] }) {
           <p className="muted workflow-notice">
             {work.stopped} earlier {work.stopped === 1 ? "fix" : "fixes"} stopped
             without a pull request. Their incidents are no longer open.{" "}
-            <a href="/agents">See why in Agent work</a>
+            <AppLink href="/agents">See why in Agent work</AppLink>
           </p>
         ) : null}
       </div>

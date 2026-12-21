@@ -7,7 +7,21 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { SelectMenu } from "@/components/select-menu";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { useTimeFormat } from "@/components/timezone";
+import {
+  Field,
+  FieldGroup,
+  FieldLabel,
+  FieldTitle,
+} from "@/components/ui/field";
+import {
+  Popover,
+  PopoverContent,
+  PopoverDescription,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   InputGroup,
@@ -16,7 +30,7 @@ import {
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   FileText,
   MessageSquare,
@@ -25,7 +39,7 @@ import {
   WandSparkles,
 } from "lucide-react";
 import { Conversation } from "./chat";
-import { Mascot, studioPose } from "../../brand";
+import { Mascot } from "../../brand";
 import {
   ContextPanel,
   ErrorNotice,
@@ -36,12 +50,12 @@ import {
   WorkerState,
 } from "./components";
 import {
-  formatTime,
   sessionPreview,
   ROLE_LABELS,
   WORKSPACE,
   type PlaybookId,
   type Scope,
+  type PstackCatalog,
   type StudioRole,
   type StudioSession,
 } from "./model";
@@ -52,9 +66,120 @@ export { ReportsPage } from "./reports";
 export { WorkflowPage } from "./workflow";
 
 const roleIcons = { chat: Search, report: FileText, improvement: WandSparkles };
+
+/**
+ * Role, scope and playbook belong to a session that does not exist yet. Keep
+ * them inside this step so they never look like settings of the open chat.
+ */
+function NewSession({
+  open,
+  onOpenChange,
+  pstack,
+  create,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  pstack?: PstackCatalog;
+  create: ReturnType<typeof useStudioAction<{ session: StudioSession }>>;
+  onCreated: (session: StudioSession) => void;
+}) {
+  const [role, setRole] = useState<StudioRole>("chat");
+  const [playbook, setPlaybook] = useState<PlaybookId>("investigation");
+  const [scope, setScope] = useState<Scope>(WORKSPACE);
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (create.isPending) return;
+    create.mutate(
+      { name: "session_create", payload: { role, scope, playbook } },
+      { onSuccess: (result) => onCreated(result.session) },
+    );
+  }
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>
+        <Button size="lg" className="studio-new-session">
+          {create.isPending ? (
+            <Spinner aria-hidden="true" data-icon="inline-start" />
+          ) : (
+            <Plus data-icon="inline-start" aria-hidden="true" />
+          )}
+          <span>{create.isPending ? "Saving session…" : "New session"}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        collisionPadding={12}
+        className="studio-new-session-panel"
+        aria-label="Set up a new session"
+      >
+        <PopoverHeader>
+          <PopoverTitle>New session</PopoverTitle>
+          <PopoverDescription>
+            The role, scope and playbook stay fixed for the whole conversation.
+          </PopoverDescription>
+        </PopoverHeader>
+        <form className="studio-form" onSubmit={submit}>
+          <FieldGroup>
+            <Field className="studio-field">
+              <FieldTitle>Role</FieldTitle>
+              <ToggleGroup
+                type="single"
+                role="radiogroup"
+                aria-label="New session role"
+                className="studio-role-picker"
+                value={role}
+                onValueChange={(value) => {
+                  if (!value) return;
+                  setRole(value as StudioRole);
+                  setPlaybook(
+                    value === "improvement" ? "reflection" : "investigation",
+                  );
+                }}
+              >
+                {(Object.keys(ROLE_LABELS) as StudioRole[]).map((value) => {
+                  const Icon = roleIcons[value];
+                  return (
+                    <ToggleGroupItem value={value} key={value}>
+                      <Icon aria-hidden="true" />
+                      {ROLE_LABELS[value]}
+                    </ToggleGroupItem>
+                  );
+                })}
+              </ToggleGroup>
+            </Field>
+            <ScopePicker scope={scope} onChange={setScope} />
+            {pstack ? (
+              <Field className="studio-select-label" orientation="horizontal">
+                <FieldLabel htmlFor="studio-playbook">Playbook</FieldLabel>
+                <SelectMenu
+                  id="studio-playbook"
+                  aria-label="Pstack playbook"
+                  value={playbook}
+                  onValueChange={(value) => setPlaybook(value as PlaybookId)}
+                  options={pstack.playbooks.map((item) => ({
+                    value: item.id,
+                    label: item.title,
+                  }))}
+                />
+              </Field>
+            ) : null}
+            {create.error ? <ErrorNotice error={create.error} /> : null}
+            <Button type="submit" size="lg" disabled={create.isPending}>
+              {create.isPending ? "Saving session…" : "Create session"}
+            </Button>
+          </FieldGroup>
+        </form>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function StudioPage() {
+  const formatTime = useTimeFormat();
   const query = useStudio();
   const create = useStudioAction<{ session: StudioSession }>();
+  const [creating, setCreating] = useState(false);
   const {
     selected,
     mobileDetail,
@@ -64,9 +189,6 @@ export function StudioPage() {
     selectCreated,
     back,
   } = useStudioSelection("session");
-  const [role, setRole] = useState<StudioRole>("chat");
-  const [playbook, setPlaybook] = useState<PlaybookId>("investigation");
-  const [scope, setScope] = useState<Scope>(WORKSPACE);
   const [search, setSearch] = useState("");
   const [archived, setArchived] = useState(false);
   const data = query.data;
@@ -89,30 +211,26 @@ export function StudioPage() {
           .toLowerCase()
           .includes(search.toLowerCase()),
     ) ?? [];
-  function newSession() {
-    create.mutate(
-      { name: "session_create", payload: { role, scope, playbook } },
-      { onSuccess: (result) => selectCreated(result.session.id) },
-    );
-  }
   return (
     <div className="studio-page studio-chat-page">
       <PageHeading
         title="Agent Studio"
         action={
-          <Button
-            size="lg"
-            className="studio-new-session"
-            onClick={newSession}
-            disabled={create.isPending || !data}
-          >
-            {create.isPending ? (
-              <Spinner aria-hidden="true" data-icon="inline-start" />
-            ) : (
-              <Plus data-icon="inline-start" />
-            )}
-            <span>{create.isPending ? "Saving session…" : "New session"}</span>
-          </Button>
+          data ? (
+            <>
+              <WorkerState compact worker={data.worker} />
+              <NewSession
+                open={creating}
+                onOpenChange={setCreating}
+                pstack={data.pstack}
+                create={create}
+                onCreated={(session) => {
+                  setCreating(false);
+                  selectCreated(session.id);
+                }}
+              />
+            </>
+          ) : null
         }
       >
         Choose a role for a new session. Saved conversations keep their original
@@ -124,55 +242,9 @@ export function StudioPage() {
         <ErrorNotice error={query.error} retry={() => void query.refetch()} />
       ) : data ? (
         <>
-          <div className="studio-toolbar panel">
-            <div className="studio-role-picker">
-              <span className="studio-toolbar-label">New session role</span>
-              <ToggleGroup
-                type="single"
-                role="radiogroup"
-                aria-label="New session role"
-                value={role}
-                onValueChange={(value) => {
-                  if (!value) return;
-                  setRole(value as StudioRole);
-                  setPlaybook(
-                    value === "improvement" ? "reflection" : "investigation",
-                  );
-                }}
-              >
-                {(Object.keys(ROLE_LABELS) as StudioRole[]).map((value) => {
-                  const Icon = roleIcons[value];
-                  return (
-                    <ToggleGroupItem value={value} key={value}>
-                      <Icon aria-hidden="true" />
-                      {ROLE_LABELS[value]}
-                    </ToggleGroupItem>
-                  );
-                })}
-              </ToggleGroup>
-            </div>
-            <ScopePicker scope={scope} onChange={setScope} />
-            {data.pstack ? (
-              <Field
-                className="studio-select-label studio-playbook-select"
-                orientation="horizontal"
-              >
-                <FieldLabel htmlFor="studio-playbook">Playbook</FieldLabel>
-                <SelectMenu
-                  id="studio-playbook"
-                  aria-label="Pstack playbook"
-                  value={playbook}
-                  onValueChange={(value) => setPlaybook(value as PlaybookId)}
-                  options={data.pstack.playbooks.map((item) => ({
-                    value: item.id,
-                    label: item.title,
-                  }))}
-                />
-              </Field>
-            ) : null}
-            <WorkerState worker={data.worker} />
-          </div>
-          {create.error ? <ErrorNotice error={create.error} /> : null}
+          {create.error && !creating ? (
+            <ErrorNotice error={create.error} />
+          ) : null}
           {query.error ? (
             <ErrorNotice
               error={query.error}
@@ -258,16 +330,18 @@ export function StudioPage() {
                         <MessageSquare aria-hidden="true" />
                       </EmptyMedia>
                       <EmptyTitle>
-                      {search
-                        ? "No matching sessions"
-                        : archived
-                          ? "No archived sessions"
-                          : "No saved sessions"}
+                        {search
+                          ? "No matching sessions"
+                          : archived
+                            ? "No archived sessions"
+                            : "No saved sessions"}
                       </EmptyTitle>
                       <EmptyDescription>
-                      {search
-                        ? "Try a different search."
-                        : "Choose an agent role and scope, then create a session."}
+                        {search
+                          ? "Try a different search."
+                          : archived
+                            ? "Archived conversations appear here."
+                            : "Start a new session to ask about recorded evidence."}
                       </EmptyDescription>
                     </EmptyHeader>
                   </Empty>
@@ -295,7 +369,7 @@ export function StudioPage() {
             ) : (
               <>
                 <section className="panel studio-start">
-                  <Mascot pose={studioPose(role, "welcome")} size={96} />
+                  <Mascot pose="welcome" size={96} />
                   <h2>Start with your application context</h2>
                   <p>
                     Create a scoped conversation to investigate recorded
@@ -304,9 +378,9 @@ export function StudioPage() {
                   <Button
                     size="lg"
                     disabled={create.isPending}
-                    onClick={newSession}
+                    onClick={() => setCreating(true)}
                   >
-                    <Plus data-icon="inline-start" />
+                    <Plus data-icon="inline-start" aria-hidden="true" />
                     New session
                   </Button>
                 </section>

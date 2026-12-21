@@ -1,6 +1,8 @@
+import { CopyableCode } from '@/components/copy-button';
 import { Hint } from '@/components/hint';
 import { External, safeURL } from '../../components';
 import type { Incident, PullRequestReview, Repair } from '../../types';
+import { repairNextStep } from './repair-next-step';
 import { ReviewFindings } from './review-findings';
 
 export function trustedPullRequest(job: Repair | PullRequestReview) {
@@ -69,9 +71,12 @@ function reviewedRetry(job: Repair, incident?: Incident) {
 export function RepairOutcome({
   job,
   incident,
+  current = true,
 }: {
   job: Repair;
   incident?: Incident;
+  /** Earlier attempts are history. Only the latest one needs a next step. */
+  current?: boolean;
 }) {
   const phase = job.blocked_phase || job.interrupted_phase;
   const phases: Record<string, string> = {
@@ -83,6 +88,12 @@ export function RepairOutcome({
   };
   const failed = ['blocked', 'interrupted'].includes(job.status);
   const review = reviewedRetry(job, incident);
+  const canRetry =
+    !review &&
+    !job.retry_of &&
+    incident?.status === 'open' &&
+    incident.repair?.available === true;
+  const nextStep = current ? repairNextStep(job, canRetry) : null;
   return (
     <>
       {job.superseded_by ? (
@@ -110,6 +121,14 @@ export function RepairOutcome({
           ) : null}
         </div>
       ) : null}
+      {nextStep ? (
+        <p className="agent-summary">
+          <strong>
+            {job.status === 'blocked' ? 'Next step' : 'In progress'} ·{' '}
+          </strong>
+          <span>{nextStep}</span>
+        </p>
+      ) : null}
       {job.legacy_destination ? (
         <p className="agent-summary">
           This older repair has no verified destination. Inspect the branch and
@@ -118,7 +137,11 @@ export function RepairOutcome({
       ) : review ? (
         <p className="agent-summary wrap-anywhere">
           Inspect the branch and GitHub PRs first. To retry after review, run
-          locally <code>opswatch retry-repair {job.id} --reviewed</code>
+          locally{' '}
+          <CopyableCode
+            text={`opswatch retry-repair ${job.id} --reviewed`}
+            label="Copy retry command"
+          />
         </p>
       ) : (job.status === 'interrupted' || job.reviewable === false) &&
         !job.retried_by &&
@@ -130,7 +153,7 @@ export function RepairOutcome({
       {job.summary && job.summary !== job.error ? (
         <p className="agent-summary">
           {failed ? <strong>Unverified agent notes · </strong> : null}
-          <span>{job.summary}</span>
+          <span className="whitespace-pre-wrap">{job.summary}</span>
         </p>
       ) : null}
       {job.check_count ? (
@@ -142,10 +165,11 @@ export function RepairOutcome({
       {job.reviews?.length && job.commit_sha ? (
         <p className="agent-summary">
           Reviews apply to the original repair commit{' '}
-          <Hint label={job.commit_sha}>
-            <code>{job.commit_sha.slice(0, 8)}</code>
-          </Hint>
-          .
+          <CopyableCode text={job.commit_sha} label="Copy commit SHA">
+            <Hint label={job.commit_sha}>
+              <code>{job.commit_sha.slice(0, 8)}</code>
+            </Hint>
+          </CopyableCode>
         </p>
       ) : null}
       <ReviewFindings

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from test_cloud_store import SNAPSHOT, MemoryRelay
 
-from opswatch.cloud_relay import application
+from opswatch.cloud_relay import application, public_snapshot
 
 AUTH = {"Authorization": "Bearer bridge-secret"}
 CSRF = {"Origin": "https://dashboard.example", "X-OpsWatch-CSRF": "stable-secret"}
@@ -174,19 +174,30 @@ async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_his
         "context": {"monitor": worker},
         "sessions": [{"id": str(uuid4()), "title": "Saved result"}],
     }
-    store.sync({"snapshot": {**SNAPSHOT, "studio": studio, "repair_worker": worker, "review_worker": worker}})
+    workers = dict.fromkeys(("repair_worker", "review_worker", "studio_worker"), worker)
+    store.sync({"snapshot": {**SNAPSHOT, "studio": studio, **workers}})
     assert (await http.get("/reviews")).status_code == 200
     store.now += 61
     snapshot = (await http.get("/api/snapshot")).json()
     state = (await http.get("/api/studio")).json()
     assert snapshot["repair_worker"]["status"] == "stale"
     assert snapshot["review_worker"]["status"] == "stale"
+    assert snapshot["studio_worker"]["status"] == "stale"
     assert snapshot["studio"] == state
     assert state["worker"] == {**worker, "status": "stale", "queued": 2}
     assert state["context"]["monitor"]["status"] == "stale"
     assert state["context"]["stale"] is True
     assert state["sessions"] == studio["sessions"]
     assert store.read_snapshot()[0]["studio"] == studio
+
+
+def test_relay_without_a_snapshot_waits_instead_of_reporting_an_outdated_worker():
+    data = public_snapshot(None, 0, 100)
+    # A dashboard tells these apart: no snapshot yet, against a worker too old to send scans.
+    assert data["generated_at"] is None
+    assert data["repository_scans"] == []
+    assert data["review_repositories"] == []
+    assert data["monitor"]["status"] == "stale"
 
 
 @pytest.mark.parametrize(

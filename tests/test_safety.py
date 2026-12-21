@@ -27,6 +27,18 @@ def findings(config):
     return [item["check"] for item in safety_report(config)["findings"]]
 
 
+def test_repair_model_check_is_local_and_does_not_print_the_diagnosis_model(tmp_path):
+    config = Config(
+        data_dir=str(tmp_path),
+        agent={"provider": "openrouter", "model": "private-marker"},
+        repair={"enabled": True},
+    )
+    assert findings(config) == ["repair_model"]
+    assert "private-marker" not in json.dumps(safety_report(config))
+    config.repair.model = "gpt-6.1-sol"
+    assert findings(config) == []
+
+
 def test_cli_does_not_create_data_or_contact_providers(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("targets: []\ndata_dir: missing-directory\n")

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+from collections.abc import Callable
 from typing import Any
 
 from .redact import redact_text
@@ -19,7 +20,9 @@ async def run(
     stdin: str | None = None,
     cwd: str | None = None,
     stdout_limit: int = MAX_OUTPUT,
-) -> str:
+    failure_summary: Callable[[str], str] | None = None,
+    binary: bool = False,
+) -> str | bytes:
     process = await asyncio.create_subprocess_exec(
         *argv,
         env=env,
@@ -36,6 +39,8 @@ async def run(
             result.extend(chunk)
             if len(result) > limit:
                 raise RuntimeError(f"{argv[0]} exceeded the output limit")
+        if binary and stream is process.stdout:
+            return bytes(result)
         return result.decode("utf-8", errors="replace")
 
     async def write():
@@ -68,7 +73,13 @@ async def run(
         await process.communicate()
         raise
     if code:
-        raise RuntimeError(f"{argv[0]} exited {code}: {redact_text(stderr or stdout, 700)}")
+        output = stderr or ("" if binary else stdout)
+        if failure_summary:
+            # The repair worker can request a bounded diagnostic before truncation.
+            detail = await asyncio.to_thread(failure_summary, output)
+        else:
+            detail = redact_text(output, 700)
+        raise RuntimeError(f"{argv[0]} exited {code}: {detail}")
     return stdout
 
 

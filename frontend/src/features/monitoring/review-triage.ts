@@ -1,0 +1,111 @@
+import type { CodeReview, PullRequestReview } from '../../types';
+
+export const severities = ['High', 'Medium', 'Low', 'Unrated'];
+export const categories = [
+  'Security',
+  'Correctness',
+  'Reliability',
+  'Performance',
+  'Testing',
+  'Maintainability',
+  'Uncategorized',
+];
+export const noFilters = { severity: 'all', category: 'all', search: '' };
+
+export function parseFinding(raw: string) {
+  const tags = /^\[([A-Za-z]+)\]\[([A-Za-z]+)\]\s+/.exec(raw);
+  if (
+    !tags ||
+    !severities.slice(0, 3).includes(tags[1]) ||
+    !categories.slice(0, -1).includes(tags[2])
+  ) {
+    return { raw, severity: 'Unrated', category: 'Uncategorized', detail: raw };
+  }
+  return {
+    raw,
+    severity: tags[1],
+    category: tags[2],
+    detail: raw.slice(tags[0].length),
+  };
+}
+
+type RankedFinding = ReturnType<typeof parseFinding> & {
+  roles: Set<CodeReview['role']>;
+  originals: string[];
+};
+
+// Preserve both independent verdicts, but present one task for an exact repeat.
+// Never combine two reports just because masking left them with identical text.
+export function rankedFindings(reviews: readonly CodeReview[] = []) {
+  const items: RankedFinding[] = [];
+  const seen = new Map<string, RankedFinding>();
+  for (const review of reviews) {
+    for (const raw of review.findings) {
+      const parsed = parseFinding(raw);
+      const previous = seen.get(parsed.detail);
+      if (!previous) {
+        const item = {
+          ...parsed,
+          roles: new Set([review.role]),
+          originals: [raw],
+        };
+        items.push(item);
+        if (!parsed.detail.includes('[redacted]'))
+          seen.set(parsed.detail, item);
+        continue;
+      }
+      previous.roles.add(review.role);
+      previous.originals.push(raw);
+      if (
+        severities.indexOf(parsed.severity) <
+        severities.indexOf(previous.severity)
+      ) {
+        previous.severity = parsed.severity;
+        if (previous.category !== 'Security')
+          previous.category = parsed.category;
+      }
+      if (parsed.category === 'Security') previous.category = 'Security';
+      if (previous.severity !== 'Unrated')
+        previous.raw = `[${previous.severity}][${previous.category}] ${previous.detail}`;
+    }
+  }
+  return items.sort(
+    (a, b) =>
+      severities.indexOf(a.severity) - severities.indexOf(b.severity) ||
+      Number(b.category === 'Security') - Number(a.category === 'Security'),
+  );
+}
+
+export function filterReview(
+  job: PullRequestReview,
+  filters: typeof noFilters,
+) {
+  const { severity, category, search } = filters;
+  const query = search.trim().toLowerCase();
+  if (severity === 'all' && category === 'all' && !query) return job;
+  const matches = new Set(
+    rankedFindings(job.reviews)
+      .filter(
+        (finding) =>
+          (severity === 'all' || severity === finding.severity) &&
+          (category === 'all' || category === finding.category) &&
+          finding.raw.toLowerCase().includes(query),
+      )
+      .flatMap((finding) => finding.originals),
+  );
+  const reviews = job.reviews?.map((review) => ({
+    ...review,
+    findings: review.findings.filter((raw) => matches.has(raw)),
+  }));
+  const securityWarning =
+    category === 'Security' &&
+    severity === 'all' &&
+    !query &&
+    ((job.review_progress?.flagged_files ?? 0) > 0 ||
+      reviews?.some((review) =>
+        Object.values(review.security ?? {}).some(
+          (status) => status === 'incomplete' || status === 'finding',
+        ),
+      ));
+  return securityWarning || matches.size > 0 ? { ...job, reviews } : null;
+}

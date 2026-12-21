@@ -344,3 +344,30 @@ async def test_older_draft_pr_remains_visible_after_other_incidents_receive_repa
     saved = next((job for job in data["repairs"] if job["incident"] == item["ref"]), None)
     assert saved and saved["status"] == "pr_open"
     assert saved["pr_url"] == "https://github.com/owner/web/pull/1"
+
+
+async def test_scan_api_accepts_only_configured_repository_ids_and_deduplicates(repair_dashboard):
+    config, store, _ = repair_dashboard
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application(config)), base_url="http://localhost"
+    ) as client:
+        headers = await action_headers(client)
+        body = {"repository": "web"}
+        assert (await client.post("/api/scans", json=body)).status_code == 403
+        for invalid in [
+            [],
+            {},
+            {"repository": "../file"},
+            {**body, "path": "local"},
+            {**body, "ref": "main"},
+        ]:
+            assert (await client.post("/api/scans", headers=headers, json=invalid)).status_code == 400
+        other = await client.post("/api/scans", headers=headers, json={"repository": "other"})
+        assert other.status_code == 409
+        for _ in range(2):
+            result = await client.post("/api/scans", headers=headers, json=body)
+            assert result.status_code == 202
+            assert result.json()["id"] == "SC-0001"
+        data = (await client.get("/api/snapshot")).json()
+        assert data["repository_scans"] == [result.json()]
+        assert not data["pr_reviews"] and not Repairs(config, store).list()

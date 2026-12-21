@@ -123,3 +123,38 @@ def test_observation_and_delivery_error_are_redacted_before_storage(tmp_path):
         assert "sample-" not in " ".join(store.db.iterdump())
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("prefix", ["ghp_", "github_pat_", "sk-proj-", "xoxb-", "sk_live_", "glpat-"])
+def test_bare_provider_tokens_never_reach_evidence(prefix):
+    token = prefix + "syntheticPrivateValue123"
+    assert redact_text(f"before {token} after") == "before [redacted] after"
+    assert token not in str(sanitize({"error": f"failure {token}"}))
+
+
+def test_private_key_blocks_and_clipped_fragments_are_scrubbed_before_truncation():
+    start = "-----BEGIN OPENSSH PRIVATE KEY-----"
+    end = "-----END OPENSSH PRIVATE KEY-----"
+    material = "example-private-content" * 100
+    assert redact_text(f"before {start}\n{material}\n{end} after") == "before [redacted] after"
+    assert redact_text(f"before {start}\n{material}") == "before [redacted]"
+    assert redact_text(f"{material}\n{end} after") == "[redacted] after"
+
+
+def test_custom_config_names_and_individual_probe_headers_are_redacted(tmp_path, monkeypatch):
+    from opswatch.config import load_config
+
+    name = "CUSTOM_DEMO_PROBE"
+    url = "https://example.invalid/ping/unique-value"
+    monkeypatch.setenv(name, '{"X-Probe": "example-header-value"}')
+    monkeypatch.setenv("CUSTOM_DEMO_PING", url)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "heartbeat_url_env: CUSTOM_DEMO_PING\ntargets:\n"
+        "  - {id: demo, name: Demo, kind: http, url: https://example.invalid, "
+        "headers_env: CUSTOM_DEMO_PROBE}\n"
+    )
+    load_config(path)
+    assert redact_text(f"failure example-header-value at {url}") == "failure [redacted] at [redacted]"
+    monkeypatch.setenv(name, '{"X-Probe": "other-test-value"}')
+    assert redact_text("other-test-value") == "[redacted]"

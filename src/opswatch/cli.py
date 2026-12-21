@@ -54,14 +54,27 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "install-cloud-service", help="Install the separate outbound dashboard bridge service"
     )
-    repair = commands.add_parser("fix", help="Queue a worktree repair and draft PR for an incident")
-    repair.add_argument("id")
+    repair = commands.add_parser("fix", help="Fix an incident in a draft PR, or push fixes to a reviewed PR")
+    repair.add_argument("id", metavar="OW-0001|PR-0001", help="Incident or pull request review reference")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
     review = commands.add_parser("review-pr", help="Queue two read-only reviews for a mapped GitHub PR")
     review.add_argument("number", type=int, help="Pull request number")
     review.add_argument("--repo", required=True, help="Configured repository ID")
     commands.add_parser("reviews", help="List recent PR reviews and findings")
+    scan = commands.add_parser("scan-repo", help="Scan committed files and dependencies for security issues")
+    source = scan.add_mutually_exclusive_group()
+    source.add_argument(
+        "path", nargs="?", type=Path, help="Local Git repository (default: current directory)"
+    )
+    source.add_argument("--repo", help="Queue a configured repository on the review worker")
+    scan.add_argument("--json", action="store_true", help="Print a machine-readable report")
+    scan.add_argument(
+        "--refresh-db", action="store_true", help="Refresh missing or stale public advisories before scanning"
+    )
+    commands.add_parser("scan-db", help="Download or refresh the local Trivy advisory database")
+    scans = commands.add_parser("scans", help="Read recent repository scans from the local worker")
+    scans.add_argument("id", nargs="?", help="Show one recent scan such as SC-0001")
     automatic = commands.add_parser("auto-reviews", help="Control local discovery of new GitHub PRs")
     automatic.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
     automatic.add_argument("--account", help="Include repositories owned by this signed-in GitHub account")
@@ -77,7 +90,9 @@ def parser() -> argparse.ArgumentParser:
         help="Confirm you inspected the worktree and verified there is no open or merged PR",
     )
     cancel_repair = commands.add_parser("cancel-repair", help="Request cancellation before publication")
-    cancel_repair.add_argument("id", metavar="RF-0001", help="Repair reference from opswatch repairs")
+    cancel_repair.add_argument(
+        "id", metavar="RF-0001|FX-0001", help="Repair or PR fix reference from opswatch repairs"
+    )
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
     commands.add_parser("install-review-service", help="Install the dedicated PR review worker")
     commands.add_parser("status", help="Show the most recent recorded status")
@@ -110,6 +125,68 @@ def write_private(path: Path, content: str):
     path.chmod(0o600)
 
 
+_SERVICES = {
+    "install-service": ("opswatch", "development operations monitor", "run"),
+    "install-repair-service": ("opswatch-repairs", "repair worker", "repair-worker"),
+    "install-review-service": ("opswatch-reviews", "review worker", "review-worker"),
+    "install-cloud-service": ("opswatch-cloud-bridge", "outbound cloud dashboard bridge", "cloud-bridge"),
+}
+
+
+def _install_service(args):
+    name, description, command = _SERVICES[args.command]
+    unit = Path.home() / f".config/systemd/user/{name}.service"
+    cfg = Path(args.config).resolve()
+    binary = Path(sys.executable).parent / "opswatch"
+    command_path = f"{binary.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+    def literal(value):
+        text = str(value)
+        if not text.isprintable():
+            raise ValueError("Service paths cannot contain control characters.")
+        return text.replace("%", "%%")
+
+    def quote(value):
+        return '"' + literal(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    # WorkingDirectory consumes a whole path. ExecStart and Environment parse words.
+    # Only ExecStart also expands dollar references.
+    start = f"{quote(binary)} --config {quote(cfg)} {command}".replace("$", "$$")
+    options = [
+        "[Unit]",
+        f"Description=OpsWatch {description}",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"WorkingDirectory={literal(cfg.parent)}",
+        f"ExecStart={start}",
+        f"Environment={quote('PATH=' + command_path)}",
+        "Restart=on-failure",
+        "RestartSec=15" if command == "run" else "RestartSec=10",
+        "UMask=0077",
+    ]
+    if command != "run":
+        options.extend(
+            [
+                "KillMode=control-group",
+                "TimeoutStopSec=30" if command == "cloud-bridge" else "TimeoutStopSec=20",
+            ]
+        )
+    if command in {"run", "cloud-bridge"}:
+        options.append("NoNewPrivileges=true")
+    options.extend(["", "[Install]", "WantedBy=default.target", ""])
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(unit, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+            stream.write("\n".join(options))
+    except FileExistsError:
+        raise ValueError(f"service already exists: {unit}") from None
+    print(f"Installed {unit}")
+    if command == "run":
+        print("Start with: systemctl --user daemon-reload\nsystemctl --user enable --now opswatch")
+
+
 async def execute(args, config: Config, store: Store):
     if args.command == "review-worker":
         from .review_worker import serve
@@ -136,40 +213,26 @@ async def execute(args, config: Config, store: Store):
 
         await CloudBridge(config, store).serve()
         return
-    if args.command == "install-cloud-service":
-        cfg = Path(args.config).resolve()
-        binary = Path(sys.executable).parent / "opswatch"
-        unit = Path.home() / ".config/systemd/user/opswatch-cloud-bridge.service"
-        if unit.exists():
-            raise ValueError(f"service already exists: {unit}")
+    if args.command in _SERVICES:
+        _install_service(args)
+        return
+    if args.command in {"scan-repo", "scans"}:
+        from .repository_scans import RepositoryScans
+        from .reviews import PullRequests, review_snapshot
 
-        def quote(value):
-            return '"' + str(value).replace("\\", "\\\\").replace("%", "%%").replace('"', '\\"') + '"'
+        if args.command == "scan-repo":
+            if args.refresh_db:
+                from .security_scan import refresh_if_needed
 
-        command_path = str(Path(sys.executable).parent) + ":" + os.environ.get("PATH", "/usr/bin:/bin")
-        write_private(
-            unit,
-            f"""[Unit]
-Description=Opswatch outbound cloud dashboard bridge
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory={str(cfg.parent).replace("%", "%%")}
-ExecStart={quote(binary)} --config {quote(cfg)} cloud-bridge
-Environment={quote("PATH=" + command_path)}
-Restart=on-failure
-RestartSec=10
-KillMode=control-group
-TimeoutStopSec=30
-UMask=0077
-NoNewPrivileges=true
-
-[Install]
-WantedBy=default.target
-""",
-        )
-        print(f"Installed {unit}")
+                await refresh_if_needed()
+            result = RepositoryScans(PullRequests(config, store)).enqueue(args.repo)
+        else:
+            result = review_snapshot(config, store.db)["repository_scans"]
+            if args.id:
+                result = next((job for job in result if job["id"] == args.id.upper()), None)
+                if not result:
+                    raise ValueError("Scan is outside the recent history or current review scope.")
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return
     if args.command in {"review-pr", "reviews", "auto-reviews"}:
         from .reviews import PullRequests, review_snapshot
@@ -193,51 +256,24 @@ WantedBy=default.target
     agent = Agent(config, store)
     if args.command in {"repair-worker", "fix", "repairs", "retry-repair", "cancel-repair"}:
         from .repairs import Repairs, RepairWorker, repair_message
+        from .review_fixes import ReviewFixes
 
         if args.command == "repair-worker":
             await RepairWorker(config, store).serve()
+        elif args.command == "fix" and args.id.upper().startswith("PR-"):
+            if args.repo:
+                raise ValueError("A PR fix uses the repository of its review. Remove --repo.")
+            print(repair_message(ReviewFixes(config, store).enqueue(args.id.upper(), "local-cli")))
         elif args.command == "fix":
             print(repair_message(Repairs(config, store).enqueue(args.id, "local-cli", args.repo)))
         elif args.command == "retry-repair":
             print(repair_message(await RepairWorker(config, store).retry_reviewed(args.id.upper())))
         elif args.command == "cancel-repair":
-            print(repair_message(Repairs(config, store).cancel(args.id.upper())))
+            queue = ReviewFixes if args.id.upper().startswith("FX-") else Repairs
+            print(repair_message(queue(config, store).cancel(args.id.upper())))
         else:
-            jobs = Repairs(config, store).list()
+            jobs = Repairs(config, store).list() + ReviewFixes(config, store).list()
             print("\n\n".join(repair_message(j) for j in jobs) or "No repair jobs.")
-    elif args.command in {"install-repair-service", "install-review-service"}:
-        role = "review" if args.command == "install-review-service" else "repair"
-        cfg = Path(args.config).resolve()
-        binary = Path(sys.executable).parent / "opswatch"
-        unit = Path.home() / f".config/systemd/user/opswatch-{role}s.service"
-        if unit.exists():
-            raise ValueError(f"service already exists: {unit}")
-
-        def quote(value):
-            return '"' + str(value).replace("%", "%%").replace('"', '\\"') + '"'
-
-        write_private(
-            unit,
-            f"""[Unit]
-Description=OpsWatch {role} worker
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory={str(cfg.parent).replace("%", "%%")}
-ExecStart={quote(binary)} --config {quote(cfg)} {role}-worker
-Environment=PATH={Path(sys.executable).parent}:{os.environ.get("PATH", "/usr/bin:/bin")}
-Restart=on-failure
-RestartSec=10
-KillMode=control-group
-TimeoutStopSec=20
-UMask=0077
-
-[Install]
-WantedBy=default.target
-""",
-        )
-        print(f"Installed {unit}")
     elif args.command == "discover":
         targets, inventory = await discover(config, args.providers)
         existing = {t.id: t for t in config.targets}
@@ -292,8 +328,13 @@ WantedBy=default.target
     elif args.command == "model":
         print(agent.set_model(args.id) if args.id else agent.model())
     elif args.command == "doctor":
-        for name in ("hermes", "codex", "railway", "vercel", "sentry", "neon", "ssh"):
+        from .codex_runtime import check_codex_access, codex_environment, codex_model
+        from .security_scan import scan_requirements
+
+        for name in ("hermes", "codex", "railway", "vercel", "sentry", "neon", "ssh", "git", "gh"):
             print(f"{name:10} {'installed' if shutil.which(name) else 'missing'}")
+        for name, status in scan_requirements().items():
+            print(f"{name:10} {status}")
         names = set()
         if config.heartbeat_url_env:
             names.add(config.heartbeat_url_env)
@@ -310,41 +351,14 @@ WantedBy=default.target
         for name in sorted(names):
             print(f"{name}: {'set' if os.environ.get(name) else 'missing'}")
         print(f"Model: {agent.model()} via {config.agent.backend}")
+        try:
+            model = codex_model(config, store)
+            mode = await check_codex_access(codex_environment(config))
+            print(f"Reviews and repairs: {model} via Codex ({mode}, provider access checked on use)")
+        except ValueError as error:
+            print(f"Reviews and repairs: {error}")
         print(f"Telegram: {'enabled' if config.telegram.enabled else 'disabled'} / {config.telegram.mode}")
         print(f"Automatic blocking: {config.policy.auto_block}; dry run: {config.policy.dry_run}")
-    elif args.command == "install-service":
-        binary = Path(sys.executable).parent / "opswatch"
-        cfg = Path(args.config).resolve()
-        unit = Path.home() / ".config/systemd/user/opswatch.service"
-
-        # systemd expands % specifiers even inside quoted strings.
-        def quoted(value):
-            return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-
-        body = f"""[Unit]
-Description=Opswatch development operations monitor
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory={str(cfg.parent).replace("%", "%%")}
-ExecStart={quoted(binary)} --config {quoted(cfg)} run
-Environment=PATH={Path(sys.executable).parent}:{os.environ.get("PATH", "/usr/bin:/bin")}
-Restart=on-failure
-RestartSec=15
-UMask=0077
-NoNewPrivileges=true
-
-[Install]
-WantedBy=default.target
-"""
-        if unit.exists():
-            raise ValueError(f"service already exists: {unit}; review before replacing it")
-        write_private(unit, body)
-        print(
-            f"Installed {unit}\nStart with: systemctl --user daemon-reload\n"
-            "systemctl --user enable --now opswatch"
-        )
     elif args.command == "hermes-config":
         home = Path(config.data_dir) / "hermes-gateway"
         profile = {
@@ -458,6 +472,10 @@ def main():
         from .safety import safety_command
 
         raise SystemExit(safety_command(args.config, args.json))
+    if args.command == "scan-db" or (args.command == "scan-repo" and not args.repo):
+        from .security_scan import scan_command
+
+        raise SystemExit(asyncio.run(scan_command(args)))
     store = None
     try:
         config = load_config(args.config)

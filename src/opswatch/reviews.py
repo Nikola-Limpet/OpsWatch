@@ -18,13 +18,15 @@ from .account_reviews import (
     read_state,
     withdraw_publication,
 )
+from .codex_runtime import codex_model
 from .config import Config
 from .process import run
 from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
+from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
-from .storage import Store
+from .storage import Store, write_row
 
 SCAN_INTERVAL = 120
 MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
@@ -63,7 +65,7 @@ def _public(row):
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": reports,
+            "reviews": [{k: v for k, v in report.items() if k != "anchors"} for report in reports],
             "review_progress": progress,
             "coverage_limited": any(r.get("coverage_limited") for r in reports)
             or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),
@@ -142,6 +144,7 @@ def review_snapshot(config, db):
         "review_repositories": [{"id": repo.id, "github": repo.github} for repo in repos.values()],
         "review_failed_deliveries": failures,
         "pr_reviews": jobs,
+        "repository_scans": scan_snapshot(db, repos),
     }
 
 
@@ -196,7 +199,7 @@ class PullRequests:
             if repo in self.config.repair.repositories
         ]
 
-    def _destination(self, repository):
+    def destination(self, repository):
         current = self._settings()
         if scope := self.store.get(ACCOUNT):
             owned = account_targets(scope).get(repository)
@@ -286,7 +289,7 @@ class PullRequests:
         now = time.time()
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
-            repo, limit = self._destination(repository)
+            repo, limit = self.destination(repository)
             publish = bool(
                 auto_since is not None
                 and approval
@@ -342,12 +345,23 @@ class PullRequests:
             )
 
     def _check_request(self, job):
-        repo, limit = self._destination(job["repository"])
+        repo, limit = self.destination(job["repository"])
         if repo.github != job["github"] or (repo.base and repo.base != job["base"]):
             raise ValueError("PR destination changed. Request a new review.")
         if job["auto_since"] is not None and job["auto_since"] != self.store.get(AUTO_SINCE):
             raise ValueError("Automatic reviews were disabled.")
         return limit
+
+    def _review_config(self):
+        # A running worker should honor a newly lowered ceiling without raising
+        # the ceiling it started with. Higher budgets require a worker restart.
+        active, saved = self.config.repair, self._settings().repair
+        limits = {
+            name: min(getattr(active, name), getattr(saved, name))
+            for name in ("max_batches_per_review", "review_timeout_seconds")
+        }
+        limits["retry_review_citation"] = active.retry_review_citation and saved.retry_review_citation
+        return self.config.model_copy(update={"repair": active.model_copy(update=limits)})
 
     def _start(self, job, identity, revision):
         with self.db as db:
@@ -412,7 +426,7 @@ class PullRequests:
         started = False
         try:
             revision, patch = await self._fetch_patch(job, args, env)
-            model = self.config.repair.model or self.store.get("agent_model", self.config.agent.model)
+            model = codex_model(self.config, self.store)
 
             def begin_review():
                 nonlocal started
@@ -420,15 +434,16 @@ class PullRequests:
                 started = True
 
             async def progress(counts):
-                with self.db as db:
-                    active = db.execute(
-                        "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
-                        (json.dumps(counts), time.time(), identity),
-                    ).rowcount
+                active = await write_row(
+                    self.db,
+                    "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
+                    (json.dumps(counts), time.time(), identity),
+                )
                 if not active:
                     raise ValueError("This review request is no longer active.")
                 if (
-                    0 < counts["completed"] < counts["batches"]
+                    (counts["completed"] or counts.get("corrections"))
+                    and counts["completed"] < counts["batches"]
                     and await self._revision(job, args, env) != revision
                 ):
                     raise ValueError("PR changed between review batches. Request a new review.")
@@ -436,7 +451,7 @@ class PullRequests:
             # Published reviews never include private workspace preferences or incident context.
             context = {} if job["publish"] else {"preferences": review_preferences(self.db)}
             results = await review_patch(
-                self.config,
+                self._review_config(),
                 model,
                 patch,
                 context,
@@ -456,13 +471,13 @@ class PullRequests:
         except (ValueError, OSError, RuntimeError) as exc:
             status, error = self._failure(job, started, exc)
         finally:
-            with self.db as db:
-                db.execute(
-                    "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
-                    "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
-                    "WHERE id=? AND status='reviewing'",
-                    (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
-                )
+            await write_row(
+                self.db,
+                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
+                "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
+                "WHERE id=? AND status='reviewing'",
+                (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
+            )
 
     def _failure(self, job, started, exc):
         if isinstance(exc, DailyLimitReached):

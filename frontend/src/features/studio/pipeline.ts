@@ -3,7 +3,7 @@ import type { Incident, PullRequestReview, Snapshot } from "../../types";
 import { groupsFor } from "../monitoring/incidents";
 import { investigationActive } from "../monitoring/incident-agent";
 import { originalEvidence, trustedPullRequest } from "../monitoring/repair-outcome";
-import { agentWork, repairBlocked, reviewWork, workActive } from "../monitoring/work-status";
+import { agentWork, repairBlocked, reviewWork, scanInProgress, scanWork, workActive } from "../monitoring/work-status";
 import type { Problem } from "./model";
 
 /** Where work can be, in the order it moves. */
@@ -133,6 +133,28 @@ function reviewTasks(data: Snapshot, criticalRefs: Set<string>) {
   const repositories = new Map(
     data.review_repositories?.map(({ id, github }) => [id, github]),
   );
+  for (const scan of scanWork(data)) {
+    if (scanInProgress(scan)) {
+      running += 1;
+      continue;
+    }
+    const critical = scan.by_severity?.critical ?? 0;
+    const high = scan.by_severity?.high ?? 0;
+    const urgent = critical + high > 0;
+    tasks.push({
+      id: scan.id,
+      stage: "review",
+      title: repositories.get(scan.repository) ?? scan.repository,
+      state: urgent ? "Security findings" : scan.status === "partial" ? "Partial scan" : "Scan stopped",
+      critical: critical > 0,
+      detail: urgent
+        ? `${critical} critical · ${high} high${scan.status === "partial" ? " · Partial coverage" : ""}`
+        : scan.error || scan.warnings?.[0] || "Check the scan coverage and try again.",
+      updated: scan.updated,
+      action: "Inspect scan",
+      href: `/reviews?${new URLSearchParams({ repository: scan.repository, scan: scan.id })}`,
+    });
+  }
   for (const entry of reviewWork(data)) {
     const { job, active, attention, deliveryOnly } = entry;
     const linked = deliveryOnly ? undefined : entry.linked;

@@ -11,6 +11,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .redact import register_private_names
+
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -40,6 +42,7 @@ class Telegram(Model):
     interactive_controls: bool = False
     dashboard_url: str | None = None
     warning_after_seconds: int = Field(600, ge=0, le=86400)
+    important_error_threshold: int = Field(0, ge=0, le=10000)
     repeat_after_seconds: int = Field(21600, ge=60, le=604800)
     recovery_after_seconds: int = Field(300, ge=0, le=86400)
 
@@ -86,6 +89,9 @@ class Repair(Model):
     check_timeout_seconds: int = Field(900, ge=10, le=3600)
     max_per_day: int = Field(4, ge=1, le=100)
     max_reviews_per_day: int = Field(4, ge=1, le=100)
+    max_batches_per_review: int = Field(16, ge=1, le=64)
+    review_timeout_seconds: int = Field(1800, ge=60, le=7200)
+    retry_review_citation: bool = True
     repositories: list[RepairRepository] = Field(default_factory=list)
 
 
@@ -263,6 +269,15 @@ def load_config(path: str | Path) -> Config:
     load_dotenv(path.parent / ".env", override=False)
     stat = path.stat()
     config = Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    register_private_names(
+        [
+            config.heartbeat_url_env,
+            config.telegram.token_env,
+            *(account.token_env for account in config.railway_accounts + config.vercel_accounts),
+            *(name for t in config.targets for name in (t.dsn_env, t.ingest_secret_env, t.blocker.token_env)),
+        ],
+        (target.headers_env for target in config.targets),
+    )
     config._loaded_monitor_settings = config.monitor_settings()
     config._source_path = path
     config._selection_revision = (stat.st_mtime_ns, stat.st_size)

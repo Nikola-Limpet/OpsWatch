@@ -22,12 +22,14 @@ from uuid import UUID
 import httpx
 import yaml
 
-from .cloud_store import READ_RESULT_RETENTION, valid_review_command
+from .cloud_store import READ_RESULT_RETENTION, valid_review_command, valid_scan_command
 from .config import Config, load_config, secret
-from .dashboard import public_repair, snapshot
+from .dashboard import public_repair, public_review_fix, snapshot
 from .favicons import Favicons
 from .redact import display_text
-from .repairs import Repairs
+from .repairs import RUNNING, Repairs
+from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
+from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
 from .selection import set_selection
 from .storage import Store
@@ -66,10 +68,12 @@ REPAIR_ERRORS = {
 }
 # Only these exact, static messages can cross the boundary. Exceptions can
 # otherwise contain provider responses, environment values or local paths.
-ACTION_ERRORS = frozenset(
+ACTION_ERRORS = FIX_ERRORS | frozenset(
     {
         "Daily PR review limit reached",
+        QUEUE_FULL,
         "Choose a repository mapped to an enabled service",
+        "Choose a repository owned by the configured account",
         "The problem revision changed. Reload before saving.",
         "Preferences changed. Reload their current revision before saving.",
         "This session already has queued or running agent work.",
@@ -122,6 +126,8 @@ def _valid_studio_command(target: str, payload: dict) -> bool:
 
 def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
     value = snapshot(config)
+    if "repository_scans" in value:
+        value["repository_scans"] = [relay_scan(scan) for scan in value["repository_scans"]]
     if config is not None:
         from .studio import studio_snapshot
 
@@ -166,8 +172,11 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
                 item.get("status") not in {"blocked", "cancelled", "closed", "merged", "superseded"}
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
+            "repository_scans": lambda item: item.get("status") in {"queued", "preparing", "scanning"},
             "pr_reviews": lambda item: (
-                item.get("status") in {"queued", "reviewing"} or item.get("comment_status") == "pending"
+                item.get("status") in {"queued", "reviewing"}
+                or item.get("comment_status") == "pending"
+                or ((item.get("fix") or {}).get("job") or {}).get("status") in RUNNING | {"queued"}
             ),
             "queries": lambda item: False,
         }
@@ -356,7 +365,11 @@ class CloudBridge:
             self.save_result(result, discard_after)
             try:
                 config = self.current_config()
-                if command["kind"] == "fix":
+                if command["kind"] == "fix" and REVIEW_REF.fullmatch(command["target"]):
+                    result["result"] = public_review_fix(
+                        ReviewFixes(config, self.store).enqueue(command["target"], "cloud-dashboard")
+                    )
+                elif command["kind"] == "fix":
                     result["result"] = public_repair(
                         Repairs(config, self.store).enqueue(command["target"], "cloud-dashboard")
                     )
@@ -364,6 +377,9 @@ class CloudBridge:
                     result["result"] = PullRequests(config, self.store).enqueue(
                         command["target"], command["payload"]["number"]
                     )
+                elif command["kind"] == "scan":
+                    scans = RepositoryScans(PullRequests(config, self.store))
+                    result["result"] = relay_scan(scans.enqueue(command["target"]))
                 elif command["kind"] == "studio":
                     from .studio import Studio
 
@@ -408,9 +424,13 @@ class CloudBridge:
         if not isinstance(target, str) or not 1 <= len(target) <= 200 or not isinstance(payload, dict):
             return False
         if kind == "fix":
-            return not payload and bool(re.fullmatch(r"OW-[0-9]{1,17}", target))
+            return not payload and bool(
+                re.fullmatch(r"OW-[0-9]{1,17}", target) or REVIEW_REF.fullmatch(target)
+            )
         if kind == "review":
             return valid_review_command(target, payload)
+        if kind == "scan":
+            return valid_scan_command(target, payload)
         if kind == "studio":
             return _valid_studio_command(target, payload)
         return (

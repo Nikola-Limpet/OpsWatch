@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any
@@ -11,6 +12,41 @@ SECRET_KEY = re.compile(
     r"database[_-]?url|(?:^|[._-])(?:auth|pwd|jwt|csrf|xsrf)$",
     re.I,
 )
+PROVIDER_TOKEN = re.compile(
+    r"(?i)(?:gh[oprsu]_|github_pat_|(?<!\w)sk-|xox[baprs]-|glpat-|sk_live_|rk_live_)"
+    r"[\w-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}"
+)
+KEY_BOUNDARY = re.compile(r"-----(BEGIN|END) [^\r\n]*?PRIVATE KEY-----", re.I)
+_CONFIGURED_NAMES: set[str] = set()
+_HEADER_NAMES: set[str] = set()
+
+
+def register_private_names(names, headers):
+    """Remember configuration references, never the environment values themselves."""
+    _CONFIGURED_NAMES.update(name for name in names if name)
+    _HEADER_NAMES.update(name for name in headers if name)
+
+
+def _redact_keys(text):
+    # A log fragment may contain only one boundary. Hide the open end as well.
+    start = 0
+    inside = False
+    parts = []
+    for marker in KEY_BOUNDARY.finditer(text):
+        if marker[1].upper() == "BEGIN":
+            if not inside:
+                parts.extend((text[start : marker.start()], "[redacted]"))
+            inside = True
+        else:
+            if not inside:
+                parts.append("[redacted]")
+            inside = False
+        start = marker.end()
+    if not inside:
+        parts.append(text[start:])
+    return "".join(parts)
+
+
 # Short query names such as "key" and "session" also identify ordinary OpsWatch records.
 _QUERY_KEY = re.compile(r"key|code|sig|session(?:[_-]?id)?|auth[_-]?code|code[_-]?verifier")
 _USERINFO = re.compile(r"""(://)[^/?#\s"'<>]+@""")
@@ -81,25 +117,41 @@ def display_text(text: str) -> str:
     return _INVALID_DISPLAY.sub("\ufffd", text)
 
 
-def _redact(text: str, email: re.Pattern[str]) -> str:
+def _redact(text: str, email: re.Pattern[str], *, fields=True) -> str:
+    text = _redact_keys(text)
     for key, value in os.environ.items():
-        if key != "PWD" and len(value) >= 8 and SECRET_KEY.search(key):
+        if (
+            key != "PWD"
+            and len(value) >= 8
+            and (SECRET_KEY.search(key) or key in _CONFIGURED_NAMES or key in _HEADER_NAMES)
+        ):
             text = text.replace(value, "[redacted]")
+            if key in _HEADER_NAMES:
+                try:
+                    headers = json.loads(value)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(headers, dict):
+                    for item in headers.values():
+                        if isinstance(item, str) and len(item) >= 8:
+                            text = text.replace(item, "[redacted]")
     text = _USERINFO.sub(r"\1[redacted]@", text)
-    text = _redact_fields(text)
+    if fields:
+        text = _redact_fields(text)
     text = _DATABASE_URL.sub("[database URL redacted]", text)
     text = _AUTHORIZATION.sub("[authorization redacted]", text)
     text = email.sub("[email redacted]", text)
-    return _JWT.sub("[JWT redacted]", text)
+    text = _JWT.sub("[JWT redacted]", text)
+    return PROVIDER_TOKEN.sub("[redacted]", text)
 
 
 def redact_text(text: str, limit: int = 2000) -> str:
     return display_text(_redact(text, _EMAIL)[:limit])
 
 
-def redact_diff(block: str) -> str:
+def redact_diff(block: str, *, fields=True) -> str:
     """Scan the entire unified diff, including secrets spanning multiple lines."""
-    return display_text(_redact(block, _DIFF_EMAIL))
+    return display_text(_redact(block, _DIFF_EMAIL, fields=fields))
 
 
 def sanitize(value: Any, depth: int = 0) -> Any:

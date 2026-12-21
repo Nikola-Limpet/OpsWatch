@@ -18,9 +18,11 @@ This is my personal side project. The source is public so others can explore and
 - Sends Telegram alerts with production context and links to the evidence.
 - Uses Hermes or Codex to help investigate incidents. Deterministic monitoring keeps working without an LLM.
 - Runs code repair attempts in isolated Git worktrees, validates changes, and prepares draft pull requests for review.
-- Runs independent bug and code quality reviews before opening a draft PR.
-- Reviews open PRs on request in **Agent reviews**, separately from incident work.
-- Can review new PRs and pushes across your GitHub repositories and post both reviewers' findings in one comment.
+- Runs independent bug and quality reviews with explicit security checks before opening a draft PR.
+- Ranks PR findings in **Agent reviews** and filters by severity, category, file or text.
+- Fixes a reviewed PR on request, then pushes one reviewed commit to the same branch.
+- Scans a full Git commit on demand for possible credentials, workflow permissions, infrastructure configuration and dependency advisories.
+- Can review new PRs and pushes across your GitHub repositories and post both reviewers' findings as one scored review with inline comments.
 - Keeps persistent application-aware agent conversations, saved engineering reports, and a reviewable problem stack.
 - Saves explicit engineering preferences and feedback for later investigator, report, and improvement runs.
 - Provides a local dashboard and an optional private Vercel dashboard through an outbound bridge.
@@ -48,7 +50,7 @@ show the same workflow at different screen sizes. All screenshots use fictional 
 | SQLite store | Keep recorded checks, redacted evidence, delivery state, and repair jobs |
 | Hermes / Codex | Diagnose evidence and investigate code in a bounded workflow |
 | Repair worker | Run repository checks and publish validated changes as draft PRs |
-| Review worker | Check open PRs for bugs and code quality and optionally post automatic results to GitHub |
+| Review worker | Review PRs, deliver opted-in comments and run private repository scans |
 | Agent Studio worker | Process durable chat, reporting, and improvement jobs with pinned evidence and preferences |
 | React / TanStack | Route the workspace, manage server state, and render monitoring and agent interfaces |
 | FastAPI dashboard | Serve the compiled frontend and protected monitoring, repair, and Studio APIs |
@@ -130,7 +132,8 @@ not refresh this heartbeat. Collection and processing results expire after three
 intervals plus 30 seconds. The command checks configured Railway, Vercel and Sentry
 coverage. It also reports recorded journal or file gaps, blocked HTTP probes, missing
 Vercel health URLs and unavailable query statistics. It expects a heartbeat in the last
-60 seconds for enabled repairs, automatic PR reviews and queued or running Studio work.
+60 seconds for enabled repairs, automatic PR reviews and queued or running PR reviews,
+repository scans or Studio work.
 It flags saved monitor settings that need a restart, unavailable standalone Telegram
 commands and alerts that failed delivery or have waited over three minutes. It cannot verify that a person
 received a message. JSON includes target IDs, so keep it private.
@@ -180,9 +183,11 @@ uv run opswatch repairs
 
 The local worker fixes an incident in an isolated worktree, runs the configured checks and asks
 two independent Codex processes to review the validated diff. One looks for bugs and the other
-checks code quality and test coverage. Both must pass before the worker opens a draft PR.
-A change request allows one correction followed by fresh checks and reviews. A blocked
-attempt retains its worktree and findings.
+checks defensive controls, code quality and test coverage. Both must pass before the
+worker opens a draft PR. A failed check or reviewer feedback can use the same single
+correction pass. The revised patch must pass all checks and both reviews. **Agent work**
+shows what stopped an attempt and how to follow up. A blocked attempt retains its
+worktree and findings.
 
 To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
 with the reference from `opswatch repairs`. A queued job stops immediately. For an active
@@ -215,7 +220,18 @@ reference and check count. Review the detailed summary and command list locally 
 ## Pull request reviews
 
 Open **Agent reviews** at `/reviews` to request a review, inspect findings or check GitHub
-delivery. The dedicated worker needs signed-in GitHub and Codex CLIs on this machine. Run
+delivery. Paste a GitHub PR URL in **PR number** to fill in the repository and number.
+Click **Queue review** to start. Once reviews exist, the form folds under **Review a pull
+request** so results come first. Choose **Needs attention**, then filter by severity,
+category or text. **Copy fix brief** copies the displayed findings and reviewed commit for
+a coding agent. It starts no work. **Set up another review** fills in the form for a fresh
+review of the latest revision.
+
+The quality reviewer checks access control, data handling, and build and dependency
+changes in the visible diff. Local filtering flags possible credential material before
+inference. For coverage beyond the PR diff, run a [repository security scan](#repository-security).
+
+The dedicated worker needs signed-in GitHub and Codex CLIs on this machine. Run
 `uv run opswatch review-worker` in a terminal or install the Linux user service below.
 If upgrading from a combined worker, [restart the updated repair service first](docs/deployment.md#upgrade-the-local-workers).
 
@@ -227,7 +243,7 @@ systemctl --user enable --now opswatch-reviews
 
 Manual requests never post to GitHub. To review new PRs and new pushes to open PRs across
 your own repositories, replace `YOUR_LOGIN` with the signed-in GitHub username. Include
-`--post-comments` only if you want one GitHub comment with both reviewers' findings.
+`--post-comments` only if you want a GitHub review with both reviewers' findings and inline comments.
 Account mode includes accessible private repositories. OpsWatch filters each file locally
 before either agent sees it. Both agents review all eligible changes in batches of up to
 128 KiB each. The dashboard and GitHub comment show coverage and identify how many files
@@ -247,6 +263,37 @@ wait for capacity. Run
 `uv run opswatch auto-reviews off` to stop discovery and pending comments. See the
 [review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
 drafts, revision checks and delivery retries.
+
+## Repository security
+
+Open **Agent reviews → Repository security**, choose a repository and click **Scan repository**.
+The review worker scans the configured base branch, or the default branch for an owned
+repository. With two or more scanned repositories, **Scanned repositories** lists them by
+critical and high findings first. Choose **Scan history** to compare runs. The URL keeps the
+open tab and scan, so a link reopens the same view. Filter findings by severity, category,
+package, advisory ID, file path or availability of a fixed version. A scan uses no Codex
+calls or PR review slots. It never posts to GitHub or starts a repair.
+
+On the Linux worker, install Git, Bubblewrap, util-linux and a verified static
+[Trivy binary](https://trivy.dev/docs/latest/getting-started/installation/) on the worker's
+PATH or beside its Python executable. The integration was tested with Trivy 0.77.0.
+Run `opswatch doctor` to check the tools and advisory date. **Workflow** links directly
+to the latest high or critical findings, interrupted jobs and incomplete scans.
+Refresh the public advisory data before first use and when it ages. From the OpsWatch checkout,
+run these commands to check the latest local commit.
+
+```sh
+uv run opswatch scan-db
+uv run opswatch scan-repo .
+```
+
+Local path scans print a report without needing a monitor configuration. For machine-readable
+results use `opswatch scan-repo /path/to/repo --json`. Exit status 0 means no findings in the
+completed checks, 1 means findings, and 2 means partial coverage or failure. Inspect findings
+even on exit 2. To queue a configured GitHub repository instead, use
+`opswatch scan-repo --repo your-repository-id`, then read `opswatch scans` or
+`opswatch scans SC-0001`. See [coverage and privacy](docs/workflows.md#scan-a-whole-repository)
+for exclusions, limits and how to handle a partial result.
 
 ## Agent Studio and engineering workflow
 

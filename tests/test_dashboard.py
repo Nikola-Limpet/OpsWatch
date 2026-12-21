@@ -227,3 +227,13 @@ async def test_snapshot_reports_worker_freshness_without_starting_it(recorded):
         assert (await client.get("/api/snapshot")).json()["repair_worker"]["status"] == "running"
         store.set("repair_heartbeat", time.time() - 300)
         assert (await client.get("/api/snapshot")).json()["repair_worker"]["status"] == "stale"
+        assert (await client.get("/api/snapshot")).json()["studio_worker"]["status"] == "not_started"
+        store.set("studio_heartbeat", time.time())
+        assert (await client.get("/api/snapshot")).json()["studio_worker"]["status"] == "running"
+        # The same 30 second limit as the Studio page, so both pages agree.
+        store.set("studio_heartbeat", time.time() - 25)
+        assert (await client.get("/api/snapshot")).json()["studio_worker"]["status"] == "running"
+        beat = time.time() - 45
+        store.set("studio_heartbeat", beat)
+        studio = (await client.get("/api/snapshot")).json()["studio_worker"]
+        assert studio == {"status": "stale", "last_cycle": beat}

@@ -1,0 +1,24 @@
+const nouns: Record<string, string> = {
+  diagnose: 'an agent investigation',
+  fix: 'a code repair',
+  incident: 'incident evidence',
+};
+const actions: Record<string, string> = {
+  diagnose: 'Start an agent investigation',
+  fix: 'Start a code repair',
+  incident: 'Review incident evidence',
+};
+
+/**
+ * Replaces Telegram commands with dashboard wording. Keep this mapping equal to
+ * `next_step_text()` in formatting.py. An older worker can still send raw text.
+ */
+export function nextStepText(value?: string | null) {
+  return (value || 'Review the recorded evidence.')
+    .replace(
+      /(?:(Use|Run|Send)\s+)?\/(diagnose|fix|incident)\b(?:\s+OW-[0-9]+)?/gi,
+      (_match, verb: string | undefined, command: string) =>
+        (verb ? actions : nouns)[command.toLowerCase()],
+    )
+    .trim();
+}

@@ -25,6 +25,10 @@ READ_RESULT_RETENTION = 600
 REPOSITORY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}")
 
 
+def valid_scan_command(target, payload) -> bool:
+    return isinstance(target, str) and bool(REPOSITORY_ID.fullmatch(target)) and payload == {}
+
+
 def valid_review_command(target, payload) -> bool:
     """Only a configured repository ID and a PR number can cross the relay."""
     return (
@@ -71,13 +75,21 @@ def expire(commands: list[dict], now: float):
 
 
 def validate_target(snapshot: dict, kind: str, target: str):
-    if kind == "review":
+    if kind in {"review", "scan"}:
         if not any(repo.get("id") == target for repo in snapshot.get("review_repositories", [])):
             raise RelayError(404, "Review repository not found.")
         return
     if kind == "studio":
         if target != "workspace":
             raise RelayError(404, "Agent workspace not found.")
+        return
+    if kind == "fix" and target.startswith("PR-"):
+        review = next((r for r in snapshot.get("pr_reviews", []) if r.get("id") == target), None)
+        if not review:
+            raise RelayError(404, "Review not found.")
+        # An older local bridge publishes no fix details and cannot run this command.
+        if not (review.get("fix") or {}).get("available"):
+            raise RelayError(409, "A fix is unavailable for this review.")
         return
     if kind == "fix":
         incidents = snapshot.get("incidents", []) + snapshot.get("repair_incidents", [])
@@ -243,11 +255,14 @@ class PostgresRelay:
             return (bytes(row["data"]), row["content_type"]) if row else None
 
     def enqueue(self, kind: str, target: str, payload: dict, request_id: str | None = None):
-        if kind not in {"fix", "services", "projects", "studio", "review"}:
+        if kind not in {"fix", "services", "projects", "studio", "review", "scan"}:
             raise RelayError(400, "Unknown command kind.")
         if kind == "review":
             if not valid_review_command(target, payload):
                 raise RelayError(400, "Invalid pull request review.")
+        elif kind == "scan":
+            if not valid_scan_command(target, payload):
+                raise RelayError(400, "Invalid repository scan.")
         elif kind == "studio":
             try:
                 if not isinstance(payload, dict) or set(payload) != {"action", "payload"}:

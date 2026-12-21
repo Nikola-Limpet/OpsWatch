@@ -104,11 +104,33 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 studio_work = db.execute(
                     "SELECT count(*) FROM studio_jobs WHERE status IN ('queued','running')"
                 ).fetchone()[0]
+            # Manual work can be queued with automatic PR discovery disabled.
+            for table, statuses in (
+                ("pr_reviews", "('queued','reviewing')"),
+                ("repository_scans", "('queued','preparing','scanning')"),
+            ):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if not columns:
+                    continue
+                extra = " OR comment_status='pending'" if "comment_status" in columns else ""
+                if db.execute(f"SELECT 1 FROM {table} WHERE status IN {statuses}{extra} LIMIT 1").fetchone():
+                    state["review_work"] = True
+                if (
+                    table == "repository_scans"
+                    and db.execute("SELECT 1 FROM repository_scans LIMIT 1").fetchone()
+                ):
+                    state["scans_used"] = True
             if config.telegram.enabled:
                 delivery_problems = db.execute(
                     "SELECT count(*) FROM outbox WHERE attempts > 0 OR created < ?",
                     (time.time() - MONITOR_TIMEOUT,),
                 ).fetchone()[0]
+                if db.execute("PRAGMA table_info(repair_notification_retries)").fetchone():
+                    delivery_problems += db.execute(
+                        """SELECT count(*) FROM repair_notification_retries r
+                        JOIN repair_jobs j ON r.job_id=j.id AND r.updated=j.updated
+                        WHERE j.updated>j.notified"""
+                    ).fetchone()[0]
 
     return state, checks, delivery_problems, studio_work
 
@@ -143,7 +165,7 @@ def health_report(config: Config) -> dict:
     problems.extend(_coverage_problems(targets, checks, now))
     for key, enabled, limit in (
         ("repair_heartbeat", config.repair.enabled, REPAIR_TIMEOUT),
-        ("review_heartbeat", bool(state.get("auto_review_since")), REPAIR_TIMEOUT),
+        ("review_heartbeat", state.get("auto_review_since") or state.get("review_work"), REPAIR_TIMEOUT),
         ("last_external_heartbeat", config.heartbeat_url_env, MONITOR_TIMEOUT),
     ):
         if enabled and not recent(state.get(key), now, limit):
@@ -151,6 +173,11 @@ def health_report(config: Config) -> dict:
     if studio_work and not recent(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT):
         status = "stale" if state.get("studio_heartbeat") else "missing"
         problems.append({"check": "studio_heartbeat", "status": status, "count": studio_work})
+    if state.get("scans_used"):
+        from .security_scan import advisory_status
+
+        if (status := advisory_status()) != "current":
+            problems.append({"check": "scan-db", "status": status})
     if state.get("monitor_restart_required"):
         problems.append({"check": "monitor_settings", "status": "restart_required"})
     if config.telegram.enabled and config.telegram.mode == "standalone" and state.get("telegram_unavailable"):

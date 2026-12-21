@@ -17,6 +17,24 @@ from the function bundle after compilation.
 
 The current configuration uses Singapore (`sin1`). If you deploy your own instance, choose a suitable region near the dedicated relay database.
 
+The relay uses the exact runtime versions in `requirements.txt`. The manual bundle
+copies the same validated manifest. After an intentional dependency update, generate
+the pins from the frozen environment on Linux with CPython 3.12. Review the diff
+before committing it.
+
+```sh
+uv sync --frozen --group dev
+uv run --frozen python scripts/relay-requirements.py > requirements.next &&
+  mv requirements.next requirements.txt
+uv run --frozen pytest -q tests/test_cloud_bundle.py
+```
+
+CI checks for missing, modified and extra dashboard assets after building. A second
+job verifies a pinned Trivy archive, refreshes public advisories, runs an isolated
+fixture and scans the checked-out commit. Findings, failed scans and partial coverage
+fail this job. Only totals and coverage warnings appear in the CI log. Use
+`opswatch scan-repo . --refresh-db` at that commit for local details.
+
 Configure these as sensitive environment variables on the dashboard project:
 
 | Variable | Purpose |

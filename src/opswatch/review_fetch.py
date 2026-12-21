@@ -41,9 +41,10 @@ def _complete(patch, revision):
     return (files, additions, deletions) == (revision.files, revision.additions, revision.deletions)
 
 
-async def _git_diff(github, base, head, env, runner):
+async def _git_diff(github, number, revision, env, runner):
     # PRs show changes since the merge base. Comparing directly with today's
     # base tip would report unrelated commits as deletions in the PR.
+    base, head = revision.base, revision.head
     compare = f"repos/{github}/compare/{base}...{head}?per_page=1"
     merge_base = await runner(
         ["gh", "api", "--hostname", "github.com", compare, "--jq", ".merge_base_commit.sha"],
@@ -89,33 +90,62 @@ async def _git_diff(github, base, head, env, runner):
                 "--filter=blob:none",
                 "--no-auto-maintenance",
                 "origin",
-                ancestor,
-                head,
+                f"{ancestor}:refs/opswatch/ancestor",
+                f"refs/pull/{number}/head:refs/opswatch/head",
             ],
             env=isolated,
             cwd=directory,
             timeout=180,
         )
-        return await runner(
+        # The advertised pull ref works for forks but can move during fetch. Resolve
+        # both objects before trusting attributes or diffing any of the retrieved data.
+        resolved = await runner(
             [
                 *git,
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--find-renames",
-                "--submodule=short",
-                ancestor,
-                head,
-                "--",
+                "rev-parse",
+                "--revs-only",
+                "--end-of-options",
+                "refs/opswatch/ancestor^{commit}",
+                "refs/opswatch/head^{commit}",
             ],
-            # A bare repository has no checked out .gitattributes. Use the PR's
-            # declarations for binary files without enabling external drivers.
-            env={**isolated, "GIT_ATTR_SOURCE": head},
+            env=isolated,
             cwd=directory,
-            timeout=180,
-            stdout_limit=MAX_DIFF_BYTES,
+            timeout=30,
         )
+        if resolved.splitlines() != [ancestor, head]:
+            raise ValueError("The PR revision moved during fetch. Request a new review.")
+
+        async def diff(renames):
+            return await runner(
+                [
+                    *git,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    renames,
+                    "--submodule=short",
+                    ancestor,
+                    head,
+                    "--",
+                ],
+                # Read binary attributes from the verified head without enabling external drivers.
+                env={**isolated, "GIT_ATTR_SOURCE": head},
+                cwd=directory,
+                timeout=180,
+                stdout_limit=MAX_DIFF_BYTES,
+            )
+
+        patch = await diff("--find-renames")
+        if _complete(patch, revision):
+            return patch
+        # Providers can classify the same changes as a rename or as an add/delete.
+        # Try just one alternate representation and require full parity for it too.
+        if "\nrename from " in patch:
+            return await diff("--no-renames")
+        if "\nnew file mode " in patch and "\ndeleted file mode " in patch:
+            return await diff("--find-renames=25%")
+        return patch
 
 
 async def fetch_diff(job, args, env, revision, *, runner):
@@ -124,6 +154,8 @@ async def fetch_diff(job, args, env, revision, *, runner):
     github = job["github"]
     if not (
         re.fullmatch(r"[a-zA-Z0-9_-]+/(?!\.{1,2}$)[a-zA-Z0-9_.-]+", github)
+        and type(job.get("number")) is int
+        and 1 <= job["number"] <= 999_999_999
         and _SHA.fullmatch(base)
         and _SHA.fullmatch(head)
         and args == [str(job["number"]), "--repo", github]
@@ -138,7 +170,7 @@ async def fetch_diff(job, args, env, revision, *, runner):
         if _complete(patch, revision):
             return patch
     try:
-        patch = await _git_diff(github, base, head, env, runner)
+        patch = await _git_diff(github, job["number"], revision, env, runner)
     except RuntimeError as exc:
         if "exceeded the output limit" in str(exc):
             limit = MAX_DIFF_BYTES // (1024 * 1024)

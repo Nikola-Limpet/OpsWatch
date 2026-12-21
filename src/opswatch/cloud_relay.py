@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
-from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command
+from .cloud_store import REPOSITORY_ID, RelayError, valid_review_command, valid_scan_command
 from .favicons import image_type
 from .studio_api import read_studio_action
 from .web_assets import SPA_PATHS, frontend_asset, frontend_page
@@ -27,6 +27,7 @@ ASSETS = Path(__file__).with_name("dashboard_assets")
 LIMIT = 4 * 1024 * 1024
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\Z")
 INCIDENT = re.compile(r"OW-[0-9]{1,17}\Z")
+REVIEW = re.compile(r"PR-[0-9]{4,17}\Z")
 ASSET_NAMES = {"app.css", "app.js", "geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -90,6 +91,7 @@ def validate_snapshot(snapshot):
         "queries",
         "repairs",
         "pr_reviews",
+        "repository_scans",
         "review_repositories",
         "repair_incidents",
         "investigations",
@@ -97,7 +99,7 @@ def validate_snapshot(snapshot):
         items = snapshot.get(key, [])
         if not isinstance(items, list) or len(items) > 5000 or any(not isinstance(i, dict) for i in items):
             raise ValueError("Invalid snapshot collection")
-    for key in ("monitor", "summary", "automation", "auto_reviews", "review_worker"):
+    for key in ("monitor", "summary", "automation", "auto_reviews", "review_worker", "studio_worker"):
         if key in snapshot and not isinstance(snapshot[key], dict):
             raise ValueError("Invalid snapshot details")
     for service in snapshot.get("services", []):
@@ -118,6 +120,10 @@ def validate_snapshot(snapshot):
             raise ValueError("Invalid project services")
         for service in services:
             validate_service(service)
+    for review in snapshot.get("pr_reviews", []):
+        fix = review.get("fix")
+        if fix is not None and not (isinstance(fix, dict) and isinstance(fix.get("job") or {}, dict)):
+            raise ValueError("Invalid review fix")
     for incident in snapshot.get("incidents", []) + snapshot.get("repair_incidents", []):
         if not isinstance(incident.get("ref"), str) or not INCIDENT.fullmatch(incident["ref"]):
             raise ValueError("Invalid incident reference")
@@ -217,6 +223,14 @@ async def read_review(request) -> tuple[str, dict]:
     return target, body
 
 
+async def read_scan(request) -> str:
+    body = await read_json(request, 256)
+    target = body.pop("repository", None) if isinstance(body, dict) else None
+    if not valid_scan_command(target, body):
+        raise RelayError(400, "Supply only a configured repository ID.")
+    return target
+
+
 def public_snapshot(snapshot, freshness, now):
     data = (
         copy.deepcopy(snapshot)
@@ -234,6 +248,7 @@ def public_snapshot(snapshot, freshness, now):
             "queries": [],
             "repairs": [],
             "pr_reviews": [],
+            "repository_scans": [],
             "review_repositories": [],
             "automation": {},
         }
@@ -249,6 +264,8 @@ def public_snapshot(snapshot, freshness, now):
             data["repair_worker"]["status"] = "stale"
         if isinstance(data.get("review_worker"), dict):
             data["review_worker"]["status"] = "stale"
+        if isinstance(data.get("studio_worker"), dict):
+            data["studio_worker"]["status"] = "stale"
         if isinstance(data.get("studio"), dict):
             _mark_studio_stale(data["studio"])
         summary = data.setdefault("summary", {})
@@ -347,11 +364,26 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
             raise RelayError(400, "Supply only an enabled value of true or false.")
         return await enqueue_command(request, kind, target, payload)
 
+    async def enqueue_fix(request: Request):
+        if not authorized(request):
+            raise RelayError(403, "Reload the dashboard before starting a fix.")
+        target = request.path_params["target"]
+        if not REVIEW.fullmatch(target):
+            return Response(status_code=404)
+        if await read_json(request, 128, allow_empty=True):
+            raise RelayError(400, "Supply no options with this request.")
+        return await enqueue_command(request, "fix", target, {})
+
     async def review(request: Request):
         if not authorized(request):
             raise RelayError(403, "Reload the dashboard before requesting a review.")
         target, payload = await read_review(request)
         return await enqueue_command(request, "review", target, payload)
+
+    async def scan(request: Request):
+        if not authorized(request):
+            raise RelayError(403, "Reload the dashboard before requesting a scan.")
+        return await enqueue_command(request, "scan", await read_scan(request), {})
 
     async def enqueue_command(request, kind, target, payload):
         identity = request.headers.get("x-opswatch-request-id")
@@ -405,6 +437,8 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         ("/api/bridge/sync", sync, ["POST"]),
         ("/api/incidents/{target}/fix", enqueue, ["POST"]),
         ("/api/reviews", review, ["POST"]),
+        ("/api/reviews/{target}/fix", enqueue_fix, ["POST"]),
+        ("/api/scans", scan, ["POST"]),
         ("/api/{kind}/{target}/monitoring", enqueue, ["POST"]),
         ("/api/commands/{identity}", command, ["GET"]),
         ("/api/studio", studio_state, ["GET"]),

@@ -755,13 +755,8 @@ class Collector:
                         )
                     )
                     return observations, []
-                observations.append(
-                    Observation(
-                        target.id, "query-statistics", "monitoring", True, "Query statistics available"
-                    )
-                )
                 await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
-                reset = str((await cursor.fetchone())["stats_reset"])
+                reset = (await cursor.fetchone())["stats_reset"]
                 await cursor.execute("""SELECT userid::text, dbid::text, queryid::text,
                     toplevel, query, calls,
                     total_exec_time, rows, shared_blks_hit, shared_blks_read
@@ -770,16 +765,50 @@ class Collector:
                     AND query NOT ILIKE '%%pg_stat_statements%%'
                     ORDER BY total_exec_time DESC LIMIT 200""")
                 rows = await cursor.fetchall()
+                await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
+                if reset is None or reset != (await cursor.fetchone())["stats_reset"]:
+                    observations.append(
+                        Observation(
+                            target.id,
+                            "query-statistics",
+                            "monitoring",
+                            None,
+                            "Statistics reset during collection. Waiting for a new baseline.",
+                        )
+                    )
+                    return observations, []
+        reset = str(reset)
+        complete = all(row["queryid"] is not None and row["query"] for row in rows)
+        observations.append(
+            Observation(
+                target.id,
+                "query-statistics",
+                "monitoring",
+                True if complete else None,
+                "Query statistics available" if complete else "Some query identities are unavailable",
+                {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
+            )
+        )
         current, previous = {}, self.store.get(f"pg:{target.id}", {})
+        sampled_at = time.time()
+        gap = sampled_at - self.store.get(f"pg_sample:{target.id}", 0)
+        if gap < 0 or gap > target.interval_seconds * 2 + 30:
+            previous = {}
         for row in rows:
+            if not row["query"] or row["queryid"] is None:
+                continue
             key = f"{row['userid']}:{row['dbid']}:{row['queryid']}:{row.get('toplevel', True)}"
             current[key] = {"calls": row["calls"], "time": row["total_exec_time"], "reset": reset}
             old = previous.get(key)
-            if not old or old["reset"] != reset or row["calls"] < old["calls"]:
+            if not old or old["reset"] != reset:
                 continue
             calls = row["calls"] - old["calls"]
             elapsed = row["total_exec_time"] - old["time"]
-            if calls < target.min_query_calls or elapsed < 0:
+            if calls < 0 or elapsed < 0:
+                # An individual statement can reset without a reset of the whole extension.
+                current[key]["baseline_reset"] = True
+                continue
+            if calls < target.min_query_calls:
                 continue
             mean = round(elapsed / calls, 2)
             observations.append(
@@ -805,8 +834,7 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        self.store.set(f"pg:{target.id}", current)
-        self.store.set(f"pg_sample:{target.id}", time.time())
+        self.store.save_query_baseline(target.id, current, sampled_at)
         return observations, []
 
     async def server(self, target: Target):

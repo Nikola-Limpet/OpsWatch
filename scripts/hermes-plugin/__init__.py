@@ -1,13 +1,13 @@
-"""Hermes plugin: route registered commands to Opswatch's private owner chat."""
+"""Hermes plugin: route registered commands to OpsWatch's private owner chat."""
 
 COMMANDS = {
     "opsstatus": ("Application and monitor status", ""),
-    "incidents": ("Open Opswatch incidents", ""),
+    "incidents": ("Open OpsWatch incidents", ""),
     "incident": ("Incident evidence", "OW-0001"),
     "diagnose": ("Agent fix suggestion", "OW-0001"),
     "queries": ("Measured slow database queries", ""),
     "opsmodel": ("Show or change diagnosis model", "MODEL_ID"),
-    "opshelp": ("Opswatch command reference", ""),
+    "opshelp": ("OpsWatch command reference", ""),
     "opsask": ("Ask about monitor evidence", "QUESTION"),
     "fix": ("Repair an incident and prepare a draft PR", "OW-0001"),
     "repairs": ("Repair job progress and PRs", ""),
@@ -32,7 +32,7 @@ def register(ctx):
 
     entry = platform_registry.get("telegram")
     if entry is None:
-        raise RuntimeError("Opswatch buttons require the Hermes Telegram platform")
+        raise RuntimeError("OpsWatch buttons require the Hermes Telegram platform")
     original_factory = entry.adapter_factory
     if not getattr(original_factory, "_opswatch_buttons", False):
 

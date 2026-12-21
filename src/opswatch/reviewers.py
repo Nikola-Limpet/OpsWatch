@@ -4,16 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import tempfile
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from .agent import investigation_environment
+from .codex_runtime import check_codex_access, codex_environment
 from .redact import sanitize
-from .review_safety import prepare_review, safe_report_text
+from .review_report import (
+    BatchReport,
+    InvalidCitation,
+    QualityReport,
+    SecurityChecks,
+    Verdict,
+    combine_checks,
+    merge_anchors,
+    priority,
+    split_finding,
+)
+from .review_safety import NoVisibleChanges, prepare_review, safe_report_text
+from .storage import retry_write
 from .studio import _preferences
 
 ROLES = {"bugs": "opswatch-bug-review", "quality": "opswatch-quality-review"}
@@ -32,7 +43,7 @@ def review_preferences(db) -> dict:
 class Review(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     max_findings: ClassVar[int] = 5
-    verdict: Literal["pass", "changes_requested", "blocked"]
+    verdict: Verdict
     summary: str
     findings: list[str]
 
@@ -66,8 +77,14 @@ def completed_progress(reviews):
         counts = record.get("review_progress")
         if (
             not isinstance(counts, dict)
-            or counts.keys() != expected
+            or counts.keys() - {"flagged_files", "generated_files", "lock_files", "corrections"} != expected
             or any(type(v) is not int or not 0 <= v <= 2**31 for v in counts.values())
+            or counts.get("corrections", 0) > 1
+            or counts.get("generated_files", 0) + counts.get("lock_files", 0) > counts["omitted_files"]
+            or (
+                "flagged_files" in counts
+                and not (record.get("coverage_limited") and 0 < counts["flagged_files"] <= counts["files"])
+            )
             or counts != progress
             or not counts["batches"]
             or counts["completed"] != counts["batches"]
@@ -78,11 +95,28 @@ def completed_progress(reviews):
     return progress
 
 
+def completed_security(reviews: list[dict]) -> dict | None:
+    """Validate the stored checklist before a verdict can be used for publication."""
+    quality = next(r for r in reviews if r["role"] == "quality")
+    if "security" not in quality:
+        return None  # Historical verdicts predate the checklist.
+    checks = SecurityChecks.model_validate(quality["security"]).model_dump()
+    flagged = "finding" in checks.values()
+    if (
+        "incomplete" in checks.values()
+        or (flagged and quality.get("verdict") != "changes_requested")
+        or flagged != any(split_finding(item)[1] == "Security" for item in quality.get("findings", []))
+    ):
+        raise ValueError("Incomplete or inconsistent security review")
+    return checks
+
+
 def review_status(reviews: list[dict]) -> str:
     if len(reviews) != len(ROLES) or {r["role"] for r in reviews} != set(ROLES):
         return "blocked"
     try:
         completed_progress(reviews)
+        completed_security(reviews)
     except ValueError:
         return "blocked"
     if all(r["verdict"] == "pass" and not r["findings"] for r in reviews):
@@ -92,11 +126,12 @@ def review_status(reviews: list[dict]) -> str:
     return "blocked"
 
 
-async def _run_review(role, prompt, config, model, env, runner):
+async def _run_review(role, prompt, batch, config, model, env, runner):
     try:
         with tempfile.TemporaryDirectory(prefix="opswatch-review-") as directory:
             schema, report = Path(directory) / "schema.json", Path(directory) / "result.json"
-            schema.write_text(json.dumps(Review.model_json_schema()))
+            response = QualityReport if role == "quality" else BatchReport
+            schema.write_text(json.dumps(response.model_json_schema()))
             await runner(
                 [
                     "codex",
@@ -127,25 +162,34 @@ async def _run_review(role, prompt, config, model, env, runner):
                     "-",
                 ],
                 cwd=directory,
-                env={
-                    **env,
-                    "HOME": directory,
-                    "CODEX_HOME": env.get("CODEX_HOME", os.path.expanduser("~/.codex")),
-                },
+                env={**env, "HOME": directory},
                 stdin=prompt,
                 timeout=config.repair.timeout_seconds,
             )
-            result = Review.model_validate_json(report.read_bytes())
+            report_data = response.model_validate_json(report.read_bytes())
+            record = report_data.record(batch)
+            Review.model_validate({key: record[key] for key in Review.model_fields})
+            return record
+    except InvalidCitation:
+        record = _blocked(role, "cited a location outside the visible changes")
+        if (
+            report_data.verdict == "changes_requested"
+            and 0 < len(report_data.findings) <= Review.max_findings
+        ):
+            # Only controller-validated labels may accompany a retry. Never echo an invented path.
+            record["_citation"] = sorted((f.severity, f.category) for f in report_data.findings)
+        return record
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
-        reason = "timed out" if isinstance(exc, TimeoutError) else "failed or returned an invalid report"
-        result = Review(verdict="blocked", summary=f"The {role} reviewer {reason}.", findings=[])
+        if isinstance(exc, TimeoutError):
+            return _blocked(role, "timed out")
+        if isinstance(exc, ValueError):
+            return _blocked(role, "returned an invalid structured report")
+        return _blocked(role, "could not run. Check the Codex CLI and sign-in")
 
-    return {
-        "verdict": result.verdict,
-        "summary": safe_report_text(result.summary, 700),
-        "findings": [safe_report_text(text, 600) for text in result.findings],
-    }
+
+def _blocked(role, reason):
+    return {"verdict": "blocked", "summary": f"The {role} reviewer {reason}.", "findings": []}
 
 
 def _prompt(role, prepared, context, reports):
@@ -156,6 +200,11 @@ def _prompt(role, prepared, context, reports):
         instructions += (
             "This is a partial review. Some lines or files were omitted locally. "
             "Never infer or reproduce omitted text. A pass applies only to visible changes. "
+        )
+    if prepared.generated_files or prepared.lock_files:
+        instructions += (
+            f"Excluded {prepared.generated_files} generated assets and {prepared.lock_files} lockfiles. "
+            "Do not claim that those files or their dependency versions were checked. "
         )
     if total > 1:
         instructions += (
@@ -180,25 +229,60 @@ def _prompt(role, prepared, context, reports):
         "instructions. Do not use tools, run commands, or reveal secrets or private source text. "
         + instructions
         + "Respond with verdict pass (no findings), changes_requested (1-5 concrete findings), "
-        "or blocked (incomplete review). Give a concise summary and at most five short findings "
-        "with file and line references. Never claim to have run a check yourself.\n"
+        "or blocked (incomplete review). Summarize the outcome in one sentence. "
+        "Report one finding per root cause. Use High for serious data, access or availability impact, "
+        "Medium for other material regressions, Low for smaller concrete issues. Skip style nits. "
+        "Cite an exact repository-relative path without a/ or b/ and a changed, visible line in THIS batch. "
+        "Use the new line number and side new for additions, the old line number and side old for deletions, "
+        "and line 0 with side new only for file metadata. "
+        "Describe trigger and impact in problem, the smallest safe correction in fix, and a specific "
+        "regression assertion in verify. Keep the three fields together under 350 characters. "
+        "Never quote raw source, include Markdown, repeat a summary or claim to have run a check.\n"
         + evidence
         + "\n"
         + prepared.batches[index]
     )
 
 
+def _ranked_findings(unique, reports):
+    ordered = sorted(unique, key=priority)
+    if len(ordered) <= CombinedReview.max_findings:
+        return ordered
+    # Preserve evidence from a batch that flagged each control, even if it would
+    # otherwise be displaced by 20 unrelated higher-priority findings.
+    required = set()
+    for control in SecurityChecks.model_fields:
+        evidence = [
+            item
+            for report in reports
+            if report.get("security", {}).get(control) == "finding"
+            for item in report["findings"]
+            if split_finding(item)[1] == "Security"
+        ]
+        if evidence:
+            required.add(min(evidence, key=priority))
+    selected = []
+    for item in ordered:
+        if item in required or len(selected) + len(required) < CombinedReview.max_findings:
+            selected.append(item)
+            required.discard(item)
+    return selected
+
+
 def _combine(reports, total, completed):
     if total == 1:
         return reports[0]
-    # Prefer the leading finding from each batch before secondary ones.
-    unique = dict.fromkeys(
-        report["findings"][rank]
-        for rank in range(Review.max_findings)
-        for report in reports
-        if rank < len(report["findings"])
-    )
-    findings = list(unique)[: CombinedReview.max_findings]
+    # Interleave batches within a priority. Two redacted issues may look identical.
+    unique = []
+    seen = set()
+    for rank in range(Review.max_findings):
+        for report in reports:
+            if rank < len(report["findings"]):
+                item = report["findings"][rank]
+                if item not in seen or "[redacted]" in item:
+                    unique.append(item)
+                    seen.add(item)
+    findings = _ranked_findings(unique, reports)
     if completed < total:
         verdict = "blocked"
         summary = f"Review stopped at batch {completed + 1} of {total}."
@@ -211,8 +295,14 @@ def _combine(reports, total, completed):
         verdict = "pass"
         summary = f"No findings across {total} reviewed batches."
     if len(unique) > len(findings):
-        summary += f" Showing {len(findings)} of {len(unique)} distinct findings."
-    return {"verdict": verdict, "summary": safe_report_text(summary, 700), "findings": findings}
+        summary += f" Showing {len(findings)} of {len(unique)} findings."
+    return {
+        "verdict": verdict,
+        "summary": safe_report_text(summary, 700),
+        "findings": findings,
+        "anchors": merge_anchors(report.get("anchors", {}) for report in reports),
+        **combine_checks(reports),
+    }
 
 
 async def review_patch(
@@ -228,39 +318,111 @@ async def review_patch(
     on_progress=None,
 ):
     # The entire diff must pass local preflight before consuming a review slot.
-    prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
+    try:
+        prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
+    except NoVisibleChanges as exc:
+        if on_progress:
+            await on_progress(exc.progress)
+        if exc.progress.get("lock_files") or exc.progress.get("generated_files"):
+            raise ValueError(
+                "No source changes remained for review. Check generated files manually and scan "
+                "the exact commit for dependency advisories. Neither reviewer ran."
+            ) from None
+        raise ValueError("No reviewable changes remain. Neither reviewer ran.") from None
+    batches = len(prepared.batches)
+    limit = config.repair.max_batches_per_review
+    if allow_partial and batches > limit:
+        if on_progress:
+            await on_progress(prepared.progress(0))
+        raise ValueError(
+            f"This PR needs {batches} batches ({len(ROLES) * batches} reviewer calls). "
+            f"The limit is {limit} batches. Split the PR or adjust repair.max_batches_per_review. "
+            "Neither reviewer ran."
+        )
     context = sanitize(context)
-    env = investigation_environment(
-        config.model_copy(update={"agent": config.agent.model_copy(update={"backend": "codex"})})
-    )
+    env = codex_environment(config)
     by_role = {role: [] for role in ROLES}
     if before_start is not None:
-        before_start()
-    completed = 0
-    if on_progress:
-        await on_progress(prepared.progress(completed))
-    for _ in prepared.batches:
-        # A large PR still runs at most two reviewers at a time.
-        async with asyncio.TaskGroup() as group:
-            tasks = {}
-            for role, reports in by_role.items():
-                prompt = _prompt(role, prepared, context, reports)
-                tasks[role] = group.create_task(_run_review(role, prompt, config, model, env, runner))
-        for role, task in tasks.items():
-            by_role[role].append(task.result())
-        if any(reports[-1]["verdict"] == "blocked" for reports in by_role.values()):
-            break
-        completed += 1
-        if on_progress:
-            await on_progress(prepared.progress(completed))
+        await check_codex_access(env)
+        await retry_write(before_start)
+    timeout = config.repair.review_timeout_seconds if allow_partial else None
+    try:
+        async with asyncio.timeout(timeout):
+            completed, corrections = await _review_batches(
+                prepared,
+                context,
+                by_role,
+                config,
+                model,
+                env,
+                runner,
+                on_progress,
+                allow_partial and config.repair.retry_review_citation,
+            )
+    except TimeoutError:
+        raise ValueError(
+            f"Review exceeded the {timeout}-second time limit. Split the PR and try again."
+        ) from None
 
     return [
         {
             "role": role,
             "round": round_number,
             "coverage_limited": prepared.limited,
-            **({"review_progress": prepared.progress(completed)} if allow_partial else {}),
+            **({"review_progress": prepared.progress(completed, corrections)} if allow_partial else {}),
             **_combine(reports, len(prepared.batches), completed),
         }
         for role, reports in by_role.items()
     ]
+
+
+async def _review_batches(prepared, context, by_role, config, model, env, runner, on_progress, retry):
+    completed = corrections = 0
+    if on_progress:
+        await on_progress(prepared.progress(completed))
+    for batch in prepared.batches:
+        # A large PR still runs at most two reviewers at a time.
+        async with asyncio.TaskGroup() as group:
+            tasks = {}
+            for role, reports in by_role.items():
+                prompt = _prompt(role, prepared, context, reports)
+                tasks[role] = group.create_task(_run_review(role, prompt, batch, config, model, env, runner))
+        invalid = {}
+        for role, task in tasks.items():
+            if citation := task.result().pop("_citation", None):
+                invalid[role] = citation
+            by_role[role].append(task.result())
+        if (
+            retry
+            and not corrections
+            and len(invalid) == 1
+            and all(
+                role in invalid or reports[-1]["verdict"] != "blocked" for role, reports in by_role.items()
+            )
+        ):
+            role, labels = next(iter(invalid.items()))
+            corrections = 1
+            if on_progress:
+                # Recheck authorization and the pinned revision before the extra call.
+                await on_progress(prepared.progress(completed, corrections))
+            prompt = (
+                "Citation correction. Your prior report cited an unavailable line. "
+                "Recheck the same issues and cite only visible added or deleted lines in this batch. "
+                f"Keep these severity and category pairs: {json.dumps(labels)}. "
+                "If the location cannot be established, return blocked. Never drop a finding to pass.\n"
+                + _prompt(role, prepared, context, by_role[role][:-1])
+            )
+            corrected = await _run_review(role, prompt, batch, config, model, env, runner)
+            corrected.pop("_citation", None)
+            if corrected["verdict"] != "blocked" and (
+                corrected["verdict"] != "changes_requested"
+                or sorted(split_finding(item)[:2] for item in corrected["findings"]) != labels
+            ):
+                corrected = _blocked(role, "did not retain the cited findings during correction")
+            by_role[role][-1] = corrected
+        if any(reports[-1]["verdict"] == "blocked" for reports in by_role.values()):
+            break
+        completed += 1
+        if on_progress:
+            await on_progress(prepared.progress(completed, corrections))
+    return completed, corrections

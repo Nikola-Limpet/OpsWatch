@@ -39,19 +39,24 @@ async def test_complete_ordinary_diff_uses_only_the_existing_read():
     ],
 )
 async def test_pinned_fallback_for_missing_files_and_size_limits(initial):
-    runner = AsyncMock(side_effect=[initial, ANCESTOR + "\n", "", "", FULL])
+    runner = AsyncMock(side_effect=[initial, ANCESTOR + "\n", "", "", f"{ANCESTOR}\n{HEAD}\n", FULL])
     assert await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner) == FULL
-    _, compare, init, fetch, diff = runner.await_args_list
+    _, compare, init, fetch, resolve, diff = runner.await_args_list
     assert compare.args[0][:4] == ["gh", "api", "--hostname", "github.com"]
     assert compare.args[0][4] == f"repos/owner/web/compare/{BASE}...{HEAD}?per_page=1"
     assert init.args[0][-3:] == ["init", "--bare", "--template="]
-    assert fetch.args[0][-3:] == ["origin", ANCESTOR, HEAD]
+    assert fetch.args[0][-3:] == [
+        "origin",
+        f"{ANCESTOR}:refs/opswatch/ancestor",
+        "refs/pull/17/head:refs/opswatch/head",
+    ]
+    assert resolve.args[0][-2:] == ["refs/opswatch/ancestor^{commit}", "refs/opswatch/head^{commit}"]
     assert "--no-recurse-submodules" in fetch.args[0]
     assert diff.args[0][-3:] == [ANCESTOR, HEAD, "--"]
     assert {"--no-textconv", "--no-ext-diff"} <= set(diff.args[0])
     assert diff.kwargs["stdout_limit"] == MAX_DIFF_BYTES
     assert diff.kwargs["env"]["GIT_ATTR_SOURCE"] == HEAD
-    for call in (init, fetch, diff):
+    for call in (init, fetch, resolve, diff):
         argv = call.args[0]
         assert argv[0] == "git"
         assert "remote.origin.url=https://github.com/owner/web.git" in argv
@@ -101,11 +106,31 @@ async def test_non_size_errors_remain_retryable_without_fallback_or_private_deta
     ],
 )
 async def test_incomplete_or_failed_git_diff_always_cleans_up(result, error):
-    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", result])
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", f"{ANCESTOR}\n{HEAD}", result])
     with pytest.raises(error) as exc:
         await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
     assert "private" not in str(exc.value)
     assert not Path(runner.await_args.kwargs["cwd"]).exists()
+
+
+@pytest.mark.parametrize("refs", [f"{HEAD}\n{HEAD}", f"{ANCESTOR}\n{BASE}", HEAD, ""])
+async def test_moved_fork_ref_and_wrong_merge_base_are_rejected_before_diff(refs):
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", refs])
+    with pytest.raises(ValueError, match="revision moved"):
+        await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
+    assert runner.await_count == 5 and "rev-parse" in runner.await_args.args[0]
+
+
+@pytest.mark.parametrize("alternative", [FULL, PART])
+async def test_rename_representation_can_change_only_with_exact_provider_counts(alternative):
+    rename = "diff --git a/app.py b/test.py\nsimilarity index 100%\nrename from app.py\nrename to test.py\n"
+    runner = AsyncMock(side_effect=[PART, ANCESTOR, "", "", f"{ANCESTOR}\n{HEAD}", rename, alternative])
+    if alternative == PART:
+        with pytest.raises(ValueError, match="does not cover all"):
+            await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner)
+    else:
+        assert await fetch_diff(JOB, ARGS, ENV, REVISION, runner=runner) == FULL
+    assert "--no-renames" in runner.await_args.args[0] and runner.await_count == 7
 
 
 async def test_large_stdout_allowance_does_not_expand_stderr():
@@ -142,6 +167,9 @@ async def test_real_git_fallback_reads_over_four_mib_without_checking_out_or_dif
     await git("add", "large.txt")
     await git("commit", "-m", "large PR")
     head = await git("rev-parse", "HEAD")
+    await git("update-ref", "refs/pull/17/head", head)
+    await git("switch", "main")
+    await git("branch", "-D", "feature")
 
     async def local(argv, **kwargs):
         if argv[:2] == ["gh", "pr"]:

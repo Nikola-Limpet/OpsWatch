@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -7,12 +8,37 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import Config
+from .config import Config, Target
+from .notifications import Notifications, quiet_resolution
 from .redact import sanitize
 from .types import Observation
 
 QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
+
+
+async def retry_write(operation):
+    """Retry only a rolled-back SQLite transaction, never agent, GitHub or scanner work."""
+    delay = 0.05
+    while True:
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+            if asyncio.current_task().cancelling():
+                # The next worker recovers jobs that could not be settled at shutdown.
+                raise asyncio.CancelledError from None
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 1)
+
+
+async def write_row(db, sql, parameters):
+    def update():
+        with db:
+            return db.execute(sql, parameters).rowcount
+
+    return await retry_write(update)
 
 
 class Store:
@@ -160,8 +186,95 @@ class Store:
             self.db.execute(
                 """UPDATE checks SET successes=0 WHERE target=? AND successes>0
                 AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
-                AND kind IN ('application error','security'))""",
+                AND kind IN ('application error','security','query performance'))""",
                 (target, target),
+            )
+            self.db.execute(
+                "DELETE FROM state WHERE name IN (?,?,?)",
+                (f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
+            )
+
+    def save_query_baseline(self, target: str, counters: dict, sampled_at: float):
+        with self.db as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
+            )
+
+    def observe_query_poll(self, target: Target, items: list[Observation], config: Config, started: float):
+        """Only uninterrupted, comparable polls can quiet an unmeasured query."""
+        checks = {item.key: item for item in items if item.target == target.id}
+        required = ("collector", "database", "query-statistics")
+        if not all(key in checks and checks[key].healthy is True for key in required):
+            self.interrupt_quiet(target.id)
+            return
+        epoch = checks["query-statistics"].evidence.get("stats_reset")
+        if not epoch:
+            self.interrupt_quiet(target.id)
+            return
+        name = f"pg_window:{target.id}"
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            window = self.get(name, {})
+            last = window.get("through", 0)
+            if last >= started:
+                return
+            continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
+            current = self.get(f"pg:{target.id}", {})
+            rows = db.execute(
+                """SELECT i.*,c.checked,c.evidence AS measurement FROM incidents i JOIN checks c
+                ON i.key=c.key AND i.target=c.target WHERE i.target=? AND i.status='open'
+                AND i.kind='query performance' AND i.key LIKE 'query:%' AND i.updated<=? AND c.checked<=?""",
+                (target.id, started, started),
+            ).fetchall()
+            for row in rows:
+                if row["key"] in checks:
+                    continue
+                # The top-200 sample can omit a still-slow query. Preserve the last measurement
+                # and its time. Absence never contributes to a measured recovery streak.
+                sample = json.loads(row["measurement"])
+                counters = current.get(row["key"][6:])
+                comparable = continuous and not (counters and counters.get("baseline_reset"))
+                since = sample.get("no_sample_since", max(last, row["checked"])) if comparable else started
+                polls = sample.get("no_sample_polls", 0) + 1 if comparable else 1
+                quiet_now = started - since >= QUIET_SECONDS and polls >= max(
+                    2, config.recoveries_before_alert
+                )
+                sample.update(
+                    sample_status="no_recent_sample",
+                    quiet=quiet_now,
+                    no_sample_since=since,
+                    no_sample_polls=polls,
+                    sample_reason="insufficient_interval" if counters else "outside_sample",
+                )
+                db.execute(
+                    """UPDATE checks SET healthy=NULL,failures=0,successes=0,title='No recent sample',
+                    evidence=? WHERE target=? AND key=?""",
+                    (json.dumps(sample), target.id, row["key"]),
+                )
+                if not quiet_now:
+                    continue
+                quiet = Observation(
+                    target.id,
+                    row["key"],
+                    row["kind"],
+                    None,
+                    "No recent sample",
+                    {
+                        "sample_status": "no_recent_sample",
+                        "sample_reason": sample["sample_reason"],
+                        "last_sample_at": row["checked"],
+                        "last_slow_at": row["updated"],
+                        "quiet_seconds": int(started - since),
+                        "polls": polls,
+                    },
+                )
+                now = time.time()
+                result = self._record_recovery(quiet, row, json.dumps(quiet.evidence), now, True)
+                self._finish_sample(quiet, config, result, now)
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                (name, json.dumps({"epoch": epoch, "through": started})),
             )
 
     def checks(self) -> list[dict]:
@@ -340,8 +453,6 @@ class Store:
 
     def _finish_sample(self, item, config, notification, now):
         if notification:
-            from .notifications import Notifications
-
             if Notifications(config, self).eligible(notification, now, check_pending=True):
                 self.db.execute(
                     "INSERT INTO outbox(payload,created) VALUES (?,?)", (json.dumps(notification), now)
@@ -379,7 +490,7 @@ class Store:
                                 "sent_at": time.time(),
                                 "severity": notification["severity"],
                                 "recovered": notification.get("status") == "resolved"
-                                and notification.get("kind") not in QUIET_KINDS,
+                                and not quiet_resolution(notification),
                             }
                         ),
                     ),
@@ -413,6 +524,12 @@ class Store:
                 (cutoff,),
             )
             self.db.execute(
+                """DELETE FROM checks WHERE checked<? AND kind='query performance'
+                AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.target=checks.target
+                AND i.key=checks.key AND (i.status='open' OR i.updated>=?))""",
+                (cutoff, cutoff),
+            )
+            self.db.execute(
                 "DELETE FROM state WHERE name IN (SELECT printf('first_critical:OW-%04d',id) "
                 "FROM incidents WHERE status='resolved' AND updated<?)",
                 (cutoff,),
@@ -421,7 +538,8 @@ class Store:
             self.db.execute("DELETE FROM audit WHERE created<?", (cutoff,))
             self.db.execute("DELETE FROM agent_runs WHERE created<?", (cutoff,))
             self.db.execute(
-                "DELETE FROM state WHERE (name LIKE 'logseen:%' OR name LIKE 'sentryseen:%') "
+                "DELETE FROM state WHERE (name LIKE 'logseen:%' OR name LIKE 'sentryseen:%' "
+                "OR name LIKE 'buttonseen:%') "
                 "AND CAST(value AS REAL)<?",
                 (cutoff,),
             )

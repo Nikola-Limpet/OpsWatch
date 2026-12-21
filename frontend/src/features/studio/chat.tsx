@@ -1,4 +1,6 @@
+import { AppLink } from "@/components/app-link";
 import { Hint } from "@/components/hint";
+import { useTimeFormat } from "@/components/timezone";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useCallback, useMemo, useState } from "react";
@@ -15,11 +17,13 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Archive,
+  ArchiveRestore,
   ArrowLeft,
   ArrowUp,
   Check,
   Pencil,
   Square,
+  Undo2,
   X,
 } from "lucide-react";
 import {
@@ -34,7 +38,6 @@ import {
 } from "./components";
 import {
   errorMessage,
-  formatTime,
   isActive,
   jobProgress,
   type CreatedWork,
@@ -100,6 +103,7 @@ function ConversationMessage({
   worker: StudioOverview["worker"];
   role: string;
 }) {
+  const formatTime = useTimeFormat();
   return (
     <MessagePrimitive.Root className={`studio-message studio-message-${role}`}>
       <div className="studio-message-label">
@@ -146,21 +150,21 @@ function ConversationMessage({
           </p>
         ) : null}
         {job?.status === "succeeded" && job.report_id ? (
-          <a
+          <AppLink
             className="studio-inline-link"
             href={`/reports?report=${encodeURIComponent(job.report_id)}`}
           >
             Open saved report in Reports
-          </a>
+          </AppLink>
         ) : null}
         {job?.status === "succeeded" && job.kind === "improvement" ? (
           job.problem_ids?.length ? (
-            <a
+            <AppLink
               className="studio-inline-link"
               href={`/workflow?problem=${encodeURIComponent(job.problem_ids[0])}#problems`}
             >
               Review proposals in Workflow ({job.problem_ids.length})
-            </a>
+            </AppLink>
           ) : (
             <p className="studio-small muted">
               No new proposals were recorded.
@@ -211,7 +215,7 @@ function SessionTitle({ session }: { session: StudioSession }) {
             aria-label="Save session title"
             disabled={!title.trim() || update.isPending}
           >
-            <Check />
+            <Check aria-hidden="true" />
           </Button>
           <Button
             variant="ghost"
@@ -220,7 +224,7 @@ function SessionTitle({ session }: { session: StudioSession }) {
             aria-label="Cancel rename"
             onClick={() => setEditing(false)}
           >
-            <X size={15} />
+            <X size={16} aria-hidden="true" />
           </Button>
         </form>
       ) : (
@@ -236,7 +240,7 @@ function SessionTitle({ session }: { session: StudioSession }) {
               setEditing(true);
             }}
           >
-            <Pencil />
+            <Pencil aria-hidden="true" />
           </Button>
         </div>
       )}
@@ -269,6 +273,7 @@ export function Conversation({
   overview: StudioOverview;
   onBack: () => void;
 }) {
+  const formatTime = useTimeFormat();
   const summary = overview.sessions.find((session) => session.id === sessionId);
   const query = useSession(
     sessionId,
@@ -283,6 +288,7 @@ export function Conversation({
   const [retry, setRetry] = useState<CreatedWork>();
   const cancel = useStudioAction();
   const update = useStudioAction();
+  const [justArchived, setJustArchived] = useState(false);
   const latest = query.data?.pages[0];
   const messages = useMemo(
     () => mergeMessages(query.data?.pages ?? []),
@@ -356,7 +362,7 @@ export function Conversation({
           aria-label="Back to sessions"
           onClick={onBack}
         >
-          <ArrowLeft data-icon="inline-start" />
+          <ArrowLeft data-icon="inline-start" aria-hidden="true" />
           Sessions
         </Button>
         {query.isPending ? (
@@ -369,6 +375,19 @@ export function Conversation({
         )}
       </div>
     );
+  const archived = latest.session.archived;
+  const archiveLabel = archived ? "Restore session" : "Archive session";
+  const archiveBlocked = update.isPending || isRunning;
+  function setArchived(next: boolean) {
+    if (archiveBlocked) return;
+    update.mutate(
+      {
+        name: "session_update",
+        payload: { session_id: sessionId, archived: next },
+      },
+      { onSuccess: () => setJustArchived(next) },
+    );
+  }
   const failedJobs = latest.jobs
     .slice(0, 1)
     .filter(
@@ -388,32 +407,29 @@ export function Conversation({
             aria-label="Back to sessions"
             onClick={onBack}
           >
-            <ArrowLeft />
+            <ArrowLeft aria-hidden="true" />
           </Button>
           <SessionTitle session={latest.session} />
           <Hint
             label={
-              latest.session.archived ? "Restore session" : "Archive session"
+              isRunning
+                ? `${archiveLabel} after the current job finishes or is cancelled.`
+                : archiveLabel
             }
           >
+            {/* A disabled button cannot show or announce why it is off. */}
             <Button
               variant="ghost"
               size="icon-lg"
-              aria-label={
-                latest.session.archived ? "Restore session" : "Archive session"
-              }
-              disabled={update.isPending || isRunning}
-              onClick={() =>
-                update.mutate({
-                  name: "session_update",
-                  payload: {
-                    session_id: sessionId,
-                    archived: !latest.session.archived,
-                  },
-                })
-              }
+              aria-label={archiveLabel}
+              aria-disabled={archiveBlocked || undefined}
+              onClick={() => setArchived(!archived)}
             >
-              <Archive />
+              {archived ? (
+                <ArchiveRestore aria-hidden="true" />
+              ) : (
+                <Archive aria-hidden="true" />
+              )}
             </Button>
           </Hint>
         </header>
@@ -497,6 +513,7 @@ export function Conversation({
                         : jobProgress(
                             overview.worker,
                             activeJob.status,
+                            formatTime,
                             activeJob.retry_at,
                           )}
                   </span>
@@ -511,10 +528,29 @@ export function Conversation({
               {send.error ? <ErrorNotice error={send.error} /> : null}
               {cancel.error ? <ErrorNotice error={cancel.error} /> : null}
               {update.error ? <ErrorNotice error={update.error} /> : null}
-              {latest.session.archived ? (
-                <p className="studio-small muted">
-                  Restore this session to continue the conversation.
-                </p>
+              {archived ? (
+                <div className="studio-archived" role="status">
+                  <p>
+                    {justArchived
+                      ? "Session archived. Its messages stay saved."
+                      : "Restore this session to continue the conversation."}
+                  </p>
+                  <Button
+                    variant="outline"
+                    disabled={archiveBlocked}
+                    onClick={() => setArchived(false)}
+                  >
+                    {justArchived ? (
+                      <Undo2 data-icon="inline-start" aria-hidden="true" />
+                    ) : (
+                      <ArchiveRestore
+                        data-icon="inline-start"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {justArchived ? "Undo archive" : "Restore"}
+                  </Button>
+                </div>
               ) : (
                 <>
                   <ComposerPrimitive.Root className="studio-composer">
@@ -545,14 +581,14 @@ export function Conversation({
                                   cancel.variables.payload.job_id === activeId)
                               }
                             >
-                              <Square size={16} />
+                              <Square size={16} aria-hidden="true" />
                             </ComposerPrimitive.Cancel>
                           </Button>
                         </Hint>
                       ) : (
                         <Button asChild size="icon-lg">
                           <ComposerPrimitive.Send aria-label="Send message">
-                            <ArrowUp size={19} />
+                            <ArrowUp size={20} aria-hidden="true" />
                           </ComposerPrimitive.Send>
                         </Button>
                       )}
@@ -563,9 +599,9 @@ export function Conversation({
                       <>
                         Each message saves a new 24-hour report. Choose other
                         periods in{" "}
-                        <a className="studio-inline-link" href="/reports">
+                        <AppLink className="studio-inline-link" href="/reports">
                           Reports
-                        </a>
+                        </AppLink>
                         .
                       </>
                     ) : latest.session.role === "improvement" ? (

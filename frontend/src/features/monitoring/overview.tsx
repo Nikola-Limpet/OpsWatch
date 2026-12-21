@@ -13,6 +13,7 @@ import {
   timestamp,
 } from '../../components';
 import { orderedServices } from '@/components/monitoring-summary';
+import { AppLink } from '@/components/app-link';
 import { Hint } from '@/components/hint';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -69,10 +70,10 @@ export function OverviewPage() {
             </CardDescription>
             <CardAction>
               <Button asChild variant="outline">
-                <a href="/projects">
+                <AppLink href="/projects">
                   All services{' '}
                   <ArrowRight data-icon="inline-end" aria-hidden="true" />
-                </a>
+                </AppLink>
               </Button>
             </CardAction>
           </CardHeader>
@@ -134,9 +135,20 @@ export function OverviewPage() {
                 </TableBody>
               </Table>
             ) : (
-              <Empty title="No services found" mascot="welcome">
-                Enable targets in your configuration to see recorded checks
-                here.
+              <Empty
+                title="No monitored services"
+                mascot="welcome"
+                action={
+                  <Button asChild>
+                    <AppLink href="/projects">
+                      Go to Projects
+                      <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                    </AppLink>
+                  </Button>
+                }
+              >
+                Turn on monitoring for a service in Projects. Its recorded
+                checks will appear here.
               </Empty>
             )}
           </CardContent>
@@ -151,10 +163,10 @@ export function OverviewPage() {
             </CardDescription>
             <CardAction>
               <Button asChild variant="outline">
-                <a href="/incidents">
+                <AppLink href="/incidents">
                   View all{' '}
                   <ArrowRight data-icon="inline-end" aria-hidden="true" />
-                </a>
+                </AppLink>
               </Button>
             </CardAction>
           </CardHeader>
@@ -163,7 +175,7 @@ export function OverviewPage() {
               const gap =
                 incident.kind === 'monitoring' && incident.status === 'open';
               return (
-                <a
+                <AppLink
                   className="incident-card"
                   key={incident.ref}
                   href={`/incidents?ref=${encodeURIComponent(incident.ref)}`}
@@ -185,7 +197,7 @@ export function OverviewPage() {
                       label={gap ? 'Monitoring gap' : undefined}
                     />
                   </div>
-                </a>
+                </AppLink>
               );
             })}
             {!recent.length ? (

@@ -15,7 +15,7 @@ def route():
     try:
         return importlib.import_module("opswatch.hermes_commands").handle
     except ModuleNotFoundError:
-        pytest.fail("Hermes has no Opswatch command route")
+        pytest.fail("Hermes has no OpsWatch command route")
 
 
 def setup(monkeypatch, tmp_path):

@@ -1,0 +1,170 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
+import { act, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { nextStepText } from '../features/monitoring/next-step';
+import { useSearchParam } from '../lib/search-param';
+import { keyed, severityTone } from '../severity';
+import { AppLink } from './app-link';
+import { CodeBlock } from './code-block';
+import { CopyableCode, CopyButton } from './copy-button';
+import { TooltipProvider } from './ui/tooltip';
+
+function Tab() {
+  return <output>Tab {useSearchParam('tab') ?? 'none'}</output>;
+}
+
+function routedApp(initial: string) {
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const home = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    component: () => (
+      <AppLink href="/reviews?tab=security#scan">Open security</AppLink>
+    ),
+  });
+  const reviews = createRoute({
+    getParentRoute: () => root,
+    path: '/reviews',
+    component: Tab,
+  });
+  return createRouter({
+    routeTree: root.addChildren([home, reviews]),
+    history: createMemoryHistory({ initialEntries: [initial] }),
+  });
+}
+
+describe('shared navigation', () => {
+  it('moves between pages inside the router instead of loading a document', async () => {
+    const router = routedApp('/');
+    render(<RouterProvider router={router} />);
+    const link = await screen.findByRole('link', { name: 'Open security' });
+    expect(link).toHaveAttribute('href', '/reviews?tab=security#scan');
+    await userEvent.click(link);
+    expect(await screen.findByText('Tab security')).toBeVisible();
+    expect(router.state.location.pathname).toBe('/reviews');
+    expect(router.state.location.hash).toBe('scan');
+  });
+
+  it('keeps a plain link for a page rendered without a router', () => {
+    render(<AppLink href="/incidents?ref=OW-0001">Incident</AppLink>);
+    expect(screen.getByRole('link', { name: 'Incident' })).toHaveAttribute(
+      'href',
+      '/incidents?ref=OW-0001',
+    );
+  });
+
+  it('follows one search parameter through router and browser history', async () => {
+    const router = routedApp('/reviews?tab=reviews');
+    const view = render(<RouterProvider router={router} />);
+    expect(await screen.findByText('Tab reviews')).toBeVisible();
+    await act(() =>
+      router.navigate({ to: '/reviews', search: { tab: 'security' } }),
+    );
+    expect(screen.getByText('Tab security')).toBeVisible();
+    view.unmount();
+
+    window.history.replaceState({}, '', '/studio');
+    render(<Tab />);
+    expect(screen.getByText('Tab none')).toBeVisible();
+    act(() => {
+      window.history.pushState({}, '', '/studio?tab=saved');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByText('Tab saved')).toBeVisible();
+  });
+});
+
+describe('copy actions', () => {
+  it('copies the exact command and confirms it for assistive technology', async () => {
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, 'writeText');
+    render(
+      <TooltipProvider>
+        <CopyableCode
+          text="opswatch scans SC-0001"
+          label="Copy scan command"
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText('opswatch scans SC-0001')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Copy scan command' }));
+    expect(write).toHaveBeenCalledWith('opswatch scans SC-0001');
+    expect(screen.getByRole('status')).toHaveTextContent('Copied');
+  });
+
+  it('says when the clipboard refused and never claims success', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(
+      new Error('denied'),
+    );
+    render(
+      <TooltipProvider>
+        <CopyButton text="RF-0001" label="Copy repair ID">
+          Copy ID
+        </CopyButton>
+      </TooltipProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'Copy ID' }));
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Clipboard unavailable. Select the text to copy it.',
+    );
+    expect(screen.queryByText('Copied')).toBeNull();
+  });
+
+  it('keeps long code lines intact until wrapping is requested', async () => {
+    const user = userEvent.setup();
+    const sql = 'SELECT id, payload FROM events WHERE created_at > now()';
+    const { container } = render(
+      <TooltipProvider>
+        <CodeBlock text={sql} label="query" />
+      </TooltipProvider>,
+    );
+    const block = container.querySelector('.code-block');
+    expect(container.querySelector('pre')).toHaveTextContent(sql);
+    expect(container.querySelector('pre')).toHaveAttribute('tabindex', '0');
+    expect(block).not.toHaveAttribute('data-wrap');
+    const wrap = screen.getByRole('button', { name: 'Wrap query' });
+    await user.click(wrap);
+    expect(wrap).toHaveAttribute('aria-pressed', 'true');
+    expect(block).toHaveAttribute('data-wrap', 'true');
+    expect(screen.getByRole('button', { name: 'Copy query' })).toBeVisible();
+  });
+});
+
+describe('shared wording and ranking', () => {
+  it('gives each severity one tone everywhere findings are ranked', () => {
+    expect(severityTone('Critical')).toBe('critical');
+    expect(severityTone('high')).toBe('critical');
+    expect(severityTone('MEDIUM')).toBe('warning');
+    expect(severityTone('low')).toBe('unknown');
+    expect(severityTone(undefined)).toBe('unknown');
+  });
+
+  it('numbers repeated rows so equal masked findings keep distinct keys', () => {
+    const rows = keyed(['a', 'b', 'a'], (item) => item);
+    expect(rows.map((row) => row.key)).toEqual(['1:a', '1:b', '2:a']);
+    // The first copy keeps its key when a later duplicate disappears.
+    expect(keyed(['a', 'b'], (item) => item)[0].key).toBe('1:a');
+  });
+
+  it('turns Telegram commands into the dashboard actions they start', () => {
+    expect(nextStepText('Use /fix OW-0003 to open a draft PR.')).toBe(
+      'Start a code repair to open a draft PR.',
+    );
+    expect(nextStepText('Send /diagnose for a second look.')).toBe(
+      'Start an agent investigation for a second look.',
+    );
+    expect(nextStepText('Compare it with /incident OW-0003.')).toBe(
+      'Compare it with incident evidence.',
+    );
+    expect(nextStepText(null)).toBe('Review the recorded evidence.');
+  });
+});

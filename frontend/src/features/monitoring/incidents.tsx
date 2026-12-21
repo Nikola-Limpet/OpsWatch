@@ -38,6 +38,10 @@ import {
   InvestigationLink,
   investigationActive,
 } from './incident-agent';
+import { IncidentEvidence } from './incident-evidence';
+import { nextStepText } from './next-step';
+import { AppLink } from '@/components/app-link';
+import { CodeBlock } from '@/components/code-block';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Spinner } from '@/components/ui/spinner';
@@ -549,8 +553,10 @@ function IncidentDetail({
   const evidence = { ...item.evidence };
   const recovery = evidence.recovery;
   delete evidence.recovery;
-  const lead =
-    evidence.error || evidence.message || evidence.exception || evidence.reason;
+  const leadKey = ['error', 'message', 'exception', 'reason'].find(
+    (key) => evidence[key],
+  );
+  const lead = leadKey ? evidence[leadKey] : undefined;
   const hasEvidence = originalEvidence(item);
   const investigation = useIncidentInvestigation(item, data);
   const repair = useRepair(
@@ -582,64 +588,70 @@ function IncidentDetail({
             {item.title}
           </h2>
         </div>
-        <fieldset className="incident-actions" aria-label="Incident actions">
-          <div className="action-buttons">
-            {canInvestigate ? (
-              <Button
-                size="lg"
-                disabled={busy || failed}
-                aria-busy={investigation.pending || undefined}
-                onClick={() => {
-                  if (!busy) investigation.start.mutate();
-                }}
-              >
-                {investigation.pending ? (
-                  <Spinner data-icon="inline-start" aria-hidden="true" />
-                ) : (
-                  <Bot data-icon="inline-start" aria-hidden="true" />
-                )}
-                {investigationLabel(
-                  investigation.pending,
-                  Boolean(investigation.job),
-                )}
-              </Button>
-            ) : null}
-            {repair.available ? (
-              <Button
-                variant="outline"
-                size="lg"
-                disabled={busy}
-                aria-busy={repair.pending || undefined}
-                onClick={() => {
-                  if (!busy) repair.mutation.mutate();
-                }}
-              >
-                {repair.pending ? (
-                  <Spinner data-icon="inline-start" aria-hidden="true" />
-                ) : (
-                  <Wrench data-icon="inline-start" aria-hidden="true" />
-                )}
-                {repair.pending ? 'Starting fix…' : repairLabel}
-              </Button>
-            ) : null}
-            {investigation.job ? (
-              <InvestigationLink job={investigation.job} />
-            ) : null}
-            {repair.job ? <PullRequestLink job={repair.job} /> : null}
-          </div>
+        {/* Small screens pin only the buttons. The notes scroll with the evidence. */}
+        <div className="incident-side">
+          <fieldset className="incident-actions" aria-label="Incident actions">
+            <div className="action-buttons">
+              {canInvestigate ? (
+                <Button
+                  size="lg"
+                  disabled={busy || failed}
+                  aria-busy={investigation.pending || undefined}
+                  onClick={() => {
+                    if (!busy) investigation.start.mutate();
+                  }}
+                >
+                  {investigation.pending ? (
+                    <Spinner data-icon="inline-start" aria-hidden="true" />
+                  ) : (
+                    <Bot data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  {investigationLabel(
+                    investigation.pending,
+                    Boolean(investigation.job),
+                  )}
+                </Button>
+              ) : null}
+              {repair.available ? (
+                <Button
+                  variant="outline"
+                  size="lg"
+                  disabled={busy}
+                  aria-busy={repair.pending || undefined}
+                  aria-describedby={`fix-policy-${item.ref}`}
+                  onClick={() => {
+                    if (!busy) repair.mutation.mutate();
+                  }}
+                >
+                  {repair.pending ? (
+                    <Spinner data-icon="inline-start" aria-hidden="true" />
+                  ) : (
+                    <Wrench data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  {repair.pending ? 'Starting fix…' : repairLabel}
+                </Button>
+              ) : null}
+              {investigation.job ? (
+                <InvestigationLink job={investigation.job} />
+              ) : null}
+              {repair.job ? <PullRequestLink job={repair.job} /> : null}
+            </div>
+          </fieldset>
           {repair.available ? (
-            <p className="action-note">
-              Opens a draft PR for review
-              {dailyLimitLabel(data.automation?.daily_limit)}
-              <span>No automatic merge or deploy.</span>
-            </p>
+            <div className="action-notes" id={`fix-policy-${item.ref}`}>
+              <p className="action-note">
+                Opens a draft PR for review
+                {dailyLimitLabel(data.automation?.daily_limit)}
+                <span>No automatic merge or deploy.</span>
+              </p>
+              {data.repair_worker?.status !== 'running' ? (
+                <p className="warning">
+                  Worker offline or unverified. The fix may wait in the queue.
+                </p>
+              ) : null}
+            </div>
           ) : null}
-          {repair.available && data.repair_worker?.status !== 'running' ? (
-            <p className="warning">
-              Worker offline or unverified. The fix may wait in the queue.
-            </p>
-          ) : null}
-        </fieldset>
+        </div>
       </div>
       <ScrollRegion className="detail-body" label="Incident details">
         <dl className="incident-facts">
@@ -696,6 +708,8 @@ function IncidentDetail({
           <p className="detail-intro">
             {item.kind === 'monitoring'
               ? 'The monitor could not verify all production signals. This does not establish that the application is down.'
+              : quiet && item.kind === 'query performance'
+                ? 'No recent sample. The last measured query is shown below. Current speed is unverified.'
               : quiet
                 ? 'Matching events have stopped. Production recovery and a code fix have not been verified.'
                 : 'Recovery was confirmed by repeated checks. Review the recorded observations below.'}
@@ -715,8 +729,15 @@ function IncidentDetail({
         {repair.job ? (
           <section className="detail-section repair-section">
             <div className="section-heading">
-              <h3>Repair activity</h3>
-              <Badge status={repair.status.tone} label={repair.status.label} />
+              <h3>
+                Repair activity <span className="ref-tag">{repair.job.id}</span>
+              </h3>
+              <output>
+                <Badge
+                  status={repair.status.tone}
+                  label={repair.status.label}
+                />
+              </output>
             </div>
             <RepairOutcome
               job={repair.job}
@@ -742,9 +763,9 @@ function IncidentDetail({
           </section>
         ) : null}
         {investigation.job || repair.job ? (
-          <a className="text-link agent-work-link" href="/agents">
+          <AppLink className="text-link agent-work-link" href="/agents">
             All agent work
-          </a>
+          </AppLink>
         ) : null}
         {investigation.start.error ? (
           <Alert variant="destructive">
@@ -778,27 +799,27 @@ function IncidentDetail({
               Inspect provider logs before requesting a repair.
             </p>
           ) : null}
-          <section aria-label="Recorded incident data">
-            <pre>{JSON.stringify(evidence, null, 2)}</pre>
-          </section>
+          {Object.keys(evidence).length ? (
+            <IncidentEvidence
+              evidence={evidence}
+              omit={typeof lead === 'string' ? leadKey : undefined}
+              timezone={data.timezone}
+            />
+          ) : null}
           {recovery ? (
             <Disclosure label="Recovery observation">
               <section aria-label="Recorded recovery data">
-                <pre>{JSON.stringify(recovery, null, 2)}</pre>
+                <CodeBlock
+                  text={JSON.stringify(recovery, null, 2)}
+                  label="recovery JSON"
+                />
               </section>
             </Disclosure>
           ) : null}
         </section>
         <section className="detail-section">
           <h3>Recommended next step</h3>
-          <p>
-            {(item.next_step || 'Review the recorded evidence.')
-              .replace(
-                /(?:Use|Run|Send)\s+\/(?:diagnose|fix|incident)\b(?:\s+OW-[0-9]+)?/gi,
-                'Start an agent investigation',
-              )
-              .trim()}
-          </p>
+          <p>{nextStepText(item.next_step)}</p>
           {item.action && item.action !== 'No action taken' ? (
             <p>Recorded action: {item.action}</p>
           ) : null}
@@ -905,6 +926,7 @@ function useRepair(
       );
     },
   });
-  const message = job ? job.id : readiness.reason;
+  // Repair activity already identifies the attempt and its state.
+  const message = job ? null : readiness.reason;
   return { job, status, eligible, available, mutation, message, pending };
 }

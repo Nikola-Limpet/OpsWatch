@@ -210,3 +210,99 @@ def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):
     monkeypatch.setattr("opswatch.review_safety.MAX_DIFF_BYTES", len(VISIBLE.encode()) - 1)
     with pytest.raises(ValueError, match="local review limit"):
         prepare_review(VISIBLE, allow_partial=True)
+
+
+@pytest.mark.parametrize("path", [".aws/credentials", "ops/.docker/config.json", ".kube/config"])
+def test_service_credential_files_are_hidden_even_without_named_secrets(path):
+    hidden = patch(path, f"+{SECRET}")
+    result = prepare_review(hidden + VISIBLE, allow_partial=True)
+    assert result.omitted_files == 1
+    assert result.batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(hidden, allow_partial=False)
+
+
+def test_only_new_provider_material_gets_a_warning_and_each_file_counts_once():
+    replaced = patch("a.py", "+keep()").replace("-old()", "-ghp_deleted_sample")
+    added = patch("b.py", "+ghp_first_sample\n+ghp_other_sample\n+keep()")
+    key = patch("keys.pem", "+-----BEGIN PRIVATE KEY-----")
+    result = prepare_review(replaced + added + key, allow_partial=True)
+    assert result.flagged_files == 2
+    assert result.masked_lines == 3
+    assert result.omitted_files == 1
+    assert "ghp_" not in str(result)
+    assert "keys.pem" not in str(result)
+
+
+def test_review_anchors_exclude_context_and_hidden_lines_and_keep_deletions_and_renames():
+    from opswatch.review_safety import visible_locations
+
+    batch = (
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n"
+        "--- a/old.py\n+++ b/new.py\n@@ -40,2 +51,3 @@\n context\n-before\n+[line omitted]\n+after\n"
+        "diff --git a/other.py b/other.py\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+    )
+    assert visible_locations(batch) == {
+        ("new.py", 0),
+        ("old.py", 41),
+        ("new.py", 53),
+        ("other.py", 1),
+        ("other.py", 2),
+    }
+
+
+def test_diff_sides_distinguish_replacements_and_leave_unaddressable_lines_unset():
+    from opswatch.review_safety import visible_lines
+
+    batch = (
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n@@ -4 +4 @@\n-a\n+b\n"
+        "diff --git a/x.py b/x.py\n@@ -7,2 +7 @@\n-a\n-b\n+c\n"
+    )
+    assert visible_lines(batch) == {
+        ("new.py", 0): set(),
+        ("old.py", 4): set(),
+        ("new.py", 4): {"RIGHT"},
+        ("x.py", 7): {"LEFT", "RIGHT"},
+        ("x.py", 8): {"LEFT"},
+    }
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_ordinary_auth_references_are_reviewable_without_exposing_literal_values(partial):
+    raw = patch(
+        "session.py",
+        " password: str | None = None\n+def verify(token: str, secret: str) -> bool:\n"
+        '+    token = request.headers.get("authorization")\n+    if token == expected:\n+        return True',
+    )
+    raw = raw.replace("@@ -1,1 +1,2 @@\n", "@@ -1,2 +1,5 @@ def verify(token: str) -> bool:\n")
+    visible = prepare_review(raw, allow_partial=partial)
+    assert visible.batches == (raw,) and not visible.limited
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'def verify(token: str = "sensitive-input") -> bool:',
+        'token = request.headers.get("authorization", "sensitive-input")',
+        'if token == "sensitive-input":',
+        'token = request.headers.get("sensitive-input")',
+        "token = (",
+        "password: str | None = None # sensitive-input",
+    ],
+)
+def test_python_reference_exceptions_never_allow_values_or_continuations(line):
+    raw = patch("session.py", f"+{line}\n+keep()")
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    limited = prepare_review(raw + VISIBLE, allow_partial=True)
+    assert limited.limited and "sensitive-input" not in str(limited)
+
+
+def test_exact_auth_shape_still_honors_environment_and_file_coverage(monkeypatch):
+    raw = patch("session.py", "+if token == expected:\n+    keep()")
+    monkeypatch.setenv("SECRET_FROM_ENV", "expected")
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    monkeypatch.delenv("SECRET_FROM_ENV")
+    with pytest.raises(ValueError):
+        prepare_review(raw.replace("session.py", "config.yaml"), allow_partial=False)

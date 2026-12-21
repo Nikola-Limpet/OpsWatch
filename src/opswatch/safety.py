@@ -118,6 +118,25 @@ def _login_redirect(location):
     return any(part.casefold() in {"login", "signin", "sign-in", "sso"} for part in url.path.split("/"))
 
 
+RELAY_ACCESS_PROBLEMS = {
+    "relay_access": "An anonymous request succeeded. Verify access protection on all dashboard deployments.",
+    "relay_login_redirect": (
+        "Possible sign-in redirect. Anonymous denial remains unverified. Check SSO protection."
+    ),
+    "relay_unverified": "Could not confirm an anonymous access denial. Check deployment protection.",
+}
+
+
+def relay_access_problem(status: int | None, location: str) -> str | None:
+    if status in {401, 403}:
+        return None
+    if status and 200 <= status < 300:
+        return "relay_access"
+    if status in {301, 302, 303, 307, 308} and _login_redirect(location):
+        return "relay_login_redirect"
+    return "relay_unverified"
+
+
 def _relay_checks():
     try:
         origin = relay_origin(os.environ.get("OPSWATCH_RELAY_URL", ""))
@@ -134,27 +153,9 @@ def _relay_checks():
                 status = response.status_code
                 location = response.headers.get("location", "")
         except (httpx.HTTPError, httpx.InvalidURL):
-            status = None
-        if status in {401, 403}:
-            continue
-        if status in {301, 302, 303, 307, 308} and _login_redirect(location):
-            yield _finding(
-                "relay_login_redirect",
-                "Possible sign-in redirect. Anonymous denial remains unverified. Check SSO protection.",
-                label,
-            )
-        elif status and 200 <= status < 300:
-            yield _finding(
-                "relay_access",
-                "An anonymous request succeeded. Verify access protection on all dashboard deployments.",
-                label,
-            )
-        else:
-            yield _finding(
-                "relay_unverified",
-                "Could not confirm an anonymous access denial. Check deployment protection.",
-                label,
-            )
+            status, location = None, ""
+        if problem := relay_access_problem(status, location):
+            yield _finding(problem, RELAY_ACCESS_PROBLEMS[problem], label)
 
 
 def safety_report(config: Config, *, check_relay: bool = False) -> dict:

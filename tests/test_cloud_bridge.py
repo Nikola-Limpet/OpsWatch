@@ -513,6 +513,172 @@ def test_compaction_retains_pending_comments_and_total_failure_count(monkeypatch
     assert len(snapshot["pr_reviews"]) == 81
 
 
+class UnreadableBody(httpx.AsyncByteStream):
+    def __aiter__(self):
+        raise AssertionError("The bridge must never read anonymous response bodies")
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "expected"),
+    [
+        (200, "", "relay_access"),
+        (204, "", "relay_access"),
+        (302, "/sso/login?state=private-marker", "relay_login_redirect"),
+        (307, "https://other.invalid/private-marker", "relay_unverified"),
+        (404, "", "relay_unverified"),
+        (500, "", "relay_unverified"),
+        (None, "", "relay_unverified"),
+    ],
+)
+async def test_anonymous_checks_never_send_credentials_or_sync_unverified_views(
+    workspace, caplog, monkeypatch, status, location, expected
+):
+    from opswatch.cloud_bridge import CloudBridge
+
+    _, config, store = workspace
+    visits, posts = [], []
+
+    def probe(request):
+        visits.append(request.url.path)
+        assert request.method == "GET" and request.url.host == "relay.invalid"
+        assert not request.url.query and not request.content
+        assert {"authorization", "cookie", "x-vercel-protection-bypass"}.isdisjoint(request.headers)
+        if request.url.path == "/":
+            return httpx.Response(401, headers={"set-cookie": "auth=private-marker"}, stream=UnreadableBody())
+        if status is None:
+            raise httpx.ConnectTimeout("private-marker", request=request)
+        return httpx.Response(status, headers={"location": location}, stream=UnreadableBody())
+
+    def send(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"acknowledged": []})
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://private-marker.invalid")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(send),
+        cookies={"private": "private-marker"},
+        auth=("bridge", "private-marker"),
+    ) as client:
+        worker = CloudBridge(
+            config,
+            store,
+            client=client,
+            anonymous_transport=httpx.MockTransport(probe),
+            clock=lambda: 1000,
+            url="https://relay.invalid",
+            token="private-marker",
+            bypass_token="private-marker",
+        )
+        assert not await worker.sync_once()
+        assert worker.icon_task is None
+    assert sorted(visits) == ["/", "/api/snapshot"] and not posts
+    assert store.get("cloud_bridge_last_error") == {"at": 1000, "code": expected}
+    assert not store.db.execute("SELECT 1 FROM cloud_bridge_commands").fetchone()
+    assert "private-marker" not in caplog.text
+
+
+async def test_anonymous_timeout_does_not_hide_public_route(workspace, monkeypatch):
+    from opswatch import cloud_bridge
+
+    _, config, store = workspace
+    monkeypatch.setattr(cloud_bridge, "ACCESS_TIMEOUT", 0.05)
+
+    async def probe(request):
+        if request.url.path == "/":
+            await asyncio.Event().wait()
+        return httpx.Response(200, stream=UnreadableBody())
+
+    worker = bridge(config, store, None)
+    worker.anonymous_transport = httpx.MockTransport(probe)
+    assert not await worker.sync_once()
+    assert store.get("cloud_bridge_last_error")["code"] == "relay_access"
+    assert store.get("cloud_bridge_exposure") is True
+
+
+async def test_access_must_still_be_protected_when_command_arrives(workspace):
+    path, config, store = workspace
+    now = 1000
+
+    def slow_relay(request):
+        nonlocal now
+        now += 61
+        return httpx.Response(200, json={"acknowledged": [], "command": command(expires_at=1100)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_relay)) as client:
+        worker = bridge(config, store, client)
+        worker.clock = lambda: now
+        worker.anonymous_transport = httpx.MockTransport(
+            lambda _: httpx.Response(403 if now == 1000 else 200)
+        )
+        assert not await worker.sync_once()
+    assert store.get("cloud_bridge_last_error")["code"] == "relay_access"
+    assert not store.db.execute("SELECT 1 FROM cloud_bridge_commands").fetchone()
+    assert load_config(path).targets[0].enabled
+
+
+async def test_relay_access_expiry_restart_recovery_and_exposure_window(workspace):
+    from opswatch.cloud_bridge import CloudBridge
+
+    _, config, store = workspace
+    now, anonymous = 1000, 403
+    visits, posts = [], []
+    old = {
+        "id": str(uuid4()),
+        "kind": "services",
+        "target": "web",
+        "payload": {"enabled": False},
+        "expires_at": 1179,
+    }
+
+    def probe(request):
+        visits.append(request.url.path)
+        return httpx.Response(anonymous if request.url.path == "/" else 401, stream=UnreadableBody())
+
+    def send(request):
+        assert request.headers["authorization"] == "Bearer bridge-secret-test"
+        assert request.headers["x-vercel-protection-bypass"] == "private-marker"
+        posts.append(body(request))
+        return httpx.Response(200, json={"acknowledged": [], "command": old if len(posts) == 3 else None})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+
+        def start():
+            return CloudBridge(
+                config,
+                store,
+                client=client,
+                anonymous_transport=httpx.MockTransport(probe),
+                clock=lambda: now,
+                url="https://relay.invalid",
+                token="bridge-secret-test",
+                bypass_token="private-marker",
+                publish_icons=False,
+            )
+
+        worker = start()
+        assert await worker.sync_once()
+        now = 1059
+        assert await worker.sync_once()
+        assert len(posts) == 2 and len(visits) == 2
+        now, anonymous = 1060, 200
+        assert not await worker.sync_once()
+        assert store.get("cloud_bridge_last_error")["code"] == "relay_access"
+        assert len(posts) == 2 and len(visits) == 4
+        now, anonymous = 1061, 403
+        resumed = start()
+        assert await resumed.sync_once()
+        assert len(visits) == 6 and "snapshot" in posts[2]
+        assert posts[3]["results"][0]["error"] == "Invalid or expired command."
+        assert store.get("cloud_bridge_last_error") is None
+        assert not start().valid_command(old)
+        now += 31
+        assert resumed.valid_command({**old, "id": str(uuid4()), "expires_at": now + 120})
+        assert next(target for target in config.targets if target.id == "web").enabled
+        now = 990
+        assert await resumed.sync_once()
+        assert len(visits) == 8  # Clock rollback invalidates cached denial.
+
+
 def bridge(config, store, client):
     from opswatch.cloud_bridge import CloudBridge
 
@@ -523,6 +689,7 @@ def bridge(config, store, client):
         clock=lambda: 1000.0,
         url="http://localhost",
         token="bridge-secret-test",
+        anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
         publish_icons=False,
     )
 

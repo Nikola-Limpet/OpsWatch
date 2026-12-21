@@ -348,18 +348,37 @@ function scanNotice({
 
 function AdvisoryNotice({
   worker,
+  online,
 }: {
   readonly worker: Snapshot['review_worker'];
+  readonly online: boolean;
 }) {
   const info = worker?.advisories;
+  if (!online || worker?.status !== 'running') {
+    return (
+      <p id="scan-advisories" className="basis-full text-xs callout warning">
+        Dependency advisory freshness is unknown until the review worker
+        reconnects.
+      </p>
+    );
+  }
   if (!info) {
     return (
-      <p id="scan-advisories" className="basis-full text-xs muted">
+      <p id="scan-advisories" className="basis-full text-xs callout warning">
         The worker hasn’t reported the age of its dependency advisories.
       </p>
     );
   }
-  if (info.status === 'current' && info.updated_at) {
+  const seconds =
+    typeof info.updated_at === 'number'
+      ? Date.now() / 1000 - info.updated_at
+      : NaN;
+  if (
+    info.status === 'current' &&
+    info.updated_at &&
+    seconds >= -300 &&
+    seconds <= 48 * 3600
+  ) {
     return (
       <p id="scan-advisories" className="basis-full text-xs muted">
         Dependency advisories updated {age(info.updated_at)}.
@@ -368,7 +387,7 @@ function AdvisoryNotice({
   }
   return (
     <p id="scan-advisories" className="basis-full text-xs callout warning">
-      {info.status === 'stale'
+      {info.status === 'stale' || info.status === 'current'
         ? 'Dependency advisories are out of date or the worker clock is incorrect.'
         : 'Dependency advisories are unavailable.'}{' '}
       Dependency coverage will be incomplete. Run <code>opswatch scan-db</code>{' '}
@@ -451,7 +470,9 @@ export function RepositorySecurity({
   const blocked =
     !fresh || !selected || !!active || data.repository_scans === undefined;
   const showAdvisories =
-    online && data.repository_scans !== undefined && repositories.length > 0;
+    !awaitingSnapshot(data) &&
+    data.repository_scans !== undefined &&
+    repositories.length > 0;
   return (
     <section
       className="panel agent-workspace"
@@ -510,7 +531,9 @@ export function RepositorySecurity({
           <ShieldCheck data-icon="inline-start" aria-hidden="true" />
           {pending ? 'Queuing…' : 'Scan repository'}
         </Button>
-        {showAdvisories ? <AdvisoryNotice worker={data.review_worker} /> : null}
+        {showAdvisories ? (
+          <AdvisoryNotice online={online} worker={data.review_worker} />
+        ) : null}
         {!repositories.length && !awaitingSnapshot(data) ? (
           <RepositorySetup id="scan-notice" />
         ) : notice ? (

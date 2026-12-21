@@ -41,8 +41,9 @@ opening the database or contacting providers. Keep the report private because it
 include target IDs. Exit 0 means these checks found nothing to review, 1 means there
 are findings, and 2 means local settings could not be inspected.
 
-Add `--check-relay` only when you want to make two anonymous reads of the configured
-dashboard. See [checking relay access](deployment.md#check-relay-access) for limitations.
+Add `--check-relay` to test the configured dashboard and snapshot endpoints from the
+command line. A running cloud bridge also checks access automatically before syncing.
+See [checking relay access](deployment.md#check-relay-access) for recovery steps.
 
 - On Unix, review group and other permissions on the configuration, environment file,
   data directory and SQLite files. Use owner-only access for a private installation.

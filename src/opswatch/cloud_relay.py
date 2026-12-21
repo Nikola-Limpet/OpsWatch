@@ -264,6 +264,7 @@ def public_snapshot(snapshot, freshness, now):
             data["repair_worker"]["status"] = "stale"
         if isinstance(data.get("review_worker"), dict):
             data["review_worker"]["status"] = "stale"
+            data["review_worker"].pop("advisories", None)
         if isinstance(data.get("studio_worker"), dict):
             data["studio_worker"]["status"] = "stale"
         if isinstance(data.get("studio"), dict):

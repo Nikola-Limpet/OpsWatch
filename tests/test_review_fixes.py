@@ -460,6 +460,7 @@ async def test_cloud_fix_round_trip_names_only_a_fixable_review(flow):
             clock=relay.clock,
             url="http://localhost",
             token="bridge-secret-test",
+            anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
             publish_icons=False,
         )
         assert await bridge.sync_once()

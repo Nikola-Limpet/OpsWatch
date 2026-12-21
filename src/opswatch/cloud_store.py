@@ -22,6 +22,7 @@ from psycopg.types.json import Jsonb
 from .studio_protocol import READ_ACTIONS, validate_action
 
 READ_RESULT_RETENTION = 600
+COMMAND_LIFETIME = 120
 REPOSITORY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}")
 
 
@@ -297,7 +298,7 @@ class PostgresRelay:
                     "kind": kind,
                     "target": target,
                     "payload": copy.deepcopy(payload),
-                    "expires_at": now + 120,
+                    "expires_at": now + COMMAND_LIFETIME,
                     "lease_until": 0,
                     "state": "pending",
                     "result": None,

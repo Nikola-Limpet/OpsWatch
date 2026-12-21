@@ -175,13 +175,17 @@ async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_his
         "sessions": [{"id": str(uuid4()), "title": "Saved result"}],
     }
     workers = dict.fromkeys(("repair_worker", "review_worker", "studio_worker"), worker)
+    workers["review_worker"] = {**worker, "advisories": {"status": "current", "updated_at": store.clock()}}
     store.sync({"snapshot": {**SNAPSHOT, "studio": studio, **workers}})
     assert (await http.get("/reviews")).status_code == 200
+    assert (await http.get("/api/snapshot")).json()["review_worker"]["advisories"]["status"] == "current"
     store.now += 61
     snapshot = (await http.get("/api/snapshot")).json()
     state = (await http.get("/api/studio")).json()
     assert snapshot["repair_worker"]["status"] == "stale"
     assert snapshot["review_worker"]["status"] == "stale"
+    assert "advisories" not in snapshot["review_worker"]
+    assert store.read_snapshot()[0]["review_worker"]["advisories"]["status"] == "current"
     assert snapshot["studio_worker"]["status"] == "stale"
     assert snapshot["studio"] == state
     assert state["worker"] == {**worker, "status": "stale", "queued": 2}

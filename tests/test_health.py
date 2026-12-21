@@ -351,6 +351,9 @@ def test_bridge_missing_stale_and_failing_checks_are_local_and_sanitized(workspa
     store.set("cloud_bridge_heartbeat", time.time())
     store.set("cloud_bridge_last_error", {"code": "private-marker"})
     assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "sync_failed"}]
+    for reason in ("relay_access", "relay_login_redirect", "relay_unverified"):
+        store.set("cloud_bridge_last_error", {"code": reason, "body": "private-marker"})
+        assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": reason}]
 
 
 def test_health_counts_failed_delivery_and_current_discovery_only(workspace):

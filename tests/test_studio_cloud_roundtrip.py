@@ -45,6 +45,7 @@ async def test_browser_commands_reach_the_durable_local_agent_and_return_saved_h
                 clock=relay.clock,
                 url="https://dashboard.example",
                 token="bridge-secret",
+                anonymous_transport=httpx.MockTransport(lambda _: httpx.Response(403)),
                 publish_icons=False,
             )
             assert await bridge.sync_once()

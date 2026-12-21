@@ -22,7 +22,7 @@ from uuid import UUID
 import httpx
 import yaml
 
-from .cloud_store import READ_RESULT_RETENTION, valid_review_command, valid_scan_command
+from .cloud_store import COMMAND_LIFETIME, READ_RESULT_RETENTION, valid_review_command, valid_scan_command
 from .config import Config, load_config, relay_origin, secret
 from .dashboard import public_repair, public_review_fix, snapshot
 from .favicons import Favicons
@@ -31,6 +31,7 @@ from .repairs import RUNNING, Repairs
 from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
 from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
+from .safety import RELAY_ACCESS_PROBLEMS, relay_access_problem
 from .selection import set_selection
 from .storage import Store, retry_write
 from .studio_protocol import READ_ACTIONS, validate_action
@@ -38,6 +39,8 @@ from .studio_protocol import READ_ACTIONS, validate_action
 log = logging.getLogger(__name__)
 REQUEST_LIMIT = 4 * 1024 * 1024
 COMMAND_CLOCK_SKEW = 30
+ACCESS_CHECK_SECONDS = 60
+ACCESS_TIMEOUT = 6
 REPAIR_ERRORS = {
     "Review the latest repair locally before retrying.": (
         "Review the latest repair in Agent work. A local review is required before retrying."
@@ -240,6 +243,7 @@ class CloudBridge:
         store: Store,
         *,
         client: httpx.AsyncClient | None = None,
+        anonymous_transport: httpx.AsyncBaseTransport | None = None,
         clock=time.time,
         url: str | None = None,
         token: str | None = None,
@@ -247,8 +251,11 @@ class CloudBridge:
         publish_icons: bool = True,
     ):
         self.config, self.store, self.client, self.clock = config, store, client, clock
-        relay = relay_origin(url if url is not None else secret("OPSWATCH_RELAY_URL"))
-        self.url = relay + "/api/bridge/sync"
+        self.origin = relay_origin(url if url is not None else secret("OPSWATCH_RELAY_URL"))
+        self.url = self.origin + "/api/bridge/sync"
+        self.anonymous_transport = anonymous_transport
+        self.access_checked: float | None = None
+        self.exposure = store.get("cloud_bridge_exposure")
         bridge_token = token if token is not None else secret("OPSWATCH_RELAY_BRIDGE_TOKEN")
         self.headers = {
             "Authorization": "Bearer " + bridge_token,
@@ -407,7 +414,11 @@ class CloudBridge:
         if type(expiry) not in {int, float} or not math.isfinite(expiry):
             return False
         now = self.clock()
-        if not now < expiry <= now + 120 + COMMAND_CLOCK_SKEW:
+        if not now < expiry <= now + COMMAND_LIFETIME + COMMAND_CLOCK_SKEW:
+            return False
+        # The relay leases commands by expiry, without a trustworthy client timestamp.
+        # Reject anything that could have been queued before access was restored.
+        if self.exposure is True or (self.exposure is not None and expiry <= self.exposure):
             return False
         target, payload, kind = command["target"], command["payload"], command["kind"]
         if not isinstance(target, str) or not 1 <= len(target) <= 200 or not isinstance(payload, dict):
@@ -457,6 +468,44 @@ class CloudBridge:
         except (Exception, asyncio.CancelledError):
             pass
 
+    async def _anonymous_check(self, path):
+        # Always use separate clients. Neither bridge credentials nor a cookie set by
+        # one path may influence the other result. Never follow or read the response.
+        try:
+            async with (
+                asyncio.timeout(ACCESS_TIMEOUT),
+                httpx.AsyncClient(
+                    trust_env=False, follow_redirects=False, timeout=5, transport=self.anonymous_transport
+                ) as client,
+            ):
+                async with client.stream(
+                    "GET", self.origin + path, headers={"Cache-Control": "no-cache, no-store"}
+                ) as response:
+                    return relay_access_problem(response.status_code, response.headers.get("location", ""))
+        except (httpx.HTTPError, httpx.InvalidURL, OSError):
+            return "relay_unverified"
+
+    async def _access_error(self):
+        checked = self.access_checked
+        if checked is not None and 0 <= self.clock() - checked < ACCESS_CHECK_SECONDS:
+            return None
+        self.access_checked = None
+        # A timeout on either route must not mask confirmed exposure on the other.
+        results = await asyncio.gather(self._anonymous_check("/"), self._anonymous_check("/api/snapshot"))
+        for problem in RELAY_ACCESS_PROBLEMS:
+            if problem in results:
+                if problem == "relay_access":
+                    self.exposure = True
+                    await retry_write(self.store.set, "cloud_bridge_exposure", True, max_attempts=6)
+                return problem
+        if self.exposure is True:
+            cutoff = self.clock() + COMMAND_LIFETIME + COMMAND_CLOCK_SKEW
+            await retry_write(self.store.set, "cloud_bridge_exposure", cutoff, max_attempts=6)
+            self.exposure = cutoff
+            self.next_snapshot = 0
+        self.access_checked = self.clock()
+        return None
+
     async def exchange(self, payload: dict) -> dict:
         async def request(client):
             async with client.stream(
@@ -502,6 +551,9 @@ class CloudBridge:
             # Only publication may use the last valid settings during a partial
             # edit. Every command reloads the file strictly before execution.
             self.current_config(display_only=True)
+            if code := await self._access_error():
+                log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                return False
             payload = {}
             if self.clock() >= self.next_snapshot:
                 if (current := relay_snapshot(self.config, share_checks=self.share_checks)) is not None:
@@ -533,7 +585,17 @@ class CloudBridge:
                 if icons:
                     payload["icons"] = icons
                 previous_support = self.share_checks
+                # A batch of commands may outlive the original access check.
+                if access_error := await self._access_error():
+                    code = access_error
+                    log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                    return False
                 response = await self.exchange(payload)
+                # The denial may have expired while we were waiting for the relay.
+                if response.get("command") and (access_error := await self._access_error()):
+                    code = access_error
+                    log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                    return False
                 sent_ids = {result["id"] for result in pending}
                 with self.store.db:
                     for identity in response["acknowledged"]:

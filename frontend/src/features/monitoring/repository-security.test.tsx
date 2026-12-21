@@ -110,6 +110,34 @@ it('shows the worker advisory age before the first scan', async () => {
   expect(screen.queryByText(/opswatch scan-db/)).toBeNull();
 });
 
+it.each([now - 49 * 3600, now + 600, null, 0])(
+  'rechecks a cached current advisory timestamp of %s',
+  async (updated_at) => {
+    await mount([], {
+      review_worker: {
+        status: 'running',
+        advisories: { status: 'current', updated_at },
+      },
+    });
+    expect(screen.getByText(/out of date or the worker clock/)).toBeVisible();
+    expect(screen.queryByText(/Dependency advisories updated/)).toBeNull();
+  },
+);
+
+it('warns when a stale relay still supplies an old current badge', async () => {
+  await mount([], {
+    monitor: { status: 'stale', last_cycle: null },
+    review_worker: {
+      status: 'stale',
+      advisories: { status: 'current', updated_at: now - 10 },
+    },
+  });
+  expect(
+    screen.getByRole('button', { name: 'Scan repository' }),
+  ).toHaveAccessibleDescription(/Dependency advisory freshness is unknown/);
+  expect(screen.queryByText(/Dependency advisories updated/)).toBeNull();
+});
+
 it('queues a protected scan by ID only, locks duplicate requests and preserves review state when switching', async () => {
   document.head.innerHTML =
     '<meta name="opswatch-csrf" content="scan-token" />';

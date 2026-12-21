@@ -203,8 +203,12 @@ def health_report(config: Config) -> dict:
         heartbeat = state.get("cloud_bridge_heartbeat")
         if not recent(heartbeat, now, BRIDGE_TIMEOUT):
             problems.append({"check": "cloud_bridge", "status": "stale" if heartbeat else "missing"})
-        if state.get("cloud_bridge_last_error"):
-            problems.append({"check": "cloud_bridge", "status": "sync_failed"})
+        if error := state.get("cloud_bridge_last_error"):
+            from .safety import RELAY_ACCESS_PROBLEMS
+
+            code = error.get("code") if isinstance(error, dict) else None
+            reason = code if isinstance(code, str) and code in RELAY_ACCESS_PROBLEMS else "sync_failed"
+            problems.append({"check": "cloud_bridge", "status": reason})
     if failures := state.get("failed_comments"):
         problems.append({"check": "review_delivery", "status": "failed", "count": failures})
     scan = state.get("auto_review_scan")

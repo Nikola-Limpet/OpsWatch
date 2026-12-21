@@ -164,24 +164,34 @@ function PullRequests({
   readonly online: boolean;
   readonly fresh: boolean;
 }) {
-  const [filter, setFilter] = useState('all');
-  const [triage, setTriage] = useState(noFilters);
-  const [setup, setSetup] = useState<ReviewSetup>({
-    repository: initialRepository ?? '',
-    number: String(initialNumber ?? ''),
-    request: 0,
+  // The setup and filters share one identity so a late success cannot reset a newer PR.
+  const [view, setView] = useState({
+    filter: 'all',
+    triage: noFilters,
+    setup: {
+      repository: initialRepository ?? '',
+      number: String(initialNumber ?? ''),
+      request: 0,
+    } satisfies ReviewSetup,
   });
+  const { filter, triage, setup } = view;
+  const setFilter = (filter: string) => setView(current => ({ ...current, filter }));
+  const setTriage = (triage: typeof noFilters) => setView(current => ({ ...current, triage }));
+  const prepare = (target: Omit<ReviewSetup, 'request'>) =>
+    setView(current => ({
+      ...current,
+      setup: { ...target, request: current.setup.request + 1 },
+    }));
   const link = initialNumber ? `${initialRepository} ${initialNumber}` : '';
   const [applied, setApplied] = useState(link);
   // Follow a link to another PR without losing filters. Leaving the PR out of
   // the URL, as a tab change does, keeps the prepared request.
   if (link !== applied) {
     setApplied(link);
-    if (link && link !== `${setup.repository} ${setup.number}`)
-      setSetup({
+    if (link)
+      prepare({
         repository: initialRepository ?? '',
         number: String(initialNumber),
-        request: setup.request + 1,
       });
   }
   const filtering =
@@ -253,8 +263,8 @@ function PullRequests({
         online={online}
         setup={setup}
         onQueued={() => {
-          setFilter('all');
-          setTriage(noFilters);
+          // The per-request callback captures the view at submission.
+          setView(current => current === view ? { ...current, filter: 'all', triage: noFilters } : current);
         }}
       />
       <div
@@ -314,12 +324,7 @@ function PullRequests({
             deliveryOnly && (filter === 'active' || filter === 'attention')
           }
           linked={linked}
-          onSetUp={(target) =>
-            setSetup((previous) => ({
-              ...target,
-              request: previous.request + 1,
-            }))
-          }
+          onSetUp={prepare}
         />
       ))}
       {!jobs.length && !hiddenResults ? (

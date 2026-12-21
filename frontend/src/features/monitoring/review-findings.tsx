@@ -25,7 +25,20 @@ function Finding({
   readonly expanded: boolean;
 }) {
   const { raw, severity, category, detail, roles } = finding;
-  if (severity === 'Unrated') return <li>{raw}</li>;
+  // Older reports have no structure to lay out. Show exactly what was recorded.
+  const attribution =
+    roles.size > 1
+      ? 'Both reviewers'
+      : roles.has('bugs')
+        ? 'Bug review'
+        : 'Code quality';
+  if (severity === 'Unrated')
+    return (
+      <li>
+        <span>{attribution}</span>
+        <p>{raw}</p>
+      </li>
+    );
   const location =
     /^([\w.-]+(?:\/[\w.-]+)*(?::[1-9][\d,–-]*)?) (?:— |(?=\[redacted\]))/.exec(
       detail,
@@ -39,13 +52,7 @@ function Finding({
           {severity} · {category}
         </strong>
         {location ? <code>{location[1]}</code> : null}
-        <span>
-          {roles.size > 1
-            ? 'Both reviewers'
-            : roles.has('bugs')
-              ? 'Bug review'
-              : 'Code quality'}
-        </span>
+        <span>{attribution}</span>
       </div>
       <p className="finding-problem">{parts ? parts[1] : text}</p>
       {parts ? (

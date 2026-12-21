@@ -52,10 +52,14 @@ export function timestamp(
   if (!value) return missing;
   const date = new Date(value * 1000);
   try {
+    const year = new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      timeZone: timezone,
+    });
     return new Intl.DateTimeFormat(undefined, {
       // A saved report or an old incident can outlive the current year.
       year:
-        date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+        year.format(date) === year.format(new Date()) ? undefined : 'numeric',
       month: 'short',
       day: 'numeric',
       hour: '2-digit',

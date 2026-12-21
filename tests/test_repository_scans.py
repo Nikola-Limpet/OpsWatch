@@ -131,7 +131,8 @@ async def test_account_scan_cannot_restart_under_new_authorization_and_uses_only
 
     monkeypatch.setattr("opswatch.repository_scans.scan_repository", changed)
     await scans.execute(scans.claim())
-    job = snapshot(config)["repository_scans"][0]
+    assert snapshot(config)["repository_scans"] == []
+    job = store.db.execute("SELECT * FROM repository_scans").fetchone()
     assert job["status"] == "interrupted" and not job["head_sha"]
     assert not snapshot(config)["pr_reviews"]
 
@@ -297,3 +298,67 @@ def test_latest_result_per_repository_survives_unrelated_history(queue):
     assert len(visible) == 21 and visible[-1]["id"] == "SC-0001" and visible[-1]["repository"] == first
     assert visible[0]["repository"] == busy
     assert len({item["id"] for item in visible}) == len(visible)
+
+
+def test_new_scan_retains_previous_report_outside_recent_window(queue):
+    config, store, scans = queue
+    scans.enqueue("web")
+    with store.db as db:
+        db.execute("UPDATE repository_scans SET status='partial',report=?", (json.dumps(REPORT),))
+        db.executemany(
+            "INSERT INTO repository_scans(repository,github,base,account_since,status,updated) "
+            "SELECT repository,github,base,account_since,'failed',0 FROM repository_scans WHERE id=?",
+            [(1,)] * 101,
+        )
+    scans.enqueue("web")
+    rows = snapshot(config)["repository_scans"]
+    assert [row["status"] for row in rows] == ["queued", *(["failed"] * 19), "partial"]
+    assert rows[-1]["id"] == "SC-0001"
+
+
+def test_empty_repository_does_not_fall_back_to_the_local_directory(monkeypatch):
+    from opswatch.cli import main
+
+    monkeypatch.setattr("sys.argv", ["opswatch", "scan-repo", "--repo", ""])
+    with pytest.raises(SystemExit, match="nonempty repository"):
+        main()
+
+
+def test_scan_retention_drops_old_branches_but_keeps_current_report(queue):
+    config, store, scans = queue
+    repo = config.repair.repositories[0]
+    for index in range(105):
+        repo.base = f"release-{index}"
+        scans.enqueue("web")
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='complete',report='{}' WHERE status='queued'")
+    assert store.db.execute("SELECT count(*) FROM repository_scans").fetchone()[0] == 100
+    for _ in range(101):
+        scans.enqueue("web")
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='failed' WHERE status='queued'")
+    reports = store.db.execute("SELECT base FROM repository_scans WHERE report IS NOT NULL")
+    assert [row[0] for row in reports] == [repo.base]
+
+
+def test_retention_only_protects_reports_from_the_current_account_generation(queue):
+    config, store, scans = queue
+    scope = {"account": "owner", "repositories": ["owner/web", "owner/busy"]}
+    store.set(ACCOUNT, scope)
+    web, busy = account_targets(scope)
+    for generation in range(1, 105):
+        store.set(AUTO_SINCE, generation)
+        scans.enqueue(web)
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='complete',report='{}' WHERE status='queued'")
+    for _ in range(101):
+        scans.enqueue(busy)
+        with store.db as db:
+            db.execute("UPDATE repository_scans SET status='failed' WHERE status='queued'")
+    scans.enqueue(web)
+    assert [
+        r[0] for r in store.db.execute("SELECT account_since FROM repository_scans WHERE report IS NOT NULL")
+    ] == [104]
+    assert any(
+        r["repository"] == web and r["status"] == "complete" for r in snapshot(config)["repository_scans"]
+    )

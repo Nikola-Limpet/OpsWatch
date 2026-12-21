@@ -704,6 +704,8 @@ async def test_route_templates_survive_deduplication_without_revealing_private_p
         "/private/log",
         "/tmp/log",
         "/api/../private",
+        "/api/customers/alice",
+        "/api/users/private",
         "/api/orders?account=value",
         "/api/v1/44201",
         "/api/users#test",
@@ -715,7 +717,7 @@ async def test_route_templates_survive_deduplication_without_revealing_private_p
 def test_comment_redaction_still_hides_arbitrary_paths_identifiers_and_commands(path):
     from opswatch.review_comment import _clean
 
-    assert "[redacted]" in _clean(f"Look at {path} now.")
+    assert _clean(f"Look at {path} now.") == "Look at [redacted] now."
 
 
 @pytest.mark.parametrize("route", ["/healthz", "/api/orders", "/api/v1/users/{id}", "/v2/items/:id"])

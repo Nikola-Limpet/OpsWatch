@@ -315,6 +315,7 @@ async def test_postgres_uses_current_interval_and_handles_stats_reset(tmp_path, 
                     "query": "SELECT * FROM orders WHERE id=$1",
                     "calls": sample["calls"],
                     "total_exec_time": sample["time"],
+                    "stats_since": sample.get("since", "old"),
                 }
             ]
 
@@ -339,6 +340,10 @@ async def test_postgres_uses_current_interval_and_handles_stats_reset(tmp_path, 
         slow = next(o for o in third if o.kind == "query performance")
         assert slow.healthy is False
         assert slow.evidence["interval_mean_ms"] == 500
+        sample.update(since="new", calls=130, time=130000)
+        restarted, _ = await collector.postgres(target)
+        assert not any(o.kind == "query performance" for o in restarted)
+        assert store.get("pg:db")["1:1:42:True"]["baseline_reset"]
         sample.update(reset="r2", calls=4, time=10)
         reset, _ = await collector.postgres(target)
         assert not any(o.kind == "query performance" for o in reset)

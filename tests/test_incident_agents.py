@@ -197,6 +197,28 @@ def test_followup_keeps_old_incident_evidence(workspace):
 def test_historical_missing_next_step_has_dashboard_guidance():
     from opswatch.formatting import next_step_text
 
+    assert next_step_text("(/fix) /fix/details /incident?x=1") == "(a code repair) /fix/details /incident?x=1"
+    for quote in ('"', "'", "`"):
+        assert next_step_text(f"{quote}/fix{quote}.") == f"{quote}a code repair{quote}."
+        assert next_step_text(f"{quote}/fix/details{quote}") == f"{quote}/fix/details{quote}"
+    assert next_step_text("“Run /fix?” (Run /fix?)") == "“Start a code repair?” (Start a code repair?)"
+    assert next_step_text("“/fix?x=1” (/fix/details)") == "“/fix?x=1” (/fix/details)"
+    assert next_step_text("(“/fix”) (“/fix/details”)") == "(“a code repair”) (“/fix/details”)"
+    long_path = "(" * 10000 + "/fix" + "?" * 10000 + "x=1"
+    assert next_step_text(long_path) == long_path
+    assert next_step_text("[/fix] [/fix/details]") == "[a code repair] [/fix/details]"
+    assert next_step_text("/fix OW-123,/diagnose OW-456;/incident OW-789.") == (
+        "a code repair,an agent investigation;incident evidence."
+    )
+    assert next_step_text("/fix OW-123,/diagnose/details") == "/fix OW-123,/diagnose/details"
+    assert next_step_text('"/fix","/diagnose"') == '"a code repair","an agent investigation"'
+    assert next_step_text('"/fix/details","/incident?x=1"') == '"/fix/details","/incident?x=1"'
+    assert next_step_text("/fix,/diagnose") == "a code repair,an agent investigation"
+    assert (
+        next_step_text("/fix/details,/diagnose /fix,/incident?x=1")
+        == "/fix/details,/diagnose /fix,/incident?x=1"
+    )
+    assert next_step_text("Run /fix?") == "Start a code repair?"
     assert next_step_text(None) == "Review the recorded evidence."
 
 

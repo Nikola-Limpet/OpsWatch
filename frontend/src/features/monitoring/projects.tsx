@@ -55,10 +55,8 @@ type MonitoringChange = {
 };
 /** What a project-wide change replaced, so Undo restores only those services. */
 type BulkUndo = {
-  project: string;
   name: string;
   services: string[];
-  whole: boolean;
   enabled: boolean;
 };
 type Tab = 'monitored' | 'paused';
@@ -175,10 +173,8 @@ export function ProjectsPage() {
         .filter((service) => (service.enabled !== false) !== change.enabled)
         .map((service) => service.id);
       return {
-        project: project.id,
         name: project.name,
         services,
-        whole: services.length === project.services.length,
         enabled: !change.enabled,
       };
     },
@@ -202,28 +198,38 @@ export function ProjectsPage() {
     },
   });
   const restore = useMutation({
-    mutationFn: async ({ project, services, whole, enabled }: BulkUndo) => {
-      const paths = whole
-        ? [`/api/projects/${encodeURIComponent(project)}/monitoring`]
-        : services.map(
-            (id) => `/api/services/${encodeURIComponent(id)}/monitoring`,
+    mutationFn: async (change: BulkUndo) => {
+      const { services, enabled } = change;
+      const failed: string[] = [];
+      for (const id of services) {
+        // A missing service must not prevent restoring the rest of the project.
+        try {
+          await action(
+            '/api/services/' + encodeURIComponent(id) + '/monitoring',
+            { enabled },
           );
-      // Each request rewrites the same saved selection, so keep them in order.
-      for (const path of paths) await action(path, { enabled });
+        } catch {
+          failed.push(id);
+        }
+      }
+      return failed;
     },
-    onSuccess: (_result, { services, enabled, name }) => {
+    onSuccess: (failed, change) => {
+      if (failed.length) {
+        setUndo({ ...change, services: failed });
+        setFeedbackError(true);
+        setFeedback(
+          'Could not undo every change. Check the saved monitoring state, then try Undo again.',
+        );
+        return;
+      }
+      const { services, enabled, name } = change;
       setUndo(null);
       setFeedbackError(false);
       setFeedback(
         `${enabled ? 'Resumed' : 'Paused'} monitoring again for ${services.length} ${services.length === 1 ? 'service' : 'services'} in ${name}.`,
       );
       feedbackRef.current?.focus();
-    },
-    onError: () => {
-      setFeedbackError(true);
-      setFeedback(
-        'Could not undo every change. Check the saved monitoring state, then try Undo again.',
-      );
     },
     onSettled: () => client.invalidateQueries({ queryKey: ['snapshot'] }),
   });

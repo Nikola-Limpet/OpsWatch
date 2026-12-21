@@ -169,7 +169,6 @@ export function ReviewForm({
           pr_reviews: [job, ...reviews.filter((row) => row.id !== job.id)],
         };
       });
-      onQueued();
     },
   });
   if (setup !== applied) {
@@ -263,8 +262,12 @@ export function ReviewForm({
           aria-label="Review a pull request"
           onSubmit={(event) => {
             event.preventDefault();
-            if (ready)
-              queue.mutate({ repository: selected, number: Number(number) });
+            if (ready) {
+              queue.mutate(
+                { repository: selected, number: Number(number) },
+                { onSuccess: onQueued },
+              );
+            }
           }}
         >
           <p className="muted">
@@ -327,7 +330,9 @@ export function ReviewForm({
               {pending ? 'Queuing…' : 'Queue review'}
             </Button>
           </div>
-          {queue.error ? (
+          {queue.error &&
+          queue.variables?.repository === selected &&
+          queue.variables.number === Number(number) ? (
             <p role="alert" className="error">
               {queue.error.message}
             </p>

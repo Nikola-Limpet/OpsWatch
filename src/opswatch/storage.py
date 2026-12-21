@@ -187,25 +187,144 @@ class Store:
 
     def interrupt_quiet(self, target: str):
         with self.db:
-            self.db.execute(
-                """UPDATE checks SET successes=0 WHERE target=? AND successes>0
-                AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
-                AND kind IN ('application error','security','query performance'))""",
-                (target, target),
+            self.db.execute("BEGIN IMMEDIATE")
+            # Discard continuity, but fence out every poll already in flight.
+            through = max(
+                time.time(),
+                self.get(f"pg_latest_start:{target}", 0),
+                self.get(f"pg_started:{target}", 0),
+                self.get(f"pg_window:{target}", {}).get("through", 0),
             )
-            self.db.execute(
-                "DELETE FROM state WHERE name IN (?,?,?)",
-                (f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
-            )
+            self._interrupt_quiet(target, through)
 
-    def save_query_baseline(
-        self, target: str, counters: dict, sampled_at: float, low_volume: list[Observation]
-    ):
+    def _interrupt_quiet(self, target: str, through: float, *, clock: int | None = None):
+        self.db.execute(
+            """UPDATE checks SET successes=0 WHERE target=? AND successes>0
+            AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
+            AND kind IN ('application error','security','query performance'))""",
+            (target, target),
+        )
+        self.db.execute(
+            "DELETE FROM state WHERE name IN (?,?,?,?)",
+            (f"pg_started:{target}", f"pg_sample:{target}", f"pg:{target}", f"pg_reset:{target}"),
+        )
+        self.db.execute(
+            "INSERT OR REPLACE INTO state VALUES (?,?)",
+            (
+                f"pg_window:{target}",
+                json.dumps({"through": through} if clock is None else {"through": through, "clock": clock}),
+            ),
+        )
+
+    def begin_query_poll(self, target: str) -> tuple[float, int]:
+        """Detect clock rollback before I/O, never from a delayed response."""
         with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            clock_key = f"pg_clock:{target}"
+            latest_start = f"pg_latest_start:{target}"
+            clock = self.get(clock_key, 0)
+            previous_start = self.get(latest_start, 0)
+            rollback = now < max(
+                previous_start,
+                self.get(f"pg_started:{target}", 0),
+                self.get(f"pg_sample:{target}", 0),
+                self.get(f"pg_window:{target}", {}).get("through", 0),
+            )
+            if rollback:
+                self._interrupt_quiet(target, 0)
+            # (start time, clock) identifies a registration even on coarse clocks.
+            # A tie supersedes the outstanding request without resetting recovery.
+            if rollback or now == previous_start:
+                clock += 1
+                db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (clock_key, json.dumps(clock)))
+            # Record starts separately from accepted samples so a rollback
+            # during I/O invalidates the outstanding poll even if it fails.
+            db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (latest_start, json.dumps(now)))
+            return now, clock
+
+    def invalidate_query_clock(self, target: str, clock: int, sampled_at: float):
+        """Retire in-flight polls from the old clock before another sample can use their counters."""
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            if clock != self.get(f"pg_clock:{target}", 0):
+                return
+            self._interrupt_quiet(target, 0)
             db.executemany(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
-                [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
+                [
+                    (f"pg_clock:{target}", json.dumps(clock + 1)),
+                    (f"pg_latest_start:{target}", json.dumps(sampled_at)),
+                ],
             )
+
+    def query_baseline(self, target: str):
+        # One SQLite snapshot keeps counters, sample time and poll generation together.
+        counters, sampled, generation = f"pg:{target}", f"pg_sample:{target}", f"pg_started:{target}"
+        reset = f"pg_reset:{target}"
+        state = dict(
+            self.db.execute(
+                "SELECT name,value FROM state WHERE name IN (?,?,?,?)", (counters, sampled, generation, reset)
+            )
+        )
+        if generation not in state:
+            # Counters from before poll tracking have no verifiable continuity.
+            return {}, 0, 0, None
+        return (
+            json.loads(state.get(counters, "{}")),
+            json.loads(state.get(sampled, "0")),
+            json.loads(state[generation]),
+            json.loads(state.get(reset, "null")),
+        )
+
+    def save_query_baseline(
+        self,
+        target: str,
+        counters: dict,
+        sampled_at: float,
+        started: float,
+        low_volume: tuple[Observation, ...] | list[Observation] = (),
+        *,
+        generation: float = 0,
+        reset: str | None = None,
+        clock: int = 0,
+    ) -> bool | None:
+        """True accepts deltas, False discards them, None requests recalculation."""
+        if sampled_at < started:
+            self.invalidate_query_clock(target, clock, sampled_at)
+            return False
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            if clock != self.get(f"pg_clock:{target}", 0):
+                return False
+            previous_start = self.get(f"pg_started:{target}", 0)
+            # A newer registration can finish a tied poll whose window is still open.
+            saved_clock = self.get(f"pg_saved_clock:{target}", 0)
+            if (started, clock) <= (previous_start, saved_clock):
+                return False
+            if started <= self.get(f"pg_window:{target}", {}).get("through", 0):
+                return False
+            # A concurrent successful poll advanced the counters. Leave them
+            # intact until the collector computes only the remaining interval.
+            if previous_start and generation != previous_start:
+                return None
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES (?,?)", (f"pg_started:{target}", json.dumps(started))
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                [
+                    (f"pg:{target}", json.dumps(counters)),
+                    (f"pg_sample:{target}", json.dumps(sampled_at)),
+                    (f"pg_reset:{target}", json.dumps(reset)),
+                    (f"pg_saved_clock:{target}", json.dumps(clock)),
+                ],
+            )
+
+            # An interrupted poll cleared the baseline. Keep the fresh counters
+            # without publishing deltas that span the interruption.
+            if generation != previous_start:
+                return False
 
             # Below the alert threshold, keep measuring without advancing recovery
             # or replacing the last qualifying sample of a still-open incident.
@@ -216,6 +335,7 @@ class Store:
                     self._record_query_history(item, sampled_at)
                 else:
                     self._save_check(item, json.dumps(sanitize(item.evidence)), sampled_at)
+        return True
 
     def _record_query_history(self, item: Observation, now: float):
         calls = item.evidence.get("interval_calls")
@@ -231,23 +351,33 @@ class Store:
             (bucket, item.target, item.key, calls, total),
         )
 
-    def observe_query_poll(self, target: Target, items: list[Observation], config: Config, started: float):
+    def observe_query_poll(
+        self, target: Target, items: list[Observation], config: Config, started: float, *, clock: int = 0
+    ):
         """Only uninterrupted, comparable polls can quiet an unmeasured query."""
         checks = {item.key: item for item in items if item.target == target.id}
         required = ("collector", "database", "query-statistics")
-        if not all(key in checks and checks[key].healthy is True for key in required):
-            self.interrupt_quiet(target.id)
-            return
-        epoch = checks["query-statistics"].evidence.get("stats_reset")
-        if not epoch:
-            self.interrupt_quiet(target.id)
-            return
         name = f"pg_window:{target.id}"
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             window = self.get(name, {})
             last = window.get("through", 0)
-            if last >= started:
+            # The collector may already have saved a newer sample before its window advances.
+            saved_start = self.get(f"pg_started:{target.id}", 0)
+            if last > started or saved_start > started:
+                return
+            healthy = all(key in checks and checks[key].healthy is True for key in required)
+            epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
+            if not epoch:
+                newer = started > last or clock > window.get("clock", 0)
+                if newer and clock == self.get(f"pg_clock:{target.id}", 0):
+                    self._interrupt_quiet(target.id, started, clock=clock)
+                return
+            if last == started:
+                return
+            # The accepted sample owns this window, even if another registration
+            # at the same time could not establish a replacement baseline.
+            if saved_start != started or clock != self.get(f"pg_saved_clock:{target.id}", 0):
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})
@@ -311,7 +441,7 @@ class Store:
                 self._finish_sample(quiet, config, result, now)
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
-                (name, json.dumps({"epoch": epoch, "through": started})),
+                (name, json.dumps({"epoch": epoch, "through": started, "clock": clock})),
             )
 
     def checks(self) -> list[dict]:

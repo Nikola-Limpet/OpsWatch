@@ -101,8 +101,12 @@ class Service:
                     and alert.evidence.get("source") not in ("ingest", "unknown")
                 )
                 self._record_item(alert, allow_diagnosis=fresh)
-            poll_started = time.time()
-            items, events = await self.collector.collect(target)
+            if target.kind == "postgres":
+                poll_started, clock = self.store.begin_query_poll(target.id)
+                items, events = await self.collector.collect(target, poll_started=poll_started, clock=clock)
+            else:
+                poll_started, clock = time.time(), 0
+                items, events = await self.collector.collect(target)
             refresh_selection(self.config)
             if not target.enabled:
                 return
@@ -115,7 +119,7 @@ class Service:
                     items.append(item)
             if not self._observe_items(target, items):
                 return
-            self._confirm_quiet(target, items, poll_started)
+            self._confirm_quiet(target, items, poll_started, clock)
             from .verification import VerificationTracker
 
             VerificationTracker(self.config, self.store).reconcile(target_id=target.id)
@@ -152,9 +156,9 @@ class Service:
         refresh_selection(self.config)
         return target.enabled
 
-    def _confirm_quiet(self, target: Target, items: list[Observation], poll_started: float):
+    def _confirm_quiet(self, target: Target, items: list[Observation], poll_started: float, clock: int):
         if target.kind == "postgres":
-            self.store.observe_query_poll(target, items, self.config, poll_started)
+            self.store.observe_query_poll(target, items, self.config, poll_started, clock=clock)
             return
         if complete_event_poll(target, items):
             for incident in self.store.quiet_candidates(target.id, poll_started - QUIET_SECONDS):

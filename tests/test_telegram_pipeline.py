@@ -238,10 +238,12 @@ async def test_explicit_rate_limit_survives_restart_and_expired_status_is_skippe
     bot.send.side_effect = TelegramError("retry later", 429, 100)
     await worker.notify_pending(bot)
     jobs.update(ref, "blocked", error="latest")
-    await worker.notify_pending(bot)
-    assert bot.send.await_count == 1
-    monitor.store.set("telegram_retry_at", 0)
-    bot.send.side_effect = None
-    await worker.notify_pending(bot)
-    assert "latest" in bot.send.await_args.args[0]
-    assert not monitor.store.db.execute("SELECT 1 FROM repair_notification_retries").fetchone()
+    with closing(Store(monitor.config.data_dir)) as restarted:
+        worker = RepairWorker(monitor.config, restarted)
+        await worker.notify_pending(bot)
+        assert bot.send.await_count == 1
+        restarted.set("telegram_retry_at", 0)
+        bot.send.side_effect = None
+        await worker.notify_pending(bot)
+        assert "latest" in bot.send.await_args.args[0]
+        assert not restarted.db.execute("SELECT 1 FROM repair_notification_retries").fetchone()

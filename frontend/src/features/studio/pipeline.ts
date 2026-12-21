@@ -213,7 +213,9 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
   );
 
   // Pull requests need a decision even after their incident goes quiet.
-  for (const { job, active, review, blocked } of work) {
+  // Merged repairs whose deployment or recovery is unverified also stay in Confirm.
+  const confirmHandled = new Set<string>();
+  for (const { job, current, active, review, blocked } of work) {
     if ("session_id" in job) continue;
     if (active) running.fix += 1;
     if (review && !reviews.inReview.has(job.id))
@@ -230,6 +232,34 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
         href: trustedPullRequest(job) ?? "/agents",
         action: "Review PR",
       });
+    if (job.status === "merged" && current && job.verification) {
+      if (job.verification.status === "verified") {
+        if (!openRefs.has(job.incident)) settled += 1;
+      } else if (!openRefs.has(job.incident)) {
+        const targetRef = job.verification.recurred_incident || job.incident;
+        if (!openRefs.has(targetRef)) {
+          confirmHandled.add(job.incident);
+          tasks.push({
+            id: job.id,
+            stage: "confirm",
+            title: job.title || job.incident,
+            state: job.verification.label,
+            detail:
+              job.verification.summary ||
+              "Verify the deployed revision and fresh production checks.",
+            critical: ["probe_failed", "rolled_back", "recurred"].includes(
+              job.verification.status,
+            ),
+            updated: job.updated,
+            service: job.service,
+            ref: targetRef,
+            href: `/incidents?ref=${encodeURIComponent(targetRef)}`,
+            action: "Inspect timeline",
+          });
+        }
+      }
+      continue;
+    }
     if (!openRefs.has(job.incident)) {
       if (job.status === "merged") settled += 1;
       if (blocked) stopped += 1;
@@ -265,14 +295,27 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
       repair && repair.updated >= (investigation?.updated ?? 0)
         ? repair
         : undefined;
-    if (latest?.status === "merged")
+    if (latest?.status === "merged") {
+      if (confirmHandled.has(item.ref)) continue;
+      const ver = latest.verification;
       tasks.push({
         ...task,
         stage: "confirm",
-        state: "Fix merged, incident still open",
+        state: ver ? ver.label : "Fix merged, incident still open",
         detail:
+          ver?.summary ||
           "Check that the fix is deployed. If it is, the original failure is still happening.",
-        action: "Compare checks",
+        action: ver ? "Inspect timeline" : "Compare checks",
+      });
+    } else if (!latest && item.timeline?.status === "recurred")
+      tasks.push({
+        ...task,
+        stage: "confirm",
+        state: item.timeline.label,
+        detail:
+          item.timeline.summary ||
+          "The same failure returned after an earlier repair. Automatic repairs are paused.",
+        action: "Review recurrence",
       });
     else if (latest && repairBlocked(latest))
       tasks.push({

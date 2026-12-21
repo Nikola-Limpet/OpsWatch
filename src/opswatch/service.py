@@ -116,6 +116,9 @@ class Service:
             if not self._observe_items(target, items):
                 return
             self._confirm_quiet(target, items, poll_started)
+            from .verification import VerificationTracker
+
+            VerificationTracker(self.config, self.store).reconcile(target_id=target.id)
             self.next_check[target.id] = time.monotonic() + target.interval_seconds
         if self.telegram and not self.daemon:
             async with self.delivery_lock:
@@ -361,6 +364,9 @@ class Service:
                         self.store.set("monitor_restart_required", needs_restart)
                     # A one-shot check also collects observations but cannot establish loop liveness.
                     self.store.set("heartbeat", time.time())
+                    from .verification import VerificationTracker
+
+                    VerificationTracker(self.config, self.store).reconcile()
                     await self.external_heartbeat()
                     if self.store.get("last_prune", 0) < time.time() - 3600:
                         self.store.prune(self.config.retention_days)

@@ -281,6 +281,71 @@ describe("workflow pipeline", () => {
       "OW-5", "OW-4", "OW-3", "OW-2", "OW-1", "p",
     ]);
   });
+
+  it("keeps unverified merged fixes in confirm and counts only verified fixes as settled", () => {
+    const awaiting = repair(1, "merged", {
+      verification: {
+        status: "awaiting_deployment",
+        label: "Awaiting deployment",
+        summary: "Still on pre-merge revision.",
+        environment: "production",
+        manual_verification_required: false,
+      },
+    });
+    const manual = repair(2, "merged", {
+      verification: {
+        status: "manual_verification_required",
+        label: "Needs manual verification",
+        summary: "Quiet logs alone cannot confirm the fix.",
+        environment: "production",
+        manual_verification_required: true,
+      },
+    });
+    const verified = repair(3, "merged", {
+      verification: {
+        status: "verified",
+        label: "Verified recovery",
+        summary: "Fresh probes and coverage passed.",
+        environment: "production",
+        manual_verification_required: false,
+      },
+    });
+    const result = run({
+      incidents: [
+        incident(1, { status: "resolved" }),
+        incident(2, { status: "resolved" }),
+        incident(3, { status: "resolved" }),
+      ],
+      repairs: [awaiting, manual, verified],
+    });
+    expect(result.settled).toBe(1);
+    expect(result.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Awaiting deployment"],
+      ["OW-2", "confirm", "Needs manual verification"],
+    ]);
+  });
+
+  it("places an open recurring incident in confirm for owner review", () => {
+    const recurring = incident(2, {
+      status: "open",
+      severity: "critical",
+      timeline: {
+        target: "web",
+        environment: "production",
+        incident_ref: "OW-2",
+        repair_ref: "RF-0001",
+        prior_incident_ref: "OW-1",
+        status: "recurred",
+        label: "Failure recurred",
+        summary: "Recurred after verified recovery. Automatic repairs paused.",
+        manual_verification_required: false,
+        steps: [],
+      },
+    });
+    expect(placed({ incidents: [recurring] })).toEqual([
+      ["OW-2", "confirm", "Failure recurred"],
+    ]);
+  });
 });
 
 

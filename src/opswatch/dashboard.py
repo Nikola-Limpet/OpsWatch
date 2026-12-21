@@ -49,6 +49,7 @@ from .selection import projects, refresh_selection, set_selection
 from .storage import Store, retry_write
 from .studio_api import read_studio_action
 from .verification import load_read_only_timelines, valid_sha
+from .verification_delay import verification_snapshot
 from .web_assets import CSP, SPA_PATHS, frontend_asset, frontend_page
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
@@ -488,6 +489,7 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
             "status": monitor,
             "last_cycle": heartbeat,
             "restart_required": bool(state.get("monitor_restart_required")),
+            **verification_snapshot(database.parent, now),
         },
         "repair_worker": _worker_status(worker_heartbeat, now),
         "review_worker": {

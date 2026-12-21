@@ -43,7 +43,7 @@ async function audit(page, stage) {
   }
 }
 
-async function checkNavigation(page, mobile, offline, inspect) {
+async function checkNavigation(page, mobile, state, inspect) {
   const menu = page.getByRole('button', { name: 'Open menu' });
   const navigation = page.getByRole('navigation', { name: 'Main navigation' });
   if (mobile) {
@@ -58,7 +58,10 @@ async function checkNavigation(page, mobile, offline, inspect) {
   await panel.waitFor();
   assert(await panel.evaluate(element => element === document.activeElement));
   assert.equal(await panel.getByRole('listitem').count(), 4);
-  if (offline) await panel.getByText('Heartbeat stale', { exact: true }).first().waitFor();
+  if (state === 'offline') await panel.getByText('Heartbeat stale', { exact: true }).first().waitFor();
+  const delay = panel.getByText(/Check for a busy database/);
+  if (state === 'populated') await delay.waitFor();
+  else assert.equal(await delay.count(), 0);
   await inspect('worker readiness');
   await page.keyboard.press('Escape');
   await panel.waitFor({ state: 'hidden' });
@@ -228,7 +231,7 @@ function fixtureState(name, populated, offline, rated) {
   // A stale relay can serve an old "current" receipt from before disconnection.
   return {
     ...snapshot,
-    monitor: stale(snapshot.monitor),
+    monitor: stale({}),
     repair_worker: stale(snapshot.repair_worker),
     studio_worker: stale(snapshot.studio_worker),
     review_worker: {
@@ -318,7 +321,7 @@ async function checkPage(browser, viewport, theme, state, [path, heading, empty,
     await page.getByText(populated ? expected : empty, { exact: true }).first().waitFor();
     const inspect = stage => audit(page, [viewport.width, theme, state, path, stage].join(' '));
     await inspect('initial');
-    if (path === '/') await checkNavigation(page, viewport.width < 768, state === 'offline', inspect);
+    if (path === '/') await checkNavigation(page, viewport.width < 768, state, inspect);
     if (populated) {
       await checkDetail(page, path, state === 'offline', inspect);
       if (!['/', '/agents', '/workflow'].includes(path)) await inspect('details');

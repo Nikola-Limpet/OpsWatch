@@ -95,3 +95,13 @@ def verification_problem(directory: Path, now: float):
     if _CHECK in markers or elapsed >= _GRACE or elapsed < 0:
         return {"check": "verification", "status": "deferred", "seconds": max(0, int(elapsed))}
     return None
+
+
+def verification_snapshot(directory: Path, now: float):
+    """Report only delay state and age. An unreadable marker is not an all-clear."""
+    issue = verification_problem(directory, now)
+    if not issue:
+        return {"verification_deferred": False}
+    if issue["status"] == "unknown":
+        return {"verification_deferred": None}
+    return {"verification_deferred": True, "verification_delay_seconds": issue["seconds"]}

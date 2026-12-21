@@ -19,6 +19,7 @@ from opswatch.reviews import PullRequests
 from opswatch.storage import Store
 from opswatch.studio import Studio, studio_snapshot
 from opswatch.types import Observation
+from opswatch.verification_delay import defer_verification
 from opswatch.web_assets import FONT_NAMES, frontend_page
 
 
@@ -150,6 +151,7 @@ def populated_fixture(directory):
     with closing(Store(config.data_dir)) as store:
         now = time.time()
         monitoring(config, store, now)
+        defer_verification(store.directory, one_shot=True)
         requests = PullRequests(config, store)
         requests.enqueue("cart", 4)
         security(requests, now)

@@ -49,6 +49,28 @@ def test_no_database_or_enabled_targets_does_not_create_a_workspace(tmp_path):
     assert not Path(config.data_dir).exists()
 
 
+@pytest.mark.parametrize(("one_shot", "wait"), [(True, 0), (False, 120)])
+def test_dashboard_and_health_share_verification_grace_and_clearance(workspace, one_shot, wait):
+    config, store = workspace
+    root = store.directory
+    defer_verification(root, one_shot=one_shot)
+    if wait:
+        fresh = snapshot(config)["monitor"]
+        assert fresh["verification_deferred"] is False
+        assert "verification_delay_seconds" not in fresh
+        (marker,) = root.glob("verification-*.pending")
+        since = time.time() - wait
+        os.utime(marker, (since, since))
+    delayed = snapshot(config)["monitor"]
+    assert delayed["status"] == "running"
+    assert delayed["verification_deferred"] is True
+    assert wait <= delayed["verification_delay_seconds"] <= health_report(config)["problems"][0]["seconds"]
+    clear_verified(root, pending_verification(root))
+    restored = snapshot(config)["monitor"]
+    assert restored["verification_deferred"] is False
+    assert "verification_delay_seconds" not in restored
+
+
 def test_verification_delay_preserves_first_failure_and_newer_checks(workspace):
     config, store = workspace
     root = store.directory
@@ -85,6 +107,10 @@ def test_invalid_verification_marker_cannot_modify_a_link_target(workspace, capl
     marker.symlink_to(other)
     assert pending_verification(root) == {}
     assert health_report(config)["problems"] == [{"check": "verification", "status": "unknown"}]
+    monitor = snapshot(config)["monitor"]
+    assert monitor["verification_deferred"] is None
+    assert "verification_delay_seconds" not in monitor
+    assert str(other) not in json.dumps(monitor)
     defer_verification(root, one_shot=True)
     clear_verified(root, previous)
     assert marker.is_symlink()

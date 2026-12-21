@@ -309,7 +309,14 @@ export interface Snapshot {
   /** Null until a relay receives its first snapshot from the local monitor. */
   generated_at: number | null;
   timezone: string;
-  monitor: { status: string; last_cycle: number | null; restart_required?: boolean };
+  monitor: {
+    status: string;
+    last_cycle: number | null;
+    restart_required?: boolean;
+    /** Older snapshots omit this. Null means the worker could not read its delay marker. */
+    verification_deferred?: boolean | null;
+    verification_delay_seconds?: number;
+  };
   review_worker?: {
     status: string;
     last_cycle?: number | null;

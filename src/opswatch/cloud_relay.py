@@ -77,6 +77,20 @@ def validate_service(service):
         raise ValueError("Invalid service status")
 
 
+def _validate_monitor(monitor):
+    if "status" in monitor and monitor["status"] not in {"running", "stale", "not_started"}:
+        raise ValueError("Invalid monitor status")
+    deferred = monitor.get("verification_deferred")
+    if deferred is not None and type(deferred) is not bool:
+        raise ValueError("Invalid verification status")
+    if deferred:
+        seconds = monitor.get("verification_delay_seconds")
+        if type(seconds) is not int or not 0 <= seconds < 2**53:
+            raise ValueError("Invalid verification delay")
+    elif "verification_delay_seconds" in monitor:
+        raise ValueError("Unexpected verification delay")
+
+
 def validate_snapshot(snapshot):
     if not isinstance(snapshot, dict):
         raise ValueError("Snapshot must be an object")
@@ -131,9 +145,7 @@ def validate_snapshot(snapshot):
     for count in snapshot.get("summary", {}).values():
         if type(count) is not int or count < 0:
             raise ValueError("Invalid summary count")
-    monitor = snapshot.get("monitor", {})
-    if "status" in monitor and monitor["status"] not in {"running", "stale", "not_started"}:
-        raise ValueError("Invalid monitor status")
+    _validate_monitor(snapshot.get("monitor", {}))
     if "selection_editable" in snapshot and type(snapshot["selection_editable"]) is not bool:
         raise ValueError("Invalid monitoring selection state")
 
@@ -255,7 +267,10 @@ def public_snapshot(snapshot, freshness, now):
             if item.pop("checks_from_service", False) and item.get("enabled", True):
                 item["checks"] = checks.get(item["id"], [])
     if snapshot is None or now - freshness > 60:
-        data.setdefault("monitor", {})["status"] = "stale"
+        monitor = data.setdefault("monitor", {})
+        monitor["status"] = "stale"
+        monitor.pop("verification_deferred", None)
+        monitor.pop("verification_delay_seconds", None)
         if isinstance(data.get("repair_worker"), dict):
             data["repair_worker"]["status"] = "stale"
         if isinstance(data.get("review_worker"), dict):

@@ -44,6 +44,24 @@ const processes = [
   },
 ] as const;
 
+function verificationNotice(monitor?: Snapshot['monitor']) {
+  if (monitor?.verification_deferred === null) {
+    return {
+      label: 'Verification unavailable',
+      detail: 'Check the monitor’s access to its data directory.',
+    };
+  }
+  if (!monitor?.verification_deferred) return;
+  const seconds = monitor.verification_delay_seconds ?? 0;
+  const delay = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m`;
+  return {
+    label: 'Verification delayed',
+    detail: seconds
+      ? `Deployment check pending for ${delay}. Check for a busy database.`
+      : 'Check for a busy database.',
+  };
+}
+
 /** Reads each process from the snapshot. A lost connection verifies nothing. */
 export function readiness(data: Snapshot | undefined, failed: boolean) {
   const rows = processes.map((process) => {
@@ -60,6 +78,7 @@ export function readiness(data: Snapshot | undefined, failed: boolean) {
   });
   const [monitor, ...workers] = rows;
   const stale = workers.filter((row) => row.state === 'stale').length;
+  const verification = verificationNotice(failed ? undefined : data?.monitor);
   const summary = (() => {
     if (failed) return { label: 'Dashboard disconnected', ready: false };
     if (!data) return { label: 'Connecting', ready: false };
@@ -72,6 +91,7 @@ export function readiness(data: Snapshot | undefined, failed: boolean) {
         label: `${stale} ${stale === 1 ? 'worker' : 'workers'} stale`,
         ready: false,
       };
+    if (verification) return { label: verification.label, ready: false };
     return {
       label: workers.every((row) => row.state === 'running')
         ? 'All systems online'
@@ -79,7 +99,7 @@ export function readiness(data: Snapshot | undefined, failed: boolean) {
       ready: true,
     };
   })();
-  return { ...summary, rows };
+  return { ...summary, rows, verification };
 }
 
 /** One status for the whole installation, with each process behind it. */
@@ -91,7 +111,7 @@ export function SystemReadiness({
   readonly failed: boolean;
 }) {
   const { state, isMobile } = useSidebar();
-  const { label, ready, rows } = readiness(data, failed);
+  const { label, ready, rows, verification } = readiness(data, failed);
   const cycle = data?.monitor.last_cycle;
   const rail = state === 'collapsed' && !isMobile;
   const panel = useRef<HTMLDivElement>(null);
@@ -151,6 +171,11 @@ export function SystemReadiness({
                   ? `Last heartbeat ${age(row.heartbeat)}`
                   : 'No heartbeat recorded'}
               </p>
+              {row.key === 'monitor' && verification ? (
+                <p role="status">
+                  <strong>{verification.label}.</strong> {verification.detail}
+                </p>
+              ) : null}
               {!failed && ['stale', 'not_started'].includes(row.state) ? (
                 <p>
                   {row.state === 'stale' ? 'Check it, or restart ' : 'Start '}

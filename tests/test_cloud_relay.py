@@ -184,6 +184,19 @@ async def test_disconnected_bridge_makes_all_enabled_health_stale_and_rejects_ac
     assert (await http.get("/api/snapshot")).json()["monitor"]["status"] == "stale"
 
 
+async def test_relay_only_reports_verification_delay_on_a_fresh_snapshot(client):
+    http, store = client
+    monitor = {"status": "running", "verification_deferred": True, "verification_delay_seconds": 0}
+    response = await http.post(
+        "/api/bridge/sync", json={"snapshot": {**SNAPSHOT, "monitor": monitor}}, headers=AUTH
+    )
+    assert response.status_code == 200
+    assert (await http.get("/api/snapshot")).json()["monitor"] == monitor
+    store.now += 61
+    assert (await http.get("/api/snapshot")).json()["monitor"] == {"status": "stale"}
+    assert store.read_snapshot()[0]["monitor"] == monitor
+
+
 async def test_offline_snapshot_never_presents_live_workers_or_changes_saved_history(client):
     http, store = client
     worker = {"status": "running", "last_cycle": store.clock()}
@@ -228,6 +241,11 @@ def test_relay_without_a_snapshot_waits_instead_of_reporting_an_outdated_worker(
         [],
         {"extra": True},
         {"snapshot": []},
+        {"snapshot": {"monitor": {"verification_deferred": 1}}},
+        {"snapshot": {"monitor": {"verification_deferred": True}}},
+        {"snapshot": {"monitor": {"verification_deferred": True, "verification_delay_seconds": -1}}},
+        {"snapshot": {"monitor": {"verification_deferred": True, "verification_delay_seconds": True}}},
+        {"snapshot": {"monitor": {"verification_deferred": False, "verification_delay_seconds": 0}}},
         {"icons": {}},
         {"results": [{"id": "not-a-uuid", "result": {}, "error": None}]},
         {"results": [{"id": str(uuid4()), "result": {}, "error": "both"}]},

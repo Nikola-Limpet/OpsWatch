@@ -140,7 +140,9 @@ received a message. JSON includes target IDs, so keep it private.
 
 If a database writer delays deployment verification after checks are saved,
 `health` flags `verification` as `deferred` after two minutes in the monitor
-or immediately after a one-shot check. Empty owner-only markers in the data
+or immediately after a one-shot check. Open **System readiness** in the dashboard
+to see how long verification has been waiting, even if the monitor is online.
+If the delay is unavailable, check access to the data directory. Empty owner-only markers in the data
 directory preserve the warning across restarts. A successful full verification
 clears it. Let the monitor retry or run `opswatch check` after contention subsides.
 

@@ -528,6 +528,8 @@ body[data-scroll-locked] {
   gap: 8px;
   width: 320px;
   max-width: calc(100vw - 24px);
+  max-height: var(--radix-popover-content-available-height);
+  overflow-y: auto;
   padding: 16px;
 }
 .readiness li {

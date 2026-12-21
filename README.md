@@ -469,9 +469,14 @@ uv run ruff check src scripts tests api
 uv run ruff format --check src scripts tests api
 ```
 
-With Chrome installed, `npm run smoke --prefix frontend` checks the built dashboard
-at desktop and mobile widths against synthetic API responses. CI also runs the staged
-relay in a fresh Python environment with only the pinned runtime packages.
+After building, run `npm run smoke --prefix frontend` with Chrome installed. If Chrome
+is absent, the test uses a matching Playwright Chromium installation. To provision
+that fallback, run `cd frontend && npx --no-install playwright-core install chromium`.
+The test checks all nine routes with empty and populated data, plus a disconnected
+review worker, in light and dark themes at desktop and phone widths. It checks base
+text contrast, page overflow, browser errors, unexpected requests and the production
+content security policy. All responses come from temporary fixtures. CI also runs
+the staged relay in a fresh Python environment with only the pinned runtime packages.
 
 Tests use temporary data and isolated fixtures. PostgreSQL relay integration tests are skipped unless `OPSWATCH_TEST_DATABASE_URL` points to a dedicated test database. Do not use a production database for tests.
 

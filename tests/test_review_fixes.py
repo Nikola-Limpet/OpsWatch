@@ -255,6 +255,7 @@ async def test_disputed_findings_leave_the_pr_unchanged(flow):
         ({"commits": [{"authors": [{"login": "octo"}, {"login": "mallory"}]}]}, "signed-in account"),
         ({"commits": [{"authors": [{"login": ""}]}]}, "signed-in account"),
         ({"commits": []}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": "octo"}]}] * 100}, "signed-in account"),
     ],
 )
 async def test_unverified_pull_requests_never_reach_the_agent(flow, change, message):

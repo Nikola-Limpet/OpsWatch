@@ -246,6 +246,8 @@ class ReviewFixWorker(RepairWorker):
             str((info.get("author") or {}).get("login") or "").casefold() != login
             or not isinstance(commits, list)
             or not commits
+            # gh lists at most 100 commits. A longer list may hide another author.
+            or len(commits) >= 100
             or not authors
             or any(author != login for author in authors)
         ):

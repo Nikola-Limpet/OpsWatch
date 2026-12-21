@@ -597,20 +597,27 @@ async def test_account_refresh_detects_merge_between_open_inventories(flow, monk
 
 
 @pytest.mark.parametrize("account", [False, True])
-@pytest.mark.parametrize("interrupted", [False, True])
-async def test_watcher_refreshes_after_empty_inventory_unless_interrupted(
-    flow, monkeypatch, account, interrupted
-):
+@pytest.mark.parametrize(
+    ("scenario", "lookups", "expected"),
+    [("empty", 1, "merged"), ("interrupted", 0, "closed"), ("reopened", 0, None)],
+)
+async def test_watcher_refreshes_inventory(flow, monkeypatch, account, scenario, lookups, expected):
     from unittest.mock import AsyncMock
 
     from opswatch import auto_reviews
+    from opswatch.owned_pulls import Pull
 
     flow.store.set(AUTO_SINCE, 123)
+    flow.jobs.requests.record_state("owner/web", 10, "CLOSED", 1)
     if account:
         flow.store.set(ACCOUNT, {"account": "owner", "post_comments": True, "repositories": ["owner/web"]})
 
     async def discover(*args):
-        if interrupted:
+        if scenario == "reopened":
+            if account:
+                return "owner", {"owner/web": [Pull(10, 124, False, flow.head, "main")]}
+            return [(124, 10)]
+        if scenario == "interrupted":
             flow.store.set(AUTO_SINCE, 456)
         return ("owner", {"owner/web": []}) if account else []
 
@@ -621,5 +628,5 @@ async def test_watcher_refreshes_after_empty_inventory_unless_interrupted(
     monkeypatch.setattr(auto_reviews.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
         await auto_reviews._watch(flow.jobs.requests)
-    assert view.await_count == (0 if interrupted else 1)
-    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] == (None if interrupted else "merged")
+    assert view.await_count == lookups
+    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] == expected

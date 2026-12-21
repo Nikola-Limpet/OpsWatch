@@ -237,3 +237,38 @@ async def test_snapshot_reports_worker_freshness_without_starting_it(recorded):
         store.set("studio_heartbeat", beat)
         studio = (await client.get("/api/snapshot")).json()["studio_worker"]
         assert studio == {"status": "stale", "last_cycle": beat}
+
+
+def test_query_history_is_weighted_bounded_and_scoped_to_target(recorded):
+    from opswatch.dashboard import snapshot
+
+    config, store = recorded
+    bucket = int(time.time()) // 900 * 900
+
+    def sample(target, when, calls, total):
+        store.observe(
+            Observation(
+                target,
+                "query:1",
+                "query performance",
+                False,
+                "Slow query",
+                {"interval_calls": calls, "interval_total_ms": total, "interval_mean_ms": total / calls},
+            ),
+            config,
+            when,
+        )
+
+    sample("healthy", bucket - 86400, 1, 1000)
+    sample("healthy", bucket - 900, 1, 8)
+    sample("healthy", bucket - 800, 3, 12)
+    sample("healthy", bucket, 2, 50)
+    sample("disabled", bucket, 1, 999)
+    data = snapshot(config)
+    (query,) = data["queries"]
+    assert query["history"] == [[bucket - 900, 5], [bucket, 25]]
+    assert query["evidence"]["interval_calls"] == 2
+    assert store.db.execute("SELECT count(*) FROM query_history").fetchone()[0] == 3
+    assert any(i["target"] == query["target"] and i["key"] == query["key"] for i in data["incidents"])
+    store.db.execute("DROP TABLE query_history")
+    assert "history" not in snapshot(config)["queries"][0]

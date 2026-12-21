@@ -49,12 +49,13 @@ def github(monkeypatch):
     return client
 
 
-async def test_metadata_query_follows_cursors_and_stops_at_creation_cutoff(github):
+async def test_metadata_query_follows_cursors_and_stops_at_creation_cutoff(github, monkeypatch):
+    monkeypatch.setattr("opswatch.github_pulls.time_ns", iter([10, 20]).__next__)
     github.side_effect = [
-        page(pull(11, 200, isDraft=True), pull(10, 100), cursor="page-two"),
+        page(pull(12, 300), pull(11, 200, isDraft=True), pull(10, 100), cursor="page-two"),
         page(pull(10, 100), pull(9), pull(8, -1), cursor="older"),
     ]
-    assert await open_pulls(REPO, SINCE) == [(SINCE + 100, 10), (SINCE, 9)]
+    assert await open_pulls(REPO, SINCE) == [(SINCE + 300, 12, 10), (SINCE + 100, 10, 20), (SINCE, 9, 20)]
     first, second = github.await_args_list
     argv = first.args[0]
     assert argv[:3] == ["gh", "api", "graphql"]
@@ -69,10 +70,11 @@ async def test_metadata_query_follows_cursors_and_stops_at_creation_cutoff(githu
     assert first.kwargs["timeout"] > 0
 
 
-async def test_draft_can_become_eligible_on_a_later_scan(github):
+async def test_draft_can_become_eligible_on_a_later_scan(github, monkeypatch):
+    monkeypatch.setattr("opswatch.github_pulls.time_ns", lambda: 10)
     github.side_effect = [page(pull(3, isDraft=True)), page(pull(3)), page()]
     assert await open_pulls(REPO, SINCE) == []
-    assert await open_pulls(REPO, SINCE) == [(SINCE, 3)]
+    assert await open_pulls(REPO, SINCE) == [(SINCE, 3, 10)]
     assert await open_pulls(REPO, SINCE) == []
 
 

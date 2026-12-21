@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import sqlite3
 import time
+from contextlib import closing
+from itertools import batched, islice
 
 import yaml
 
@@ -24,13 +28,15 @@ from .nightly_links import ThreadLinks
 from .nightly_reviews import review_runner
 from .process import run
 from .redact import sanitize
-from .repairs import DailyLimitReached, _github_environment, repair_environment
+from .repairs import RUNNING, DailyLimitReached, _github_environment, repair_environment
 from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store, write_row
 
 SCAN_INTERVAL = 120
+STATE_LOOKUPS_PER_SCAN = 4
+STATE_BATCH_SIZE = 16
 MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
 
 
@@ -74,6 +80,9 @@ def _public(row):
     except ValueError:
         reports, progress = [], None
         status, error = "blocked", "Saved review data is unreadable. Request a new review."
+    lifecycle = dict(row)
+    state = lifecycle.get("pull_state", lifecycle.get("pr_state"))
+    observed = lifecycle.get("pull_observed_ns", lifecycle.get("pr_observed_ns"))
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -81,6 +90,8 @@ def _public(row):
             if "mapped_repository" in row.keys()
             else row["repository"],
             "number": row["number"],
+            "pr_state": state,
+            "open_observed_at": observed / 1_000_000_000 if observed is not None and state is None else None,
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
@@ -122,6 +133,17 @@ def _visible_reviews(db, repos, scope):
 
     # Read older databases without migrating them from the dashboard process.
     delivery = "r.comment_status" if "comment_status" in columns else "NULL"
+    # Resolve both fields from one revision, even outside the current mapping.
+    lifecycle_join = ""
+    state = "r.pr_state" if "pr_state" in columns else "NULL"
+    observation = "NULL"
+    if {"pr_state", "pr_observed_ns"} <= columns:
+        lifecycle_join = """JOIN pr_reviews life ON life.id=(
+            SELECT h.id FROM pr_reviews h
+            WHERE h.github=r.github COLLATE NOCASE AND h.number=r.number
+            ORDER BY (h.pr_state IS 'merged') DESC, h.pr_observed_ns DESC, h.id DESC LIMIT 1)"""
+        state, observation = "life.pr_state", "life.pr_observed_ns"
+    delivery = f"CASE WHEN {state} IS NULL THEN {delivery} END"
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
@@ -133,9 +155,10 @@ def _visible_reviews(db, repos, scope):
               FROM json_each(?)
             ), visible AS (
               SELECT r.id, r.github, r.number, r.status, coalesce(m.repository,r.github) AS mapped_repository,
+                     {state} AS pull_state, {observation} AS pull_observed_ns,
                      {delivery} AS delivery, {revision} AS revision,
                      json_extract(?, '$."' || lower(r.github) || '#' || r.number || '"[0]') AS observed
-              FROM pr_reviews r LEFT JOIN mapped m
+              FROM pr_reviews r {lifecycle_join} LEFT JOIN mapped m
               ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                   (m.repository=r.repository AND m.base=r.base))
               WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
@@ -151,7 +174,7 @@ def _visible_reviews(db, repos, scope):
                 OR id IN (SELECT id FROM ranked WHERE id=latest_id AND id!=newest_id
                           AND revision=observed ORDER BY newest_id DESC LIMIT 20)
             )
-            SELECT r.*, s.mapped_repository, s.latest_id,
+            SELECT r.*, s.mapped_repository, s.latest_id, s.pull_state, s.pull_observed_ns,
                    (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
             FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
         (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),
@@ -175,6 +198,7 @@ def review_snapshot(config, db):
 class PullRequests:
     def __init__(self, config: Config, store: Store):
         self.config, self.store, self.db = config, store, store.db
+        self._state_cursor = None
         with self.db:
             self.db.execute(BEGIN_IMMEDIATE)
             self.db.execute("""CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -188,6 +212,8 @@ class PullRequests:
                 "expected_head": "TEXT",
                 "base_sha": "TEXT",
                 "started": "REAL",
+                "pr_state": "TEXT",
+                "pr_observed_ns": "INTEGER",
                 "review_progress": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
@@ -204,6 +230,226 @@ class PullRequests:
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
             )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_reviews_lifecycle ON pr_reviews("
+                "github COLLATE NOCASE,number,(pr_state IS 'merged') DESC,pr_observed_ns DESC,id DESC)"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_reviews_state "
+                "ON pr_reviews(github COLLATE NOCASE,number,pr_state)"
+            )
+
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_refresh_account ON pr_reviews(github COLLATE NOCASE,number) "
+                "WHERE pr_state IS NOT 'merged'"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS pr_refresh_service ON pr_reviews("
+                "github COLLATE NOCASE,repository,base,number) WHERE pr_state IS NOT 'merged'"
+            )
+
+    def _last_observation(self, github, number):
+        """Read the PR-wide lifecycle under the caller's write lock."""
+        row = self.db.execute(
+            "SELECT pr_state,pr_observed_ns FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+            "ORDER BY (pr_state IS 'merged') DESC, pr_observed_ns DESC, id DESC LIMIT 1",
+            (github, number),
+        ).fetchone()
+        return tuple(row) if row else (None, None)
+
+    async def observe_pull(self, github, number, fetch, **guards):
+        """Retry stale metadata once before authorizing work on an open PR."""
+        expected = f"https://github.com/{github}/pull/{number}"
+        for attempt in range(2):
+            observed_ns = time.time_ns()
+            info = json.loads(await fetch())
+            if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
+                return {}, None
+            state = info.get("state")
+            effective = self.record_state(github, number, state, observed_ns, **guards)
+            if effective != "stale_open":
+                return info, effective
+            if attempt:
+                raise ValueError("Conflicting pull request states. Retry after GitHub refreshes.")
+
+    def record_state(
+        self, github, number, state, observed_ns, *, since=None, mapping=None, review_id=None, fix_id=None
+    ):
+        """Order observations by request start, including unchanged state and older revisions."""
+        if state not in ("OPEN", "MERGED", "CLOSED"):
+            return
+        value = None if state == "OPEN" else state.lower()
+        with self.db as db:
+            db.execute(BEGIN_IMMEDIATE)
+            if since is not None and read_state(db, AUTO_SINCE) != since:
+                return
+            if mapping is not None and mapping not in self._refresh_mappings():
+                return
+            if (
+                review_id is not None
+                and not db.execute(
+                    "SELECT 1 FROM pr_reviews WHERE id=? AND status='reviewing'", (review_id,)
+                ).fetchone()
+            ):
+                return
+            if fix_id is not None:
+                fix = db.execute("SELECT status FROM review_fixes WHERE id=?", (fix_id,)).fetchone()
+                if not fix or fix[0] not in RUNNING or fix[0] == "cancel_requested":
+                    return
+            return self._record_locked(github, number, value, observed_ns)
+
+    def _record_locked(self, github, number, value, observed_ns):
+        """Apply a single observation under the caller's write lock."""
+        previous, timestamp = self._last_observation(github, number)
+        if previous == "merged":
+            # Repair mixed histories written by earlier workers without reopening the PR.
+            value, observed_ns = previous, timestamp
+        elif value != "merged" and timestamp is not None and timestamp >= observed_ns:
+            # A newer OPEN may follow a close and reopen on a different head.
+            # Never authorize work with the earlier response's metadata.
+            return previous or "stale_open"
+        # Seek only the other states, including mixed histories from older workers.
+        # The newest row carries the PR clock even when no revision changed state.
+        for other in (None, "closed", "merged"):
+            if other != value:
+                self.db.execute(
+                    "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
+                    "WHERE github=? COLLATE NOCASE AND number=? AND pr_state IS ?",
+                    (value, observed_ns, github, number, other),
+                )
+        self.db.execute(
+            "UPDATE pr_reviews SET pr_observed_ns=? WHERE id=("
+            "SELECT max(id) FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=?) "
+            "AND pr_observed_ns IS NOT ?",
+            (observed_ns, github, number, observed_ns),
+        )
+
+        return value or "open"
+
+    def _refresh_mappings(self):
+        scope = self.store.get(ACCOUNT)
+        repos = account_targets(scope).values() if scope else self.destinations()
+        return {(repo.id, repo.github, repo.base) for repo in repos}
+
+    async def _refresh_targets(self, open_keys):
+        """Process inventory matches immediately and rotate the bounded direct lookup budget."""
+        mapped = list(self._refresh_mappings())
+        database = self.store.directory / "opswatch.sqlite3"
+        return await asyncio.to_thread(
+            self._read_targets, database.as_uri() + "?mode=ro", mapped, open_keys, self._state_cursor
+        )
+
+    @staticmethod
+    def _read_targets(uri, mapped, open_keys, cursor):
+        with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
+            return PullRequests._select_targets(db, mapped, open_keys, cursor)
+
+    @staticmethod
+    def _target_query(mapping):
+        repository, github, base = mapping
+        query = "SELECT number FROM pr_reviews WHERE github=? COLLATE NOCASE AND pr_state IS NOT 'merged'"
+        if base:
+            return query + " AND repository=? AND base=?", (github, repository, base)
+        return query, (github,)
+
+    @staticmethod
+    def _direct_numbers(db, mapping, open_keys, lower, upper):
+        query, params = PullRequests._target_query(mapping)
+        query += " AND number>? AND number<=? ORDER BY number LIMIT 1"
+        # Seek past every revision of the preceding PR in one index lookup.
+        remaining = STATE_LOOKUPS_PER_SCAN
+        while remaining and (row := db.execute(query, (*params, lower, upper)).fetchone()):
+            lower = row[0]
+            key = (mapping[1].casefold(), lower)
+            if key not in open_keys:
+                yield key
+                remaining -= 1
+
+    @staticmethod
+    def _select_targets(db, mapped, open_keys, cursor):
+        by_github = {}
+        for mapping in sorted(mapped):
+            by_github.setdefault(mapping[1].casefold(), []).append(mapping)
+        matches = []
+        for key in sorted(open_keys):
+            for mapping in by_github.get(key[0], ()):
+                query, params = PullRequests._target_query(mapping)
+                if db.execute(query + " AND number=? LIMIT 1", (*params, key[1])).fetchone():
+                    matches.append((key, mapping))
+                    break
+
+        direct = PullRequests._direct_targets(db, by_github, open_keys, cursor)
+        return matches, list(islice(direct, STATE_LOOKUPS_PER_SCAN))
+
+    @staticmethod
+    def _target_ranges(repositories, cursor):
+        """Walk the tail first, then wrap through the cursor exactly once."""
+        repo, number = cursor or ("", 0)
+        for github in repositories:
+            if github >= repo:
+                yield github, number if github == repo else 0, 2**63 - 1
+        for github in repositories:
+            if github > repo:
+                break
+            yield github, 0, number if github == repo else 2**63 - 1
+
+    @staticmethod
+    def _direct_targets(db, by_github, open_keys, cursor):
+        for github, lower, upper in PullRequests._target_ranges(sorted(by_github), cursor):
+            candidates = {}
+            for mapping in by_github[github]:
+                for key in PullRequests._direct_numbers(db, mapping, open_keys, lower, upper):
+                    candidates.setdefault(key, mapping)
+            yield from sorted(candidates.items())
+
+    async def _apply_inventory(self, matches, open_keys, since):
+        for batch in batched(matches, STATE_BATCH_SIZE):
+            with self.db as db:
+                db.execute(BEGIN_IMMEDIATE)
+                if read_state(db, AUTO_SINCE) != since:
+                    return
+                current = self._refresh_mappings()
+                for key, mapping in batch:
+                    if mapping in current:
+                        self._record_locked(*key, None, open_keys[key])
+            # Let cancellation and heartbeats run only after releasing the write lock.
+            await asyncio.sleep(0)
+
+    async def _refresh_one(self, mapping, key, since, env):
+        github, number = key
+        repo, _ = self.destination(mapping[0])
+        if (repo.id, repo.github, repo.base) != mapping or repo.github.casefold() != github:
+            raise ValueError("Repository mapping changed")
+        lookup_ns = time.time_ns()
+        raw = await run(
+            ["gh", "pr", "view", str(number), "--repo", repo.github, "--json", "url,state"],
+            env=env,
+            timeout=10,
+        )
+        info = json.loads(raw)
+        expected = f"https://github.com/{github}/pull/{number}"
+        if not isinstance(info, dict) or str(info.get("url")).casefold() != expected:
+            raise ValueError("Unexpected PR identity")
+        if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
+            raise ValueError("Unexpected PR state")
+        self.record_state(github, number, info["state"], lookup_ns, since=since, mapping=mapping)
+
+    async def refresh_states(self, open_keys, since):
+        """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
+        env = _github_environment(repair_environment())
+        failures = 0
+        matches, direct = await self._refresh_targets(open_keys)
+        await self._apply_inventory(matches, open_keys, since)
+        for key, mapping in direct:
+            if self.store.get(AUTO_SINCE) != since:
+                break
+            try:
+                self._state_cursor = key
+                await self._refresh_one(mapping, key, since, env)
+            except (ValueError, OSError, RuntimeError):
+                failures += 1
+        if failures:
+            logging.getLogger(__name__).warning("Could not refresh PR state for %d pull requests", failures)
 
     def _settings(self):
         current = self.config
@@ -332,10 +578,12 @@ class PullRequests:
             ).fetchone()[0]
             if used >= limit:
                 raise DailyLimitReached("Daily PR review limit reached")
+            lifecycle = self._last_observation(repo.github, number)
             row = db.execute(
                 "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated,auto_since,"
-                "expected_head,publish) VALUES(?,?,?,?,'queued',?,?,?,?,?) RETURNING *",
-                (*values, now, now, auto_since, expected_head, int(publish)),
+                "expected_head,publish,pr_state,pr_observed_ns) "
+                "VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?) RETURNING *",
+                (*values, now, now, auto_since, expected_head, int(publish), *lifecycle),
             ).fetchone()
             return _public(row)
 
@@ -408,12 +656,16 @@ class PullRequests:
     async def _revision(self, job, args, env):
         self._check_request(job)
         fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
-        info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
-        expected = f"https://github.com/{job['github']}/pull/{job['number']}"
+        info, effective = await self.observe_pull(
+            job["github"],
+            job["number"],
+            lambda: run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60),
+            since=job.get("auto_since"),
+            review_id=int(job["id"][3:]),
+        )
         if (
-            not isinstance(info, dict)
-            or info.get("state") != "OPEN"
-            or str(info.get("url")).casefold() != expected.casefold()
+            info.get("state") != "OPEN"
+            or effective != "open"
             or not info.get("baseRefName")
             or (job["base"] and info["baseRefName"] != job["base"])
             or type(info.get("changedFiles")) is not int

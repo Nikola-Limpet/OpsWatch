@@ -263,6 +263,12 @@ async def test_unverified_pull_requests_never_reach_the_agent(flow, change, mess
     result = await flow.execute()
     assert result["status"] == "blocked" and message in result["error"]
     assert not flow.prompts and not flow.pushed()
+    if change.get("state") == "MERGED":
+        review = snapshot(flow.config)["pr_reviews"][0]
+        assert review["pr_state"] == "merged" and not review["fix"]["available"]
+        with pytest.raises(ValueError, match="out of date"):
+            flow.jobs.enqueue(flow.review_id, "user")
+        return
     # No agent ran, so the request does not use one of the two daily fixes.
     for _ in range(2):
         assert (await flow.execute())["status"] == "blocked"
@@ -433,3 +439,36 @@ def test_interrupted_fix_is_recorded_and_can_be_requested_again(flow):
     assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == "FX-0002"
     assert PullRequests(flow.config, flow.store).claim() is None
     assert time.time() - flow.jobs.get("FX-0002")["created"] < 60
+
+
+async def test_refresh_states_verifies_github_and_keeps_review_history(flow, monkeypatch):
+    requests = flow.jobs.requests
+    flow.save_review("web")
+    flow.store.set(AUTO_SINCE, 123)
+    with flow.store.db as db:
+        db.execute("UPDATE pr_reviews SET comment_status='failed'")
+    assert snapshot(flow.config)["review_failed_deliveries"] == 2
+    calls = []
+
+    async def view(args, **kwargs):
+        calls.append(args)
+        return json.dumps(flow.pull)
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    flow.pull.update(state="MERGED", url="https://github.com/other/web/pull/10")
+    await requests.refresh_states(set(), 123)
+    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] is None
+    flow.pull.update(state="CLOSED", url="https://github.com/owner/web/pull/10")
+    await requests.refresh_states(set(), 123)
+    reviews = snapshot(flow.config)["pr_reviews"]
+    assert len(reviews) == 2
+    assert snapshot(flow.config)["review_failed_deliveries"] == 0
+    assert all(r["pr_state"] == "closed" and not r["fix"]["available"] for r in reviews)
+    assert all(r["status"] == "changes_requested" and r["reviews"] for r in reviews)
+    await requests.refresh_states({("owner/web", 10)}, 123)
+    assert snapshot(flow.config)["pr_reviews"][0]["fix"]["available"]
+    flow.pull["state"] = "MERGED"
+    await requests.refresh_states(set(), 123)
+    await requests.refresh_states(set(), 123)
+    assert all(r["pr_state"] == "merged" for r in snapshot(flow.config)["pr_reviews"])
+    assert len(calls) == 3

@@ -239,3 +239,4 @@ async def scan_account(requests, scope, since):
                 "finished_at": time.time(),
             },
         )
+        return {(name.casefold(), pull.number) for name, pulls in repos.items() for pull in pulls}

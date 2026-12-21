@@ -123,9 +123,10 @@ it('links the pushed commit and stops polling', () => {
   };
   const job = { ...review, fix: { available: false, checks: 3, job: pushed } };
   mount(job);
-  expect(
-    screen.getByRole('link', { name: /View fix commit/ }),
-  ).toHaveAttribute('href', pushed.commit_url);
+  expect(screen.getByRole('link', { name: /View fix commit/ })).toHaveAttribute(
+    'href',
+    pushed.commit_url,
+  );
   expect(button()).toBeNull();
   expect(reviewInProgress(job)).toBe(false);
 });
@@ -148,4 +149,53 @@ it('explains a stopped fix, rejects an unsafe link and offers a retry', () => {
   expect(screen.getByText('Failed check: Check 2 of 3 (bun)')).toBeVisible();
   expect(screen.queryByRole('link', { name: /View fix commit/ })).toBeNull();
   expect(button()).toHaveTextContent('Try fix again');
+});
+
+it('settles an unlinked merged PR and retains the stopped fix in history', async () => {
+  mount({
+    ...review,
+    pr_state: 'merged',
+    comment_status: 'failed',
+    fix: {
+      available: true,
+      checks: 0,
+      job: {
+        ...fix,
+        status: 'blocked',
+        error: 'The pull request is no longer open. Nothing was pushed.',
+      },
+    },
+  });
+  expect(screen.getByText(/0 active · 0 need attention/)).toBeVisible();
+  expect(screen.getByText('PR merged')).toBeVisible();
+  expect(button()).toBeNull();
+  expect(screen.queryByText(/Nothing was pushed/)).toBeNull();
+  await userEvent.click(screen.getByRole('button', { name: /Review history/ }));
+  expect(screen.getByText(/Nothing was pushed/)).toBeVisible();
+  expect(screen.getByText('Handle timeout.')).toBeVisible();
+  expect(button()).toBeNull();
+});
+
+it('searches structured findings while keeping older reports readable', async () => {
+  mount({
+    ...review,
+    reviews: [
+      {
+        ...review.reviews![0],
+        findings: [
+          '[High][Reliability] api.ts:9 — Handle timeout. Fix: Retry once. Verify: Simulate a timeout.',
+          'Medium — src/app.py:12–17 — Recheck on submit.',
+          'Older plain report.',
+          'Other finding.',
+          'Last finding.',
+        ],
+      },
+    ],
+  });
+  expect(screen.getByText('Retry once.')).toBeVisible();
+  expect(screen.getByText('Simulate a timeout.')).toBeVisible();
+  expect(screen.getByText('Older plain report.')).toBeVisible();
+  await userEvent.type(screen.getByRole('searchbox'), 'app.py');
+  expect(screen.getByText('src/app.py:12–17')).toBeVisible();
+  expect(screen.queryByText('Handle timeout.')).toBeNull();
 });

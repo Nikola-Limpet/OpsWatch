@@ -135,7 +135,8 @@ export function fixInProgress(job: PullRequestReview) {
 
 export function reviewInProgress(job: PullRequestReview) {
   return (
-    workActive(job) || job.comment_status === 'pending' || fixInProgress(job)
+    (!job.pr_state && (workActive(job) || job.comment_status === 'pending')) ||
+    fixInProgress(job)
   );
 }
 
@@ -177,11 +178,17 @@ export function reviewWork(data: Snapshot) {
     const linked = key ? linkedRepairs.get(key) : undefined;
     // A retained delivery can outlive the newer verdict in a limited snapshot.
     const current = !!key && latest.get(key) === job;
-    // A newer verdict supersedes findings, but each GitHub delivery has
-    // its own lifecycle, even after the PR is closed or merged.
-    const open = current && (!linked || linked.status === 'pr_open');
-    const pending = job.comment_status === 'pending';
-    const failed = job.comment_status === 'failed';
+    // A newer verdict supersedes findings. Delivery stays independent until
+    // the review worker confirms the PR has closed or merged.
+    const settled =
+      job.pr_state ??
+      (linked?.status === 'merged' || linked?.status === 'closed'
+        ? linked.status
+        : null);
+    const open =
+      current && !settled && (!linked || linked.status === 'pr_open');
+    const pending = !job.pr_state && job.comment_status === 'pending';
+    const failed = !job.pr_state && job.comment_status === 'failed';
     const needsReview = [
       'partial',
       'changes_requested',
@@ -191,6 +198,7 @@ export function reviewWork(data: Snapshot) {
     return {
       job,
       current,
+      settled,
       linked,
       active: pending || fixInProgress(job) || (open && workActive(job)),
       attention: failed || (open && needsReview),
@@ -203,8 +211,9 @@ export function reviewWork(data: Snapshot) {
 // one item to the queue, even when that review also has findings.
 export function reviewDeliveryFailures(data: Snapshot) {
   const visible =
-    data.pr_reviews?.filter((job) => job.comment_status === 'failed').length ??
-    0;
+    data.pr_reviews?.filter(
+      (job) => !job.pr_state && job.comment_status === 'failed',
+    ).length ?? 0;
   const total = data.review_failed_deliveries ?? visible;
   const omitted = Math.max(0, total - visible);
   const notice = omitted

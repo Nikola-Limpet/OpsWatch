@@ -889,8 +889,9 @@ describe('Local code reviews', () => {
       await choose(filter, 'Needs attention');
       expect(screen.queryByRole('article')).toBeNull();
       await choose(filter, 'All reviews');
+      await userEvent.click(screen.getByRole('button', { name: /Review history/ }));
       expect(screen.getByText('app.ts:37 · handle <empty>')).toBeVisible();
-      expect(screen.getByText(`Local PR review · PR ${status}`)).toBeVisible();
+      expect(screen.getByText(`PR ${status}`)).toBeVisible();
     },
   );
 

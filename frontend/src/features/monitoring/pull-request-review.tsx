@@ -1,3 +1,4 @@
+import { Disclosure } from '@/components/disclosure';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Field, FieldLabel } from '@/components/ui/field';
@@ -157,9 +158,9 @@ export function ReviewForm({
       <div>
         <h3>Review a pull request</h3>
         <p className="muted">
-          Both agents check each batch for bugs and code quality. Large PRs
-          use more Codex calls but still take one review slot. Manual reviews
-          stay local.
+          Both agents check each batch for bugs and code quality. Large PRs use
+          more Codex calls but still take one review slot. Manual reviews stay
+          local.
         </p>
       </div>
       <div className="pr-review-fields">
@@ -359,12 +360,16 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
 export function PullRequestReviewRow({
   job,
   current,
+  settled,
+  history,
   deliveryOnly,
   data,
   linked,
 }: {
   readonly job: PullRequestReview;
   readonly current: boolean;
+  readonly settled: PullRequestReview['pr_state'];
+  readonly history: boolean;
   readonly deliveryOnly: boolean;
   readonly data: Snapshot;
   readonly linked?: Repair;
@@ -374,22 +379,28 @@ export function PullRequestReviewRow({
   )?.github;
   const { pr, comment } = reviewLinks(job, github);
   const delivery = deliveryOnly ? job.comment_status : null;
-  const actionable =
-    current &&
-    !delivery &&
-    !workActive(job) &&
-    !['closed', 'merged'].includes(linked?.status ?? '');
+  const actionable = current && !delivery && !workActive(job) && !settled;
+  const details = (
+    <>
+      {!delivery ? <ReviewDetails job={job} /> : null}
+      <ReviewFixStatus job={job} />
+    </>
+  );
   const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
   return (
     <article className="agent-row">
       <div className="agent-row-heading">
         <div className="agent-identity">
-          <Mascot pose={workPose(delivery || job.status)} size={44} />
+          <Mascot
+            pose={workPose(
+              delivery ||
+                (settled === 'merged' ? 'complete' : settled || job.status),
+            )}
+            size={44}
+          />
           <div>
             <span className="agent-service">
               {current ? 'Local PR review' : 'Earlier PR review'}
-              {linked?.status === 'merged' ? ' · PR merged' : null}
-              {linked?.status === 'closed' ? ' · PR closed' : null}
             </span>
             <h3 className="wrap-anywhere">
               {github || job.repository} #{job.number}
@@ -398,13 +409,27 @@ export function PullRequestReviewRow({
         </div>
         {delivery ? (
           <Badge status={deliveryTone} label={commentLabels[delivery]} />
+        ) : settled ? (
+          <Badge
+            status={settled === 'merged' ? 'healthy' : 'unknown'}
+            label={settled === 'merged' ? 'PR merged' : 'PR closed'}
+          />
         ) : (
           <Badge status={reviewTone(job)} label={labels[job.status]} />
         )}
       </div>
       <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
-      {!delivery ? <ReviewDetails job={job} /> : null}
-      <ReviewFixStatus job={job} />
+      {settled && !delivery ? (
+        <Disclosure
+          key={String(history)}
+          defaultOpen={history}
+          label={`Review history · ${labels[job.status]}`}
+        >
+          {details}
+        </Disclosure>
+      ) : (
+        details
+      )}
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">
@@ -419,7 +444,10 @@ export function PullRequestReviewRow({
             workerOnline={data.repair_worker?.status === 'running'}
           />
         ) : null}
-        <External href={comment} primary>
+        <External
+          href={comment}
+          primary={!settled && !(actionable && job.fix?.available)}
+        >
           View GitHub review
         </External>
         <External href={pr}>View PR</External>

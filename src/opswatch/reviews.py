@@ -55,6 +55,7 @@ def _public(row):
             if "mapped_repository" in row.keys()
             else row["repository"],
             "number": row["number"],
+            "pr_state": row["pr_state"] if "pr_state" in row.keys() else None,
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
@@ -96,6 +97,8 @@ def _visible_reviews(db, repos, scope):
 
     # Read older databases without migrating them from the dashboard process.
     delivery = "r.comment_status" if "comment_status" in columns else "NULL"
+    if "pr_state" in columns:
+        delivery = f"CASE WHEN r.pr_state IS NULL THEN {delivery} END"
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
@@ -161,6 +164,7 @@ class PullRequests:
                 "expected_head": "TEXT",
                 "base_sha": "TEXT",
                 "started": "REAL",
+                "pr_state": "TEXT",
                 "review_progress": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
@@ -177,6 +181,52 @@ class PullRequests:
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
             )
+
+    def record_state(self, github, number, state):
+        """Keep the GitHub lifecycle separate from every revision's original verdict."""
+        if state not in ("OPEN", "MERGED", "CLOSED"):
+            return
+        value = None if state == "OPEN" else state.lower()
+        with self.db as db:
+            db.execute(
+                "UPDATE pr_reviews SET pr_state=? WHERE github=? COLLATE NOCASE AND number=? "
+                "AND pr_state IS NOT ? AND pr_state IS NOT 'merged'",
+                (value, github, number, value),
+            )
+
+    async def refresh_states(self, open_keys, since):
+        """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
+        env = _github_environment(repair_environment())
+        seen = set()
+        for item in review_snapshot(self.config, self.db)["pr_reviews"]:
+            if self.store.get(AUTO_SINCE) != since:
+                return
+            github = "/".join(item["pr_url"].split("/")[3:5])
+            number = item["number"]
+            key = (github.casefold(), number)
+            if key in seen or item["pr_state"] == "merged":
+                continue
+            seen.add(key)
+            try:
+                repo, _ = self.destination(item["repository"])
+                if repo.github.casefold() != key[0]:
+                    continue
+                if key in open_keys:
+                    self.record_state(github, number, "OPEN")
+                    continue
+                # Account inventory includes all open PRs, even old drafts.
+                if item["pr_state"] == "closed" and self.store.get(ACCOUNT):
+                    continue
+                raw = await run(
+                    ["gh", "pr", "view", str(number), "--repo", github, "--json", "url,state"],
+                    env=env,
+                    timeout=10,
+                )
+                info = json.loads(raw)
+                if isinstance(info, dict) and str(info.get("url")).casefold() == item["pr_url"].casefold():
+                    self.record_state(github, number, info.get("state"))
+            except (ValueError, OSError, RuntimeError):
+                continue
 
     def _settings(self):
         current = self.config
@@ -372,6 +422,8 @@ class PullRequests:
         fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
         info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
+        if isinstance(info, dict) and str(info.get("url")).casefold() == expected.casefold():
+            self.record_state(job["github"], job["number"], info.get("state"))
         if (
             not isinstance(info, dict)
             or info.get("state") != "OPEN"

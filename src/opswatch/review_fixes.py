@@ -83,7 +83,7 @@ def fix_snapshot(config, db, reviews: list[dict]) -> dict[str, dict]:
 def _unavailable(review: dict, job: dict | None) -> str:
     if review["status"] != "changes_requested" or not _SHA.fullmatch(str(review["head_sha"])):
         return FIX_NOT_NEEDED
-    if review["superseded"]:
+    if review["superseded"] or review.get("pr_state"):
         return FIX_OUTDATED
     if job and job["status"] == "pushed":
         return FIX_FINISHED
@@ -159,7 +159,7 @@ class ReviewFixes(Repairs):
         """Read the exact saved review. Its text never comes from the browser."""
         return self.store.db.execute(
             "SELECT * FROM pr_reviews WHERE id=? AND github=? COLLATE NOCASE AND number=? AND head_sha=? "
-            "AND status='changes_requested'",
+            "AND status='changes_requested' AND pr_state IS NULL",
             (int(job["incident"][3:]), job["github"], job["number"], job["head_sha"]),
         ).fetchone()
 
@@ -225,6 +225,7 @@ class ReviewFixWorker(RepairWorker):
         expected = f"https://github.com/{repo.github}/pull/{job['number']}"
         if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
             raise ValueError(f"Could not verify the pull request. {self.UNPUBLISHED}")
+        self.jobs.requests.record_state(repo.github, job["number"], info.get("state"))
         if info.get("state") != "OPEN":
             raise ValueError(f"The pull request is no longer open. {self.UNPUBLISHED}")
         if info.get("isCrossRepository") is not False:

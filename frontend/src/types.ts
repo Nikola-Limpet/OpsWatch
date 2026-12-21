@@ -98,6 +98,7 @@ export interface ReviewFix {
   updated: number;
 }
 export interface PullRequestReview {
+  pr_state?: 'merged' | 'closed' | null;
   id: string;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };
   automatic?: boolean;

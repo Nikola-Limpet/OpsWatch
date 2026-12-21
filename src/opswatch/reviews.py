@@ -184,6 +184,15 @@ class PullRequests:
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
             )
 
+    def _last_observation(self, github, number):
+        """Read the PR-wide lifecycle under the caller's write lock."""
+        row = self.db.execute(
+            "SELECT pr_state,pr_observed_ns FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+            "ORDER BY (pr_state IS 'merged') DESC, pr_observed_ns DESC, id DESC LIMIT 1",
+            (github, number),
+        ).fetchone()
+        return tuple(row) if row else (None, None)
+
     def record_state(self, github, number, state, observed_ns, *, since=None):
         """Order observations by request start, including unchanged state and older revisions."""
         if state not in ("OPEN", "MERGED", "CLOSED"):
@@ -193,17 +202,17 @@ class PullRequests:
             db.execute(BEGIN_IMMEDIATE)
             if since is not None and read_state(db, AUTO_SINCE) != since:
                 return
-            newer = db.execute(
-                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-                "AND (pr_observed_ns >= ? OR pr_state='merged') LIMIT 1",
-                (github, number, observed_ns),
-            ).fetchone()
-            if not newer:
-                db.execute(
-                    "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
-                    "WHERE github=? COLLATE NOCASE AND number=?",
-                    (value, observed_ns, github, number),
-                )
+            previous, timestamp = self._last_observation(github, number)
+            if previous == "merged":
+                # Repair mixed histories written by earlier workers without reopening the PR.
+                value, observed_ns = previous, timestamp
+            elif timestamp is not None and timestamp >= observed_ns:
+                return
+            db.execute(
+                "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
+                "WHERE github=? COLLATE NOCASE AND number=?",
+                (value, observed_ns, github, number),
+            )
 
     async def _refresh_one(self, item, key, open_keys, since, observed_ns, env):
         github, number = key
@@ -215,6 +224,7 @@ class PullRequests:
             return
         if item["pr_state"] == "closed" and self.store.get(ACCOUNT):
             return
+        lookup_ns = time.time_ns()
         raw = await run(
             ["gh", "pr", "view", str(number), "--repo", repo.github, "--json", "url,state"],
             env=env,
@@ -225,7 +235,7 @@ class PullRequests:
             raise ValueError("Unexpected PR identity")
         if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
             raise ValueError("Unexpected PR state")
-        self.record_state(github, number, info["state"], observed_ns, since=since)
+        self.record_state(github, number, info["state"], lookup_ns, since=since)
 
     async def refresh_states(self, open_keys, since, observed_ns):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
@@ -374,10 +384,12 @@ class PullRequests:
             ).fetchone()[0]
             if used >= limit:
                 raise DailyLimitReached("Daily PR review limit reached")
+            lifecycle = self._last_observation(repo.github, number)
             row = db.execute(
                 "INSERT INTO pr_reviews(repository,github,base,number,status,created,updated,auto_since,"
-                "expected_head,publish) VALUES(?,?,?,?,'queued',?,?,?,?,?) RETURNING *",
-                (*values, now, now, auto_since, expected_head, int(publish)),
+                "expected_head,publish,pr_state,pr_observed_ns) "
+                "VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?) RETURNING *",
+                (*values, now, now, auto_since, expected_head, int(publish), *lifecycle),
             ).fetchone()
             return _public(row)
 

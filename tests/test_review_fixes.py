@@ -512,3 +512,32 @@ async def test_failed_lookup_is_counted_without_exposing_output(flow, monkeypatc
     assert states == {11: None, 10: "merged"}
     assert "Could not refresh PR state for 1" in caplog.text
     assert "private response" not in caplog.text
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+async def test_direct_lookup_is_newer_than_observation_during_inventory(flow, monkeypatch, state):
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    requests.record_state("owner/web", 10, "OPEN", 20)
+
+    async def view(*args, **kwargs):
+        return json.dumps({**flow.pull, "state": state})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await requests.refresh_states(set(), 123, 10)
+    review = snapshot(flow.config)["pr_reviews"][0]
+    assert review["pr_state"] == state.lower()
+    assert not review["fix"]["available"]
+
+
+def test_new_revision_inherits_merge_and_cannot_reopen(flow):
+    requests = flow.jobs.requests
+    requests.record_state("owner/web", 10, "MERGED", 20)
+    queued = requests.enqueue("web", 10)
+    assert queued["pr_state"] == "merged"
+    flow.save_review("web")
+    requests.record_state("owner/web", 10, "OPEN", 30)
+    reviews = snapshot(flow.config)["pr_reviews"]
+    assert len(reviews) == 3
+    assert all(r["pr_state"] == "merged" for r in reviews)
+    assert not any((r.get("fix") or {}).get("available") for r in reviews)

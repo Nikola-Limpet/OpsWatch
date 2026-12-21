@@ -17,6 +17,7 @@ from opswatch.storage import Store
 class Statistics:
     def __init__(self):
         self.reset = "first"
+        self.stats_since = None
         self.calls = 100
         self.elapsed = 10000
         self.visible = self.available = self.identified = True
@@ -56,6 +57,7 @@ class Statistics:
                 "query": "SELECT * FROM orders WHERE id=$1",
                 "calls": self.calls,
                 "total_exec_time": self.elapsed,
+                "stats_since": self.stats_since,
             }
         ]
 
@@ -234,12 +236,19 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
-async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, monkeypatch):
+@pytest.mark.parametrize("reset_field", [None, "stats_since", "reset"])
+async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, monkeypatch, reset_field):
     target = db.config.targets[0]
     newer, _, generation = db.store.query_baseline("db")
     counter = next(iter(newer.values()))
-    counter["calls"] += 5
-    counter["time"] += 50
+    if reset_field:
+        # The pre-reset snapshot has larger counters and an earlier time in UTC.
+        setattr(db, reset_field, "2026-12-21T13:00:00+07:00")
+        counter[reset_field] = "2026-12-21T06:01:00Z"
+        counter.update(calls=2, time=20)
+    else:
+        counter["calls"] += 5
+        counter["time"] += 50
     db.now += 30
     started = db.now
     fetch = db.fetchall
@@ -256,8 +265,10 @@ async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, mon
         items, _ = await db.service.collector.collect(target, poll_started=started)
     assert any(item.key == "query-statistics" and item.healthy for item in items)
     assert db.store.get("pg:db") == newer
-    db.calls += 10
-    db.elapsed += 5050
+    if reset_field:
+        setattr(db, reset_field, counter[reset_field])
+    db.calls = counter["calls"] + 5
+    db.elapsed = counter["time"] + 5000
     db.now += 10
     items, _ = await db.service.collector.collect(target, poll_started=db.now)
     (sample,) = [item for item in items if item.kind == "query performance"]

@@ -925,6 +925,12 @@ class Collector:
         low_volume = []
         current = {}
         expired = gap > target.interval_seconds * 2 + 30
+        # A delayed snapshot can have larger counters from before a reset.
+        # Compare database timestamps, independent of client completion order.
+        if overlap and previous:
+            saved_reset = next(iter(previous.values()))["reset"]
+            if reset != saved_reset and epoch(reset) < epoch(saved_reset):
+                return None
         for row in rows:
             if not row["query"] or row["queryid"] is None:
                 continue
@@ -934,6 +940,8 @@ class Collector:
             if row.get("stats_since") is not None:
                 current[key]["stats_since"] = str(row["stats_since"])
             if old and current[key].get("stats_since") != old.get("stats_since"):
+                if overlap and epoch(current[key].get("stats_since")) < epoch(old.get("stats_since")):
+                    return None
                 current[key]["baseline_reset"] = True
                 continue
             if not old or old["reset"] != reset:

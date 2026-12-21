@@ -80,7 +80,9 @@ def _public(row):
     except ValueError:
         reports, progress = [], None
         status, error = "blocked", "Saved review data is unreadable. Request a new review."
-    observed = next((row[key] for key in ("pull_observed_ns", "pr_observed_ns") if key in row.keys()), None)
+    lifecycle = dict(row)
+    state = lifecycle.get("pull_state", lifecycle.get("pr_state"))
+    observed = lifecycle.get("pull_observed_ns", lifecycle.get("pr_observed_ns"))
     return sanitize(
         {
             "id": f"PR-{row['id']:04d}",
@@ -88,10 +90,8 @@ def _public(row):
             if "mapped_repository" in row.keys()
             else row["repository"],
             "number": row["number"],
-            "pr_state": row["pr_state"] if "pr_state" in row.keys() else None,
-            "open_observed_at": observed / 1_000_000_000
-            if observed is not None and row["pr_state"] is None
-            else None,
+            "pr_state": state,
+            "open_observed_at": observed / 1_000_000_000 if observed is not None and state is None else None,
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
@@ -133,14 +133,17 @@ def _visible_reviews(db, repos, scope):
 
     # Read older databases without migrating them from the dashboard process.
     delivery = "r.comment_status" if "comment_status" in columns else "NULL"
-    if "pr_state" in columns:
-        delivery = f"CASE WHEN r.pr_state IS NULL THEN {delivery} END"
-    # The newest observation may belong to a revision outside the current mapping.
+    # Resolve both fields from one revision, even outside the current mapping.
+    lifecycle_join = ""
+    state = "r.pr_state" if "pr_state" in columns else "NULL"
     observation = "NULL"
-    if "pr_observed_ns" in columns:
-        observation = """(SELECT h.pr_observed_ns FROM pr_reviews h
+    if {"pr_state", "pr_observed_ns"} <= columns:
+        lifecycle_join = """JOIN pr_reviews life ON life.id=(
+            SELECT h.id FROM pr_reviews h
             WHERE h.github=r.github COLLATE NOCASE AND h.number=r.number
             ORDER BY (h.pr_state IS 'merged') DESC, h.pr_observed_ns DESC, h.id DESC LIMIT 1)"""
+        state, observation = "life.pr_state", "life.pr_observed_ns"
+    delivery = f"CASE WHEN {state} IS NULL THEN {delivery} END"
     revision = "coalesce(r.head_sha,r.expected_head)" if "expected_head" in columns else "r.head_sha"
     mapped = [[repo.id, repo.github, repo.base] for repo in repos.values()]
     heads = read_state(db, "review_heads", {}) if scope else {}
@@ -152,9 +155,10 @@ def _visible_reviews(db, repos, scope):
               FROM json_each(?)
             ), visible AS (
               SELECT r.id, r.github, r.number, r.status, coalesce(m.repository,r.github) AS mapped_repository,
+                     {state} AS pull_state, {observation} AS pull_observed_ns,
                      {delivery} AS delivery, {revision} AS revision,
                      json_extract(?, '$."' || lower(r.github) || '#' || r.number || '"[0]') AS observed
-              FROM pr_reviews r LEFT JOIN mapped m
+              FROM pr_reviews r {lifecycle_join} LEFT JOIN mapped m
               ON m.github=r.github COLLATE NOCASE AND (m.base='' OR
                   (m.repository=r.repository AND m.base=r.base))
               WHERE m.repository IS NOT NULL OR (r.status='interrupted' AND r.error=?)
@@ -170,7 +174,7 @@ def _visible_reviews(db, repos, scope):
                 OR id IN (SELECT id FROM ranked WHERE id=latest_id AND id!=newest_id
                           AND revision=observed ORDER BY newest_id DESC LIMIT 20)
             )
-            SELECT r.*, s.mapped_repository, s.latest_id, {observation} AS pull_observed_ns,
+            SELECT r.*, s.mapped_repository, s.latest_id, s.pull_state, s.pull_observed_ns,
                    (SELECT count(*) FROM visible WHERE delivery='failed') AS failures
             FROM selected s JOIN pr_reviews r ON s.id=r.id ORDER BY s.id DESC""",
         (json.dumps(mapped), json.dumps(heads), MANUAL_WITHDRAWN if not scope else None),

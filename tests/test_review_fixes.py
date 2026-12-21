@@ -566,6 +566,20 @@ def test_open_refresh_writes_one_row_across_revisions(flow):
     assert all(review["open_observed_at"] == 3 for review in reviews)
 
 
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED"])
+def test_snapshot_uses_terminal_observation_for_unreconciled_revision(flow, state):
+    flow.jobs.requests.record_state("owner/web", 10, state, 20)
+    flow.save_review("web")
+    with flow.store.db as db:
+        db.execute("UPDATE pr_reviews SET comment_status='failed' WHERE pr_state IS NULL")
+    dashboard = snapshot(flow.config)
+    assert dashboard["review_failed_deliveries"] == 0
+    reviews = dashboard["pr_reviews"]
+    assert len(reviews) == 2
+    assert all(r["pr_state"] == state.lower() and r["open_observed_at"] is None for r in reviews)
+    assert not any(r["fix"]["available"] for r in reviews)
+
+
 def test_new_revision_inherits_merge_and_cannot_reopen(flow):
     requests = flow.jobs.requests
     requests.record_state("owner/web", 10, "MERGED", 20)

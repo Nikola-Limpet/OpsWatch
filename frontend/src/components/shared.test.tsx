@@ -183,6 +183,10 @@ it('keeps URL paths intact when translating bare commands', () => {
   const longPath = '('.repeat(10000) + '/fix' + '?'.repeat(10000) + 'x=1';
   expect(nextStepText(longPath)).toBe(longPath);
   expect(nextStepText('[/fix] [/fix/details]')).toBe('[a code repair] [/fix/details]');
+  expect(nextStepText('/fix OW-123,/diagnose OW-456;/incident OW-789.')).toBe(
+    'a code repair,an agent investigation;incident evidence.',
+  );
+  expect(nextStepText('/fix OW-123,/diagnose/details')).toBe('/fix OW-123,/diagnose/details');
   expect(nextStepText('/fix,/diagnose')).toBe('a code repair,an agent investigation');
   expect(nextStepText('/fix/details,/diagnose /fix,/incident?x=1')).toBe(
     '/fix/details,/diagnose /fix,/incident?x=1',

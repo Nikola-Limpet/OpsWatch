@@ -237,7 +237,8 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_equal_start_after_first_save_advances_recovery_once(db, reverse):
+@pytest.mark.parametrize("changed", [False, True])
+async def test_equal_start_after_first_save_advances_recovery_once(db, reverse, changed):
     target = db.config.targets[0]
     db.now += 30
     completed = []
@@ -245,6 +246,11 @@ async def test_equal_start_after_first_save_advances_recovery_once(db, reverse):
         started, clock = db.store.begin_query_poll("db")
         items, _ = await db.service.collector.collect(target, poll_started=started, clock=clock)
         completed.append((items, clock))
+        if changed and len(completed) == 1:
+            db.calls += 5
+            db.elapsed += 5000
+    accepted_clock = completed[0 if changed else 1][1]
+    assert db.store.get("pg_saved_clock:db") == accepted_clock
     if reverse:
         completed.reverse()
     for items, clock in completed:
@@ -454,20 +460,23 @@ async def test_overlapping_successful_polls_measure_remaining_slow_calls_once(db
     target = db.config.targets[0]
     previous, _, generation, _ = db.store.query_baseline("db")
     first = next(iter(previous.values()))
+    db.stats_since = first["stats_since"] = "2026-12-21T05:00:00Z"
     first["calls"] += 5
     first["time"] += 50
     db.calls += 10
     db.elapsed += 5050
     db.now += 30
+    started = db.now
+    db.now += 2
     save = db.store.save_query_baseline
 
     def finish_earlier_poll(*args, **kwargs):
         monkeypatch.setattr(db.store, "save_query_baseline", save)
-        assert save("db", previous, db.now - 1, db.now - 2, generation=generation)
+        assert save("db", previous, started + 1, started - 1, generation=generation)
         return save(*args, **kwargs)
 
     monkeypatch.setattr(db.store, "save_query_baseline", finish_earlier_poll)
-    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    items, _ = await db.service.collector.collect(target, poll_started=started)
     (sample,) = [item for item in items if item.kind == "query performance"]
     assert sample.healthy is False
     assert sample.evidence["interval_calls"] == 5

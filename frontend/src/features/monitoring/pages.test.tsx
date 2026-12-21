@@ -1546,6 +1546,7 @@ describe('Local code reviews', () => {
     expect(input).toHaveValue('29');
     expect(search).toHaveValue('orders');
     expect(screen.queryByText('PR 27 failed')).toBeNull();
+    expect(screen.queryByText('Review PR-0001 is queued.')).toBeNull();
   });
 
   it('keeps finding filters changed while a queue request is pending', async () => {

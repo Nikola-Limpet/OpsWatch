@@ -207,6 +207,10 @@ def test_historical_missing_next_step_has_dashboard_guidance():
     long_path = "(" * 10000 + "/fix" + "?" * 10000 + "x=1"
     assert next_step_text(long_path) == long_path
     assert next_step_text("[/fix] [/fix/details]") == "[a code repair] [/fix/details]"
+    assert next_step_text("/fix OW-123,/diagnose OW-456;/incident OW-789.") == (
+        "a code repair,an agent investigation;incident evidence."
+    )
+    assert next_step_text("/fix OW-123,/diagnose/details") == "/fix OW-123,/diagnose/details"
     assert next_step_text("/fix,/diagnose") == "a code repair,an agent investigation"
     assert (
         next_step_text("/fix/details,/diagnose /fix,/incident?x=1")

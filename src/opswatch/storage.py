@@ -357,8 +357,6 @@ class Store:
         name = f"pg_window:{target.id}"
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
-            if clock != self.get(f"pg_clock:{target.id}", 0):
-                return
             window = self.get(name, {})
             last = window.get("through", 0)
             # The collector may already have saved a newer sample before its window advances.
@@ -368,9 +366,11 @@ class Store:
             healthy = all(key in checks and checks[key].healthy is True for key in required)
             epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
             if not epoch:
-                self._interrupt_quiet(target.id, started)
+                if clock == self.get(f"pg_clock:{target.id}", 0):
+                    self._interrupt_quiet(target.id, started)
                 return
-            # A healthy connection alone does not prove the sample was accepted.
+            # The accepted sample owns this window, even if another registration
+            # at the same time could not establish a replacement baseline.
             if saved_start != started or clock != self.get(f"pg_saved_clock:{target.id}", 0):
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30

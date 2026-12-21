@@ -215,5 +215,49 @@ it('polls queued and running reviews while rechecking a previously closed PR', (
   const job = { ...review, pr_state: 'closed' as const };
   expect(reviewInProgress({ ...job, status: 'queued' })).toBe(true);
   expect(reviewInProgress({ ...job, status: 'reviewing' })).toBe(true);
-  expect(reviewInProgress({ ...job, status: 'blocked', comment_status: 'pending' })).toBe(false);
+  expect(
+    reviewInProgress({ ...job, status: 'blocked', comment_status: 'pending' }),
+  ).toBe(false);
+});
+
+it('restores attention and fix actions after a confirmed reopen despite an older closed repair', async () => {
+  mount(
+    { ...review, pr_state: null, open_observed_at: 2 },
+    {
+      repairs: [
+        {
+          id: 'RF-0001',
+          incident: 'OW-0001',
+          status: 'closed',
+          pr_url: review.pr_url,
+          updated: 1,
+        },
+      ],
+    },
+  );
+  await choose(
+    screen.getByLabelText('Filter agent reviews'),
+    'Needs attention',
+  );
+  expect(screen.queryByText('PR closed')).toBeNull();
+  expect(button()).toBeEnabled();
+});
+
+it('keeps a newer linked closure ahead of an older open observation', () => {
+  mount(
+    { ...review, open_observed_at: 1 },
+    {
+      repairs: [
+        {
+          id: 'RF-0001',
+          incident: 'OW-0001',
+          status: 'closed',
+          pr_url: review.pr_url,
+          updated: 2,
+        },
+      ],
+    },
+  );
+  expect(screen.getByText('PR closed')).toBeVisible();
+  expect(button()).toBeNull();
 });

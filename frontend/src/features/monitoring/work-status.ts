@@ -154,7 +154,10 @@ export function scanWork(data: Snapshot) {
       latest.set(job.repository, job);
   }
   return [...latest.values()].filter(
-    (job) => job.status !== 'complete' || job.by_severity?.critical || job.by_severity?.high,
+    (job) =>
+      job.status !== 'complete' ||
+      job.by_severity?.critical ||
+      job.by_severity?.high,
   );
 }
 
@@ -181,6 +184,14 @@ function withCoverage(job: PullRequestReview): PullRequestReview {
   };
 }
 
+function reviewSettlement(job: PullRequestReview, linked?: Repair): PullRequestReview['pr_state'] {
+  if (linked?.status === 'merged') return 'merged';
+  if (job.pr_state) return job.pr_state;
+  if (linked?.status !== 'closed') return null;
+  // A repair can still say closed after GitHub confirms a reopen.
+  return (job.open_observed_at ?? 0) > linked.updated ? null : 'closed';
+}
+
 export function reviewWork(data: Snapshot) {
   const reviews = (data.pr_reviews ?? []).map(withCoverage);
   const linkedRepairs = linkedPullRequests(data);
@@ -198,13 +209,8 @@ export function reviewWork(data: Snapshot) {
     const current = !!key && latest.get(key) === job;
     // A newer verdict supersedes findings. Delivery stays independent until
     // the review worker confirms the PR has closed or merged.
-    const settled =
-      job.pr_state ??
-      (linked?.status === 'merged' || linked?.status === 'closed'
-        ? linked.status
-        : null);
-    const open =
-      current && !settled && (!linked || linked.status === 'pr_open');
+    const settled = reviewSettlement(job, linked);
+    const open = current && !settled;
     const pending = !job.pr_state && job.comment_status === 'pending';
     const failed = !job.pr_state && job.comment_status === 'failed';
     const needsReview = [

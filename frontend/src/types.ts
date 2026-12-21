@@ -106,6 +106,7 @@ export interface ReviewFix {
 }
 export interface PullRequestReview {
   pr_state?: 'merged' | 'closed' | null;
+  open_observed_at?: number | null;
   nightly_threads?: NightlyThreads;
   id: string;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };

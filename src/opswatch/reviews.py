@@ -6,7 +6,9 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
+from contextlib import closing
 from itertools import batched
 
 import yaml
@@ -86,6 +88,11 @@ def _public(row):
             else row["repository"],
             "number": row["number"],
             "pr_state": row["pr_state"] if "pr_state" in row.keys() else None,
+            "open_observed_at": row["pr_observed_ns"] / 1_000_000_000
+            if "pr_observed_ns" in row.keys()
+            and row["pr_observed_ns"] is not None
+            and row["pr_state"] is None
+            else None,
             "comment_status": row["comment_status"] if "comment_status" in row.keys() else None,
             "comment_url": row["comment_url"] if "comment_url" in row.keys() else None,
             "pr_url": f"https://github.com/{row['github']}/pull/{row['number']}",
@@ -257,16 +264,28 @@ class PullRequests:
 
         return value or "open"
 
-    def _refresh_targets(self, open_keys):
+    async def _refresh_targets(self, open_keys):
         """Process inventory matches immediately and rotate the bounded direct lookup budget."""
         scope = self.store.get(ACCOUNT)
         repos = account_targets(scope).values() if scope else self.destinations()
         mapped = [[repo.id, repo.github, repo.base] for repo in repos]
-        cursor_repo, cursor_number = self._state_cursor or ("", 0)
+        database = self.store.directory / "opswatch.sqlite3"
+        return await asyncio.to_thread(
+            self._read_targets, database.as_uri() + "?mode=ro", mapped, open_keys, self._state_cursor
+        )
+
+    @staticmethod
+    def _read_targets(uri, mapped, open_keys, cursor):
+        with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
+            return PullRequests._select_targets(db, mapped, open_keys, cursor)
+
+    @staticmethod
+    def _select_targets(db, mapped, open_keys, cursor):
+        cursor_repo, cursor_number = cursor or ("", 0)
         # The dashboard truncates both history and failed deliveries. Select only
         # distinct PR keys here, without loading reports or holding a read cursor
         # across GitHub calls. Inventory matches do not consume lookup slots.
-        rows = self.db.execute(
+        rows = db.execute(
             """WITH mapped(repository,github,base) AS (
                    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
                    FROM json_each(?)
@@ -324,7 +343,7 @@ class PullRequests:
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
         failures = 0
-        matches, direct = self._refresh_targets(open_keys)
+        matches, direct = await self._refresh_targets(open_keys)
         await self._apply_inventory(matches, open_keys, since)
         for key, repository in direct:
             if self.store.get(AUTO_SINCE) != since:

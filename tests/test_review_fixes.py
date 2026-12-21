@@ -484,6 +484,7 @@ async def test_refresh_states_verifies_github_and_keeps_review_history(flow, mon
     assert all(r["pr_state"] == "closed" and not r["fix"]["available"] for r in reviews)
     assert all(r["status"] == "changes_requested" and r["reviews"] for r in reviews)
     await requests.refresh_states({("owner/web", 10): time.time_ns()}, 123)
+    assert snapshot(flow.config)["pr_reviews"][0]["open_observed_at"]
     assert snapshot(flow.config)["pr_reviews"][0]["fix"]["available"]
     flow.pull["state"] = "MERGED"
     await requests.refresh_states({}, 123)
@@ -709,7 +710,8 @@ async def test_inventory_cancellation_between_committed_batches(flow):
     with flow.store.db as db:
         db.execute("UPDATE pr_reviews SET pr_state='closed'")
     keys = {("owner/web", number): time.time_ns() for number in numbers}
-    task = asyncio.create_task(requests.refresh_states(keys, 123))
+    matches, _ = await requests._refresh_targets(keys)
+    task = asyncio.create_task(requests._apply_inventory(matches, keys, 123))
     await asyncio.sleep(0)
     assert not db.in_transaction
     task.cancel()
@@ -717,3 +719,35 @@ async def test_inventory_cancellation_between_committed_batches(flow):
         await task
     states = [row[0] for row in db.execute("SELECT pr_state FROM pr_reviews ORDER BY number")]
     assert states == [None] * STATE_BATCH_SIZE + ["closed"] * (2 * STATE_BATCH_SIZE)
+
+
+async def test_history_selection_allows_heartbeat_and_limits_lookups(flow, monkeypatch):
+    import threading
+
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    with flow.store.db as db:
+        db.executemany(
+            "INSERT INTO pr_reviews(repository,github,base,number,status,pr_state,created,updated) "
+            "VALUES('web','owner/web','main',?,'blocked','closed',1,1)",
+            [(number,) for number in range(11, 1011)],
+        )
+    loop = asyncio.get_running_loop()
+    heartbeat = threading.Event()
+    select = requests._select_targets
+    calls = []
+
+    def check_heartbeat(reader, *args):
+        assert reader is not db
+        loop.call_soon_threadsafe(heartbeat.set)
+        assert heartbeat.wait(timeout=3)
+        return select(reader, *args)
+
+    async def view(args, **kwargs):
+        calls.append(args[3])
+        return json.dumps({"url": f"https://github.com/owner/web/pull/{args[3]}", "state": "CLOSED"})
+
+    monkeypatch.setattr(PullRequests, "_select_targets", staticmethod(check_heartbeat))
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await requests.refresh_states({}, 123)
+    assert len(calls) == 4

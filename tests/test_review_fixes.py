@@ -666,3 +666,33 @@ async def test_later_inventory_can_reopen_after_closure_during_first_repo(flow, 
     monkeypatch.setattr(auto_reviews, "open_pulls", discover)
     await requests.refresh_states(await auto_reviews.scan(requests), 123)
     assert snapshot(flow.config)["pr_reviews"][0]["fix"]["available"]
+
+
+@pytest.mark.parametrize("account", [False, True])
+async def test_refresh_rotates_past_dashboard_delivery_limit(flow, monkeypatch, account):
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    if account:
+        flow.store.set(ACCOUNT, {"account": "owner", "post_comments": True, "repositories": ["owner/web"]})
+    for number in range(11, 70):
+        flow.save_review("web", number)
+    with flow.store.db as db:
+        db.execute("UPDATE pr_reviews SET comment_status='failed'")
+    before = snapshot(flow.config)
+    assert before["review_failed_deliveries"] == 60
+    assert {r["number"] for r in before["pr_reviews"]} == set(range(50, 70))
+    checked = []
+
+    async def view(args, **kwargs):
+        number = int(args[3])
+        checked.append(number)
+        state = "MERGED" if number == 49 else "OPEN"
+        return json.dumps({"url": f"https://github.com/owner/web/pull/{number}", "state": state})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    for _ in range(10):
+        previous = len(checked)
+        await requests.refresh_states({("owner/web", n): time.time_ns() for n in range(50, 70)}, 123)
+        assert len(checked) - previous == 4
+    assert sorted(checked) == list(range(10, 50))
+    assert snapshot(flow.config)["review_failed_deliveries"] == 59

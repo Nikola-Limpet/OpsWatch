@@ -254,29 +254,43 @@ class PullRequests:
 
     def _refresh_targets(self, open_keys):
         """Process inventory matches immediately and rotate the bounded direct lookup budget."""
-        candidates = {}
-        for item in review_snapshot(self.config, self.db)["pr_reviews"]:
-            github = "/".join(item["pr_url"].split("/")[3:5])
-            key = (github.casefold(), item["number"])
-            if item["pr_state"] != "merged":
-                candidates.setdefault(key, item)
-        direct = {}
-        for key, item in candidates.items():
+        scope = self.store.get(ACCOUNT)
+        repos = account_targets(scope).values() if scope else self.destinations()
+        mapped = [[repo.id, repo.github, repo.base] for repo in repos]
+        cursor_repo, cursor_number = self._state_cursor or ("", 0)
+        # The dashboard truncates both history and failed deliveries. Select only
+        # distinct PR keys here, without loading reports or holding a read cursor
+        # across GitHub calls. Inventory matches do not consume lookup slots.
+        rows = self.db.execute(
+            """WITH mapped(repository,github,base) AS (
+                   SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+                   FROM json_each(?)
+               ), targets AS (
+                   SELECT lower(m.github) AS github, r.number, min(m.repository) AS repository
+                   FROM mapped m JOIN pr_reviews r ON r.github=m.github COLLATE NOCASE
+                   WHERE (m.base='' OR (m.repository=r.repository AND m.base=r.base))
+                     AND r.pr_state IS NOT 'merged'
+                   GROUP BY lower(m.github), r.number
+               )
+               SELECT github, number, repository FROM targets
+               ORDER BY (github, number) <= (?, ?), github, number""",
+            (json.dumps(mapped), cursor_repo, cursor_number),
+        )
+        matches, direct = [], []
+        for github, number, repository in rows:
+            key = (github, number)
             if key in open_keys:
-                yield key, item
-            else:
-                # A closed PR can reopen and merge between two open inventories.
-                direct[key] = item
-        cursor = self._state_cursor
-        for key in sorted(direct, key=lambda k: (cursor is not None and k <= cursor, k))[
-            :STATE_LOOKUPS_PER_SCAN
-        ]:
+                matches.append((key, repository))
+            elif len(direct) < STATE_LOOKUPS_PER_SCAN:
+                direct.append((key, repository))
+        yield from matches
+        for key, repository in direct:
             self._state_cursor = key
-            yield key, direct[key]
+            yield key, repository
 
-    async def _refresh_one(self, item, key, open_keys, since, env):
+    async def _refresh_one(self, repository, key, open_keys, since, env):
         github, number = key
-        repo, _ = self.destination(item["repository"])
+        repo, _ = self.destination(repository)
         if repo.github.casefold() != github:
             raise ValueError("Repository mapping changed")
         if key in open_keys:
@@ -289,7 +303,8 @@ class PullRequests:
             timeout=10,
         )
         info = json.loads(raw)
-        if not isinstance(info, dict) or str(info.get("url")).casefold() != item["pr_url"].casefold():
+        expected = f"https://github.com/{github}/pull/{number}"
+        if not isinstance(info, dict) or str(info.get("url")).casefold() != expected:
             raise ValueError("Unexpected PR identity")
         if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
             raise ValueError("Unexpected PR state")
@@ -299,11 +314,11 @@ class PullRequests:
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
         failures = 0
-        for key, item in self._refresh_targets(open_keys):
+        for key, repository in self._refresh_targets(open_keys):
             if self.store.get(AUTO_SINCE) != since:
                 break
             try:
-                await self._refresh_one(item, key, open_keys, since, env)
+                await self._refresh_one(repository, key, open_keys, since, env)
             except (ValueError, OSError, RuntimeError):
                 failures += 1
         if failures:

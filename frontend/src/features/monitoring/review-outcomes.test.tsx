@@ -22,6 +22,7 @@ function dashboard(
     updated: 19,
     local_metrics: local
       ? {
+          model: 'gpt-6.1-sol',
           calls: 2,
           usage_calls: 1,
           input_tokens: 500,
@@ -102,6 +103,7 @@ it('separates time in the queue from runtime and labels partial usage', async ()
   expect(
     screen.getByText('Token usage reported for 1 of 2 calls'),
   ).toBeVisible();
+  expect(screen.getByText('Requested model · gpt-6.1-sol')).toBeVisible();
   expect(
     screen.getByText('500 input tokens (30 cached) · 52 output tokens'),
   ).toBeVisible();
@@ -268,6 +270,15 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
         ...period,
         reviews: {
           ...period.reviews,
+          stopped_by_reason: { timeout: 1, superseded: 1 },
+          by_model: {
+            'gpt-6.1-sol': {
+              calls: 3, jobs: 1, usage_calls: 3, input_tokens: 450, output_tokens: 30,
+            },
+            unattributed: {
+              calls: 2, jobs: 1, usage_calls: 0, input_tokens: 0, output_tokens: 0,
+            },
+          },
           measured: 2,
           timed: 2,
           timed_queue: 2,
@@ -304,6 +315,12 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
     screen.getByRole('button', { name: 'Compare local outcomes' }),
   );
   const table = within(await screen.findByRole('table'));
+  expect(table.getByText('Timed out · 1')).toBeVisible();
+  expect(table.getByText('Revision changed · 1')).toBeVisible();
+  expect(table.getByText('gpt-6.1-sol')).toBeVisible();
+  expect(table.getByText('480 reported tokens')).toBeVisible();
+  expect(table.getByText('Unattributed')).toBeVisible();
+  expect(table.queryByText('0 reported tokens')).toBeNull();
   expect(
     table.getByRole('row', { name: 'Queue wait · median 30.0 s Unmeasured' }),
   ).toBeVisible();

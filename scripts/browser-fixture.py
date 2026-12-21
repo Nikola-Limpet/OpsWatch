@@ -157,7 +157,9 @@ def populated_fixture(directory):
         store.set("scan_advisories", {"status": "missing", "updated_at": None})
         links = {str(n): f"{UUID(int=1)}/{UUID(int=n + 1)}" for n in range(1, 4)}
         store.set("nightly_threads:PR-0001", {"bugs": links["3"], "bugs_calls": links})
-        metrics = ReviewMetrics(calls=6, batches=3, prompt_bytes=320000)
+        metrics = ReviewMetrics(
+            calls=6, nightly_calls=6, batches=3, prompt_bytes=320000, model="gpt-6.3-astra"
+        )
         reports = [
             {
                 "round": 1,

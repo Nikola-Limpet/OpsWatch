@@ -839,6 +839,8 @@ class PullRequests:
             raise
         except (ValueError, OSError, RuntimeError) as exc:
             status, error = self._failure(job, started, exc)
+            if isinstance(exc, TimeoutError):
+                metrics.note_stop("timeout")
         except (LookupError, TypeError, AttributeError, OverflowError, ExceptionGroup):
             # A malformed response from one reviewer must not cancel a concurrent scan
             # or trigger another paid run. Diagnostics may include private source.
@@ -854,7 +856,7 @@ class PullRequests:
                     time.time(),
                     json.dumps(reviews),
                     error,
-                    metrics.record(status, job["created"], began, job["updated"]),
+                    metrics.record(status, job["created"], began, job["updated"], error=error),
                     _delivery(job, status),
                     identity,
                 ),

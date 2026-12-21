@@ -1,4 +1,4 @@
-"""Local PR review measurements. Never include prompts, responses or identifiers."""
+"""Local PR review measurements. Never include prompts, responses or private identifiers."""
 
 import json
 import time
@@ -8,6 +8,72 @@ _FIELDS = ("elapsed_ms", "batches", "calls", "citation_retries", "citation_succe
 _USAGE = ("input_tokens", "cached_input_tokens", "output_tokens")
 _MAX_MS = 365 * 86400000
 _MAX_COUNT = 2**31 - 1
+# Workers can use private model aliases. Only known public names may be
+# persisted or returned, even when reading previously saved measurements.
+_MODELS = frozenset(
+    {
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+    }
+)
+
+STOP_REASONS = {
+    "superseded": "Revision changed",
+    "interrupted": "Interrupted",
+    "auth": "Sign-in required",
+    "policy": "Policy restriction",
+    "ineligible": "PR ineligible",
+    "incomplete_diff": "Incomplete diff",
+    "over_budget": "Batch limit",
+    "filtered": "No reviewable changes",
+    "timeout": "Timed out",
+    "rejected": "Provider rejected input",
+    "invalid_response": "Invalid reviewer report",
+    "report_blocked": "Review inconclusive",
+    "other": "Other or unknown",
+}
+# Exact worker diagnostics only. Older rows may have no metrics. Never
+# search a model response, a diff or a provider message for a reason.
+STOP_ERRORS = {
+    "A new push superseded this revision.": "superseded",
+    "PR changed while fetching the diff. Request a new review.": "superseded",
+    "PR changed between review batches. Request a new review.": "superseded",
+    "PR changed during review. Request a new review.": "superseded",
+    "The PR revision moved during fetch. Request a new review.": "superseded",
+    "Review base changed.": "superseded",
+    "Expected an open PR targeting the configured base branch": "ineligible",
+    "The diff does not cover all reported files and changes. Review manually.": "incomplete_diff",
+    "Could not verify the PR merge base. Review manually.": "incomplete_diff",
+    "Could not verify the signed-in GitHub account for Nightly.": "auth",
+    "No usable Codex login. Run codex login as the worker user or set CODEX_API_KEY.": "auth",
+    "Check CODEX_API_KEY. It must contain no whitespace.": "auth",
+    "Codex access check timed out. Check the worker's CLI and login.": "timeout",
+    "Every PR commit must have a verified personal signature from the signed-in GitHub account.": "policy",
+    "Signature policy changed. Request a new review.": "policy",
+    "Nightly reviews require a verified same-repository PR. Forks are unsupported.": "policy",
+    "Nightly requires the signed-in account to author the PR and every commit. "
+    "Use the read-only Codex reviewer for other contributors.": "policy",
+}
+
+
+def _allowed(value, choices):
+    return isinstance(value, str) and value in choices
+
+
+def _labels(values):
+    labels = {}
+    if values["calls"] and _allowed(values.get("model"), _MODELS):
+        labels["model"] = values["model"]
+    if _allowed(values.get("stop_reason"), STOP_REASONS):
+        labels["stop_reason"] = values["stop_reason"]
+    return labels
 
 
 def _counts(values, fields):
@@ -71,6 +137,16 @@ class ReviewMetrics:
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
+    model: str | None = None
+    stop_reason: str | None = None
+
+    def note_stop(self, reason):
+        # Two reviewers can fail in either order. Prefer the same specific
+        # reason in both cases and attribute each stopped request only once.
+        for key in STOP_REASONS:
+            if key in (reason, self.stop_reason):
+                self.stop_reason = key
+                return
 
     def count_call(self, prompt, *, nightly=False):
         self.calls += 1
@@ -83,11 +159,21 @@ class ReviewMetrics:
             for field, value in receipt.items():
                 setattr(self, field, getattr(self, field) + value)
 
-    def record(self, status, created, began, claimed):
+    def record(self, status, created, began, claimed, *, error=None):
         if status == "queued":
             return None
         self.elapsed_ms = round((time.monotonic() - began) * 1000)
         values = asdict(self)
+        values.pop("model")
+        values.pop("stop_reason")
+        values.update(_labels(vars(self)))
+        if status == "interrupted":
+            values["stop_reason"] = "interrupted"
+        elif status == "blocked":
+            fallback = "over_budget" if self.over_budget else values.get("stop_reason", "other")
+            values["stop_reason"] = STOP_ERRORS.get(error, fallback)
+        else:
+            values.pop("stop_reason", None)
         if not self.usage_calls:
             for k in ("usage_calls", *_USAGE):
                 del values[k]
@@ -100,18 +186,8 @@ class ReviewMetrics:
         return json.dumps(values)
 
 
-def parse_metrics(raw):
-    if not isinstance(raw, str) or len(raw) > 2048:
-        return None
-    try:
-        values = json.loads(raw, object_pairs_hook=_unique_fields)
-    except (ValueError, RecursionError):
-        return None
-    if not _counts(values, _FIELDS):
-        return None
-    if not values["citation_successes"] <= values["citation_retries"] <= 1 or values["over_budget"] > 1:
-        return None
-    numbers = {key: values[key] for key in _FIELDS}
+def _optional_numbers(values):
+    numbers = {}
     if type(values.get("nightly_calls")) is int and 0 <= values["nightly_calls"] <= values["calls"]:
         numbers["nightly_calls"] = values["nightly_calls"]
     if (
@@ -126,18 +202,36 @@ def parse_metrics(raw):
     return numbers
 
 
+def parse_metrics(raw):
+    if not isinstance(raw, str) or len(raw) > 2048:
+        return None
+    try:
+        values = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    if not _counts(values, _FIELDS):
+        return None
+    if not values["citation_successes"] <= values["citation_retries"] <= 1 or values["over_budget"] > 1:
+        return None
+    numbers = {key: values[key] for key in _FIELDS}
+    return numbers | _optional_numbers(values) | _labels(values)
+
+
 def attach_metrics(db, jobs):
-    """Attach validated numbers only on the private dashboard."""
+    """Attach validated numbers and fixed labels only on the private dashboard."""
     if not jobs or "metrics" not in {row[1] for row in db.execute("PRAGMA table_info(pr_reviews)")}:
         return
     by_id = {int(job["id"][3:]): job for job in jobs}
-    for identity, raw in db.execute(
-        "SELECT id,substr(metrics,1,2049) FROM pr_reviews WHERE id IN (SELECT value FROM json_each(?)) "
+    for identity, raw, status in db.execute(
+        "SELECT id,substr(metrics,1,2049),status FROM pr_reviews "
+        "WHERE id IN (SELECT value FROM json_each(?)) "
         "AND status NOT IN ('queued','reviewing')",
         (json.dumps(list(by_id)),),
     ):
-        if numbers := parse_metrics(raw):
-            by_id[identity]["local_metrics"] = numbers
+        if values := parse_metrics(raw):
+            if status not in ("blocked", "interrupted"):
+                values.pop("stop_reason", None)
+            by_id[identity]["local_metrics"] = values
 
 
 def recent_totals(db):

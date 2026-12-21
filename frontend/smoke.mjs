@@ -108,6 +108,7 @@ async function checkReview(page, offline, inspect) {
     await page.getByRole('row', { name: 'Confirmed findings 1 of 1 Unrated' }).waitFor();
     await page.getByRole('row', { name: 'Precision on rated findings 100.0% · 1 rated Unmeasured' }).waitFor();
     await page.getByRole('row', { name: 'Queue wait · median 10.0 s Unmeasured' }).waitFor();
+    await page.getByRole('row', { name: /Calls by requested model.*gpt-6\.3-astra.*6 calls · 0 reporting/ }).waitFor();
     await inspect('review outcomes');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   }

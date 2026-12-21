@@ -309,6 +309,15 @@ for each measured request.
   at the revision-checked verdict, before GitHub delivery. Request to GitHub
   receipt measures the time from queueing to recording a confirmed post, including
   retries. It also works with older outbox records that have consistent timestamps.
+- **Why reviews stopped** counts each blocked or interrupted request once.
+  `reviews.stopped_by_reason` uses fixed categories such as `timeout`, `rejected`,
+  `superseded` and `over_budget`. Older rows can identify some worker messages.
+  A started review that was blocked without an error is inconclusive. The
+  comparison never reads the reviewer replies to guess a reason.
+- **Calls by requested model** groups measured calls and their reported tokens
+  in `reviews.by_model`. Private aliases and older calls with no recorded model
+  share the unattributed group. A request stopped before the first call adds
+  no model usage.
 - Token counts come from [Codex CLI completion events](https://developers.openai.com/codex/noninteractive).
   Cached input is part of total input. Missing or ambiguous receipts, including
   Nightly calls, stay unmeasured. Check the number of reporting calls before

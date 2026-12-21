@@ -227,8 +227,10 @@ async def _run_review(role, prompt, batch, config, model, env, runner, metrics, 
                 report_data = response.model_validate_json(report.read_bytes())
             return _validated_record(role, report_data, batch, expected)
     except ValidationError as exc:
+        metrics.note_stop("invalid_response")
         return _blocked(role, _invalid_response(exc), execution_failed=True)
     except ReviewRejected:
+        metrics.note_stop("rejected")
         return {
             "verdict": "blocked",
             "summary": (
@@ -239,15 +241,21 @@ async def _run_review(role, prompt, batch, config, model, env, runner, metrics, 
             "execution_failed": True,
         }
     except (ValueError, OSError, RuntimeError) as exc:
-        # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
-        if isinstance(runner, NightlyReviews):
-            reason = "timed out" if isinstance(exc, TimeoutError) else "could not complete the Nightly review"
-            return _blocked(role, f"{reason}. {DESKTOP_WARNING.rstrip('.')}", execution_failed=True)
-        if isinstance(exc, TimeoutError):
-            return _blocked(role, "timed out", execution_failed=True)
-        if isinstance(exc, ValueError):
-            return _blocked(role, "returned an invalid structured report", execution_failed=True)
-        return _blocked(role, "could not run. Check the Codex CLI and sign-in", execution_failed=True)
+        return _execution_error(role, runner, exc, metrics)
+
+
+def _execution_error(role, runner, exc, metrics):
+    # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
+    timed_out = isinstance(exc, TimeoutError)
+    metrics.note_stop("timeout" if timed_out else "other")
+    if isinstance(runner, NightlyReviews):
+        reason = "timed out" if timed_out else "could not complete the Nightly review"
+        return _blocked(role, f"{reason}. {DESKTOP_WARNING.rstrip('.')}", execution_failed=True)
+    if timed_out:
+        return _blocked(role, "timed out", execution_failed=True)
+    if isinstance(exc, ValueError):
+        return _blocked(role, "returned an invalid structured report", execution_failed=True)
+    return _blocked(role, "could not run. Check the Codex CLI and sign-in", execution_failed=True)
 
 
 def _blocked(role, reason, *, execution_failed=False):
@@ -402,6 +410,7 @@ async def _prepare_batches(config, patch, allow_partial, on_progress, metrics):
     try:
         prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
     except NoVisibleChanges as exc:
+        metrics.note_stop("filtered")
         if on_progress:
             await on_progress(exc.progress)
         if exc.progress.get("binary_files") == exc.progress["files"]:
@@ -458,6 +467,7 @@ async def review_patch(
         await retry_write(before_start)
 
     def submit(role, prompt, batch, *, expected=None):
+        metrics.model = model
         metrics.count_call(prompt, nightly=isinstance(runner, NightlyReviews))
         return _run_review(role, prompt, batch, config, model, env, runner, metrics, expected=expected)
 
@@ -474,6 +484,7 @@ async def review_patch(
                 metrics,
             )
     except TimeoutError:
+        metrics.note_stop("timeout")
         advice = DESKTOP_WARNING if isinstance(runner, NightlyReviews) else "Split the PR and try again."
         raise ValueError(f"Review exceeded the {timeout}-second time limit. {advice}") from None
 
@@ -523,21 +534,21 @@ def _correction_prompt(expected, batch, role, prepared, context, previous):
     )
 
 
+def _can_correct(invalid, by_role):
+    return len(invalid) == 1 and all(
+        role in invalid or reports[-1]["verdict"] != "blocked" for role, reports in by_role.items()
+    )
+
+
 async def _review_batches(prepared, context, by_role, submit, on_progress, retry, metrics):
     completed = corrections = 0
+    failed = False
     if on_progress:
         await on_progress(prepared.progress(completed))
     for index, batch in enumerate(prepared.batches):
         metrics.batches += 1
         invalid, failed = await _review_batch(prepared, context, by_role, submit, batch)
-        if (
-            retry
-            and not corrections
-            and len(invalid) == 1
-            and all(
-                role in invalid or reports[-1]["verdict"] != "blocked" for role, reports in by_role.items()
-            )
-        ):
+        if retry and not corrections and _can_correct(invalid, by_role):
             role, expected = next(iter(invalid.items()))
             corrections = 1
             if on_progress:
@@ -561,4 +572,6 @@ async def _review_batches(prepared, context, by_role, submit, on_progress, retry
                 prepared.progress(completed, corrections),
                 check_revision=index + 1 < len(prepared.batches),
             )
+    if completed < len(prepared.batches) and metrics.stop_reason is None:
+        metrics.note_stop("invalid_response" if failed else "report_blocked")
     return completed, corrections

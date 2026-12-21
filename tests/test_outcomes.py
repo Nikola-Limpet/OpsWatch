@@ -72,6 +72,50 @@ def metrics(elapsed_ms, **changes):
     return json.dumps({**data, **changes})
 
 
+def test_outcomes_count_each_stop_once_without_returning_diagnostics(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    reason = "PR changed during review. Request a new review."
+    public_model = "gpt-6.3-astra"
+    private = "private-provider-response"
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT, created REAL, "
+            "started REAL, error TEXT, metrics TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,started,error,metrics) VALUES (?,?,?,?,?)",
+            [
+                ("blocked", NOW, NOW, None, metrics(1, model=public_model, stop_reason="rejected")),
+                ("blocked", NOW, NOW, None, metrics(9, model=public_model, stop_reason="timeout")),
+                ("blocked", NOW, NOW, None, None),
+                ("blocked", NOW, None, reason, "bad"),
+                ("blocked", NOW, NOW, reason + private, metrics(5, model=private, stop_reason=private)),
+                ("interrupted", NOW, None, private, None),
+                ("passed", NOW, NOW, None, metrics(2, model=public_model, stop_reason="rejected")),
+                ("reviewing", NOW, NOW, None, metrics(2, model=public_model)),
+                ("blocked", NOW - 8 * DAY, None, private, None),
+            ],
+        )
+    report = outcomes(config)
+    current = report["current"]["reviews"]
+    stopped = current["stopped_by_reason"]
+    assert stopped == dict(rejected=1, timeout=1, report_blocked=1, superseded=1, other=1, interrupted=1)
+    assert sum(stopped.values()) == current["stopped"] == 6
+    assert report["previous"]["reviews"]["stopped_by_reason"] == {"other": 1}
+    by_model = current["by_model"]
+    assert set(by_model) == {public_model, "unattributed"}
+    assert by_model[public_model]["calls"] == 6
+    assert by_model[public_model]["jobs"] == 3
+    assert by_model["unattributed"]["calls"] == 2
+    assert sum(group["calls"] for group in by_model.values()) == current["calls"]
+    text = outcomes_text(report)
+    assert "Provider rejected input 1" in text
+    assert f"{public_model}   6 calls across 3 jobs" in text
+    for value in (private, reason):
+        assert value not in text
+        assert value not in json.dumps(report)
+
+
 def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(config, tmp_path, monkeypatch):
     monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
     with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
@@ -137,6 +181,18 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "with_findings": 1,
         "limited": 2,
         "stopped": 2,
+        "stopped_by_reason": {"over_budget": 1, "interrupted": 1},
+        "by_model": {
+            "unattributed": {
+                "jobs": 2,
+                "calls": 5,
+                "nightly_calls": 0,
+                "usage_calls": 1,
+                "input_tokens": 180,
+                "cached_input_tokens": 50,
+                "output_tokens": 22,
+            }
+        },
         "failed_delivery": 1,
         "measured": 3,
         "calls": 5,

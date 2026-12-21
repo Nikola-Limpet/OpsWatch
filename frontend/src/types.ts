@@ -185,6 +185,8 @@ export interface ReviewFix extends NightlyJob {
 }
 export interface PullRequestReview extends NightlyJob {
   local_metrics?: {
+    model?: string;
+    stop_reason?: string;
     queue_wait_ms?: number;
     elapsed_ms: number;
     to_findings_ms?: number;

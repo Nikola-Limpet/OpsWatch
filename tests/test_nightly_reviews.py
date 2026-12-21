@@ -7,6 +7,7 @@ import pytest
 
 from opswatch import nightly_reviews
 from opswatch.config import Config
+from opswatch.review_metrics import ReviewMetrics
 from opswatch.reviewers import review_patch, review_status
 
 PATCH = """diff --git a/cart.py b/cart.py
@@ -217,8 +218,13 @@ async def test_rejected_prompt_blocks_without_leaking_diagnostics(monkeypatch, d
 
     monkeypatch.setattr(nightly_reviews, "run", desktop)
     runner = nightly_reviews.NightlyReviews("review-project", "owner/cart PR #4")
-    results = await review_patch(Config(), "model", PATCH, {}, runner=runner, allow_partial=True)
+    metrics = ReviewMetrics()
+    results = await review_patch(
+        Config(), "model", PATCH, {}, runner=runner, allow_partial=True, metrics=metrics
+    )
     assert review_status(results) == "blocked"
+    assert metrics.stop_reason == "rejected"
+    assert metrics.nightly_calls == 2
     assert "provider rejected" in str(results)
     assert "private evidence" not in str(results)
 

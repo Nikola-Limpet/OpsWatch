@@ -10,6 +10,35 @@ USAGE = {"input_tokens": 15, "cached_input_tokens": 5, "output_tokens": 7}
 RECEIPT = json.dumps({"type": "turn.completed", "usage": USAGE})
 
 
+@pytest.mark.parametrize("invalid", ["private-account", "gpt-6.1-sol\n", 42, [], {"id": "sensitive"}])
+def test_model_and_stop_reason_allowlists_apply_on_write_and_read(invalid):
+    data = ReviewMetrics(calls=1, model=invalid, stop_reason=invalid)
+    saved = data.record("blocked", 0, review_metrics.time.monotonic(), 1)
+    parsed = json.loads(saved)
+    assert "model" not in parsed
+    assert parsed["stop_reason"] == "other"
+    assert "private" not in saved
+    untrusted = parse_metrics(json.dumps({**parsed, "stop_reason": invalid, "model": invalid}))
+    assert "stop_reason" not in untrusted
+    assert "model" not in untrusted
+    assert untrusted["calls"] == 1
+
+
+@pytest.mark.parametrize("ordered", [("rejected", "timeout"), ("timeout", "rejected")])
+def test_one_stop_per_review_is_independent_of_reviewer_completion_order(ordered):
+    data = ReviewMetrics(calls=2, model="gpt-6.3-astra")
+    start = review_metrics.time.monotonic()
+    for reason in ordered:
+        data.note_stop(reason)
+    result = parse_metrics(data.record("blocked", 0, start, 1))
+    assert result["stop_reason"] == "timeout"
+    assert result["model"] == "gpt-6.3-astra"
+    assert parse_metrics(data.record("interrupted", 0, start, 1))["stop_reason"] == "interrupted"
+    assert "stop_reason" not in parse_metrics(data.record("passed", 0, start, 1))
+    data.calls = 0
+    assert "model" not in parse_metrics(data.record("blocked", 0, start, 1))
+
+
 @pytest.mark.parametrize(
     "events",
     [

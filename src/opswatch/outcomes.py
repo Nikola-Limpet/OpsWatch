@@ -10,10 +10,11 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 
-from .review_metrics import duration_ms, parse_metrics
+from .review_metrics import STOP_ERRORS, STOP_REASONS, duration_ms, parse_metrics
 
 _FINISHED = {"passed", "partial", "changes_requested"}
 _LIMIT = 10000
+_CALL_COUNTS = ("nightly_calls", "usage_calls", "input_tokens", "cached_input_tokens", "output_tokens")
 
 
 def _columns(db, table):
@@ -40,6 +41,20 @@ def _percentiles(measurements):
     return median(measurements), measurements[ceil(len(measurements) * 0.95) - 1]
 
 
+def _legacy_stop(columns):
+    """Map old worker diagnostics inside SQLite. No stored error leaves the query."""
+    if "error" not in columns:
+        return "NULL", ()
+    cases = "WHEN ? THEN ? " * len(STOP_ERRORS)
+    inconclusive = ""
+    if "started" in columns:
+        inconclusive = "WHEN started IS NOT NULL AND error IS NULL THEN 'report_blocked' "
+    return (
+        f"CASE WHEN status!='blocked' THEN NULL {inconclusive}ELSE CASE error {cases}END END",
+        tuple(item for pair in STOP_ERRORS.items() for item in pair),
+    )
+
+
 def _review_rows(db, start, end):
     columns = _columns(db, "pr_reviews")
     if not {"id", "status", "created"} <= columns:
@@ -58,10 +73,11 @@ def _review_rows(db, start, end):
             "json_extract(review_progress,'$.omitted_files')>0 OR "
             "json_extract(review_progress,'$.masked_lines')>0 END"
         )
+    reason, params = _legacy_stop(columns)
     return db.execute(
-        f"SELECT status,{metrics},{delivery},{limited},created,{receipt} FROM pr_reviews "
+        f"SELECT status,{metrics},{delivery},{limited},created,{receipt},{reason} FROM pr_reviews "
         "WHERE created>? AND created<=? ORDER BY id DESC LIMIT ?",
-        (start, end, _LIMIT + 1),
+        (*params, start, end, _LIMIT + 1),
     )
 
 
@@ -79,11 +95,28 @@ def _accumulate_metrics(counts, values):
         counts["routed_calls"] += values["calls"]
     for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
         counts[key] += values[key]
-    for key in ("nightly_calls", "usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
+    for key in _CALL_COUNTS:
         counts[key] += values.get(key, 0)
     if "prompt_bytes" in values:
         counts["prompt_bytes"] += values["prompt_bytes"]
         counts["sized"] += 1
+
+
+def _per_model(models, values):
+    if not values["calls"]:
+        return
+    counts = models[values.get("model", "unattributed")]
+    counts["jobs"] += 1
+    for key in ("calls", *_CALL_COUNTS):
+        counts[key] += values.get(key, 0)
+
+
+def _stop_reason(status, values, legacy):
+    if status == "interrupted":
+        return "interrupted"
+    if values.get("over_budget"):
+        return "over_budget"
+    return values.get("stop_reason") or legacy or "other"
 
 
 def _sample_metrics(samples, status, values):
@@ -100,26 +133,34 @@ def _sample_metrics(samples, status, values):
 
 def _reviews(db, start, end):
     counts = Counter()
+    stopped = Counter()
+    models = defaultdict(Counter)
     samples = defaultdict(list)
     now = time.time()
     truncated = False
-    for status, raw, delivery, limited, created, started, updated, attempts in _review_rows(db, start, end):
+    for row in _review_rows(db, start, end):
         if counts["total"] >= _LIMIT:
             truncated = True
             break
+        status, raw, delivery, limited, created, started, updated, attempts, legacy = row
         counts["total"] += 1
         counts["finished"] += status in _FINISHED
         counts["with_findings"] += status == "changes_requested"
         counts["limited"] += status in _FINISHED and (status == "partial" or bool(limited))
-        counts["stopped"] += status in ("blocked", "interrupted")
         counts["failed_delivery"] += delivery == "failed"
         if status in _FINISHED and delivery == "posted":
             receipt = _receipt_ms(created, started, updated, attempts, now)
             if receipt is not None:
                 samples["to_receipt"].append(receipt)
-        if status in ("queued", "reviewing") or not (values := parse_metrics(raw)):
+        if status in ("queued", "reviewing"):
+            continue
+        values = parse_metrics(raw)
+        if status in ("blocked", "interrupted"):
+            stopped[_stop_reason(status, values or {}, legacy)] += 1
+        if not values:
             continue
         _accumulate_metrics(counts, values)
+        _per_model(models, values)
         _sample_metrics(samples, status, values)
     mid, p95 = _percentiles(samples["elapsed"])
     queue_mid, queue_p95 = _percentiles(samples["queue"])
@@ -134,7 +175,6 @@ def _reviews(db, start, end):
                 "finished",
                 "with_findings",
                 "limited",
-                "stopped",
                 "failed_delivery",
                 "measured",
                 "calls",
@@ -152,6 +192,9 @@ def _reviews(db, start, end):
                 "sized",
             )
         },
+        "stopped": stopped.total(),
+        "stopped_by_reason": dict(stopped),
+        "by_model": {key: dict(models[key]) for key in sorted(models)},
         "timed": len(samples["elapsed"]),
         "timed_queue": len(samples["queue"]),
         "median_queue_wait_ms": queue_mid,
@@ -275,6 +318,19 @@ def _usage_text(reviews):
     )
 
 
+def _breakdown_text(reviews):
+    reasons = reviews["stopped_by_reason"]
+    if reasons:
+        detail = " · ".join(f"{STOP_REASONS[key]} {count}" for key, count in reasons.items())
+        yield f"  Stops     {detail}"
+    for model, values in reviews["by_model"].items():
+        name = "Unattributed" if model == "unattributed" else model
+        yield (
+            f"  {name}   {values['calls']} calls across {values['jobs']} jobs"
+            f" · {values['usage_calls']} reporting · {_usage_text(values)}"
+        )
+
+
 def outcomes_text(report):
     def duration(value):
         return "unmeasured" if value is None else f"{value / 1000:.2f}s"
@@ -293,6 +349,7 @@ def outcomes_text(report):
             f"{label} {report['days']} days",
             f"  Reviews   {reviews['finished']} of {reviews['total']} finished · {reviews['limited']} limited"
             f" · {reviews['stopped']} stopped · {reviews['failed_delivery']} delivery failures",
+            *_breakdown_text(reviews),
             f"  Queue     median {duration(reviews['median_queue_wait_ms'])}"
             f" · p95 {duration(reviews['p95_queue_wait_ms'])} · {reviews['timed_queue']} timed jobs",
             f"  Runtime   median {duration(reviews['median_ms'])} · p95 {duration(reviews['p95_ms'])}"

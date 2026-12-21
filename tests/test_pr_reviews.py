@@ -12,6 +12,8 @@ import pytest
 from opswatch.auto_reviews import discovery, scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
+from opswatch.nightly_reviews import ReviewRejected
+from opswatch.outcomes import outcomes
 from opswatch.repairs import Repairs
 from opswatch.review_comment import _body, _review
 from opswatch.review_report import BatchReport, citation_guide, merge_anchors
@@ -202,6 +204,13 @@ async def run_review(workspace):
     return review_snapshot(config, store.db)["pr_reviews"][0]
 
 
+def check_stop(workspace, expected):
+    config, store, _ = workspace
+    raw = store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    assert json.loads(raw)["stop_reason"] == expected
+    assert outcomes(config)["current"]["reviews"]["stopped_by_reason"] == {expected: 1}
+
+
 async def test_missing_login_never_consumes_a_review_slot(workspace, commands, codex_login):
     codex_login.side_effect = RuntimeError("private-provider-response")
     result = await run_review(workspace)
@@ -209,6 +218,20 @@ async def test_missing_login_never_consumes_a_review_slot(workspace, commands, c
     assert "private-provider-response" not in str(result)
     assert not commands.prompts and result["status"] == "blocked"
     assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    check_stop(workspace, "auth")
+
+
+async def test_rejection_uses_only_a_bounded_reason_and_no_private_model_alias(workspace, commands):
+    config, store, _ = workspace
+    config.repair.model = "private-team-alias"
+    commands.results[0] = ReviewRejected("private-provider-response")
+    result = await run_review(workspace)
+    assert result["status"] == "blocked"
+    check_stop(workspace, "rejected")
+    report = outcomes(config)["current"]["reviews"]
+    assert report["by_model"]["unattributed"]["calls"] == 2
+    assert "private" not in store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
+    assert "private" not in json.dumps(report)
 
 
 async def test_incompatible_diagnosis_model_blocks_only_until_explicitly_configured(
@@ -348,6 +371,7 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
     if verdict == "blocked":
         assert result["status"] == "blocked"
         assert result["comment_status"] == "skipped"
+        check_stop(workspace, "report_blocked")
         return
     assert result["status"] == ("partial" if verdict == "pass" else "changes_requested")
     assert result["comment_status"] == "pending"
@@ -363,6 +387,7 @@ async def test_changed_pr_cannot_inherit_passing_reviews(workspace, commands, ch
     result = await run_review(workspace)
     assert commands.prompts, result
     assert result["status"] == "blocked", result
+    check_stop(workspace, "ineligible" if "state" in change else "superseded")
 
 
 @pytest.mark.parametrize("metadata", [{"state": "MERGED"}, {"url": "https://github.com/other/web/pull/17"}])
@@ -825,6 +850,7 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
     assert result["comment_status"] == "skipped"
     assert result["review_progress"]["completed"] == 1
     assert "private failure" not in str(result)
+    check_stop(workspace, "timeout")
     with pytest.raises(ValueError):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
@@ -1068,6 +1094,7 @@ async def test_over_budget_pr_reports_cost_before_reserving_a_slot(workspace, co
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
     metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
     assert metrics["over_budget"] == 1
+    check_stop(workspace, "over_budget")
     assert metrics["batches"] == metrics["calls"] == 0
     assert "3 batches (6 reviewer calls)" in result["error"] and "limit is 2" in result["error"]
     assert result["review_progress"]["completed"] == 0 and not commands.prompts
@@ -1104,6 +1131,7 @@ async def test_lockfile_only_review_has_a_concrete_next_step_and_no_call(workspa
     result = await run_review(workspace)
     assert result["status"] == "blocked" and result["review_progress"]["lock_files"] == 1
     assert "scan the exact commit" in result["error"] and not commands.prompts
+    check_stop(workspace, "filtered")
 
 
 def test_citation_guide_uses_only_visible_lines_and_omits_an_oversized_index():
@@ -1145,6 +1173,7 @@ async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspac
     assert len(commands.prompts) == 2
     assert "private-field-name" not in str(result)
     assert "private-model-data" not in str(result)
+    check_stop(workspace, "invalid_response")
 
 
 @pytest.mark.parametrize(
@@ -1238,6 +1267,7 @@ async def test_review_wall_clock_budget_cancels_both_roles_without_repeating_the
         result = await run_automatic_review(workspace, commands)
     assert len(set(cancelled)) == 2
     assert result["status"] == "blocked" and "time limit" in result["error"]
+    check_stop(workspace, "timeout")
     assert result["comment_status"] == "skipped" and result["review_progress"]["completed"] == 0
     assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0]
 
@@ -1517,6 +1547,10 @@ async def test_nightly_large_review_isolates_each_batch(
     calls = job["nightly_thread_history"]
     metrics = json.loads(workspace[1].db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
     assert metrics["nightly_calls"] == 6
+    assert metrics["model"] == workspace[0].agent.model
+    group = outcomes(workspace[0])["current"]["reviews"]["by_model"][metrics["model"]]
+    assert group["nightly_calls"] == group["calls"] == 6
+    assert group["usage_calls"] == 0
     assert "usage_calls" not in metrics
     assert set(calls) == {"bugs", "quality"}
     assert all([item["call"] for item in role] == [1, 2, 3] for role in calls.values())
@@ -1560,7 +1594,6 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
     from opswatch.cloud_bridge import relay_snapshot
     from opswatch.dashboard import snapshot
     from opswatch.health import health_report
-    from opswatch.outcomes import outcomes
 
     config, store, jobs = workspace
     jobs.enqueue("web", 17)
@@ -1591,6 +1624,13 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
     assert measurements["elapsed_ms"] < 7200000 <= measurements["queue_wait_ms"]
     assert "to_findings_ms" not in measurements
     assert measurements["calls"] == 2
+    assert measurements["model"] == config.agent.model
+    assert "stop_reason" not in measurements
+    group = outcomes(config)["current"]["reviews"]["by_model"][measurements["model"]]
+    assert group["usage_calls"] == 1
+    assert group["input_tokens"] == 500
+    assert group["cached_input_tokens"] == 234
+    assert group["output_tokens"] == 100
     assert measurements["usage_calls"] == 1
     assert measurements["input_tokens"] == 500
     assert measurements["cached_input_tokens"] == 234

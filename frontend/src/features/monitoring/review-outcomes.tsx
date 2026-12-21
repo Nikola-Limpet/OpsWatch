@@ -14,6 +14,33 @@ import {
 import { request } from '../../api';
 import type { PullRequestReview } from '../../types';
 
+interface ModelUsage {
+  jobs: number;
+  calls: number;
+  usage_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+const stopLabels = new Map([
+  ['superseded', 'Revision changed'],
+  ['interrupted', 'Interrupted'],
+  ['auth', 'Sign-in required'],
+  ['policy', 'Policy restriction'],
+  ['ineligible', 'PR ineligible'],
+  ['incomplete_diff', 'Incomplete diff'],
+  ['over_budget', 'Batch limit'],
+  ['filtered', 'No reviewable changes'],
+  ['timeout', 'Timed out'],
+  ['rejected', 'Provider rejected input'],
+  ['invalid_response', 'Invalid reviewer report'],
+  ['report_blocked', 'Review inconclusive'],
+]);
+
+function stopName(reason: string) {
+  return stopLabels.get(reason) ?? 'Other or unknown';
+}
+
 interface Period {
   reviews: {
     total: number;
@@ -21,6 +48,8 @@ interface Period {
     with_findings: number;
     limited: number;
     stopped: number;
+    stopped_by_reason?: Record<string, number>;
+    by_model?: Record<string, ModelUsage>;
     failed_delivery: number;
     measured: number;
     timed: number;
@@ -92,6 +121,8 @@ export function ReviewTiming({
   return (
     <Disclosure label="Review time and usage">
       <div className="space-y-1 text-sm tabular-nums text-muted-foreground">
+        {m.stop_reason && <p>Review stopped · {stopName(m.stop_reason)}</p>}
+        {m.model && <p>Requested model · {m.model}</p>}
         <p>
           Queue wait · {runtime(m.queue_wait_ms)} · Runtime ·{' '}
           {runtime(m.elapsed_ms)}
@@ -124,6 +155,41 @@ export function ReviewTiming({
   );
 }
 
+function stopSummary(reviews: Period['reviews']) {
+  if (!reviews.stopped) return 'None';
+  const reasons = Object.entries(reviews.stopped_by_reason ?? {});
+  if (!reasons.length) return 'Unmeasured';
+  return (
+    <ul className="space-y-1">
+      {reasons.sort((a, b) => b[1] - a[1]).map(([reason, count]) => (
+        <li key={reason}>{stopName(reason)} · {count}</li>
+      ))}
+    </ul>
+  );
+}
+
+function modelSummary(reviews: Period['reviews']) {
+  const groups = Object.entries(reviews.by_model ?? {});
+  if (!groups.length) return 'Unmeasured';
+  return (
+    <ul className="space-y-2 wrap-anywhere">
+      {groups.map(([model, usage]) => (
+        <li key={model}>
+          <span className="block font-medium">
+            {model === 'unattributed' ? 'Unattributed' : model}
+          </span>
+          {usage.calls} calls · {usage.usage_calls} reporting
+          {usage.usage_calls > 0 && (
+            <span className="block">
+              {(usage.input_tokens + usage.output_tokens).toLocaleString()} reported tokens
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function measurements({
   reviews: r,
   ratings,
@@ -138,6 +204,7 @@ function measurements({
     'With findings': r.with_findings,
     'Limited coverage': r.limited,
     'Stopped reviews': r.stopped,
+    'Why reviews stopped': stopSummary(r),
     'Failed deliveries': r.failed_delivery,
     'Timed queue waits': r.timed_queue,
     'Queue wait · median': runtime(r.median_queue_wait_ms),
@@ -160,6 +227,7 @@ function measurements({
     'Calls reporting usage': r.calls
       ? `${r.usage_calls ?? 0} of ${r.calls}`
       : 'Unmeasured',
+    'Calls by requested model': modelSummary(r),
     'Reported input tokens': r.usage_calls
       ? r.input_tokens.toLocaleString()
       : 'Unmeasured',

@@ -19,7 +19,8 @@ def checked_batches(raw):
     result = prepare_review(raw, allow_partial=True)
     for batch in result.batches:
         assert 0 < len(batch.encode()) <= MAX_PATCH_BYTES
-        assert LEFT not in batch and RIGHT not in batch
+        assert LEFT not in batch
+        assert RIGHT not in batch
     with pytest.raises(ValueError):
         prepare_review(raw, allow_partial=False)
     return result
@@ -56,7 +57,8 @@ def test_secret_crossing_raw_byte_boundary_is_masked_before_splitting(configured
     assert result.limited
     assert len(result.batches) > 1
     visible = "".join(result.batches)
-    assert "+begin()" in visible and "+finish()" in visible
+    assert "+begin()" in visible
+    assert "+finish()" in visible
     assert "+[line omitted]" in visible
 
 

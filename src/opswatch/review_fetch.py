@@ -12,6 +12,7 @@ from .review_batches import MAX_DIFF_BYTES, diff_lines
 
 _SHA = re.compile("[0-9a-f]{40}")
 _LARGE_DIFF = re.compile(r"HTTP 406|exceeded the output limit|diff (?:is too large|exceed|too large)", re.I)
+_INCOMPLETE = "The diff does not cover all reported files and changes. Review manually."
 
 
 class Revision(NamedTuple):
@@ -23,11 +24,11 @@ class Revision(NamedTuple):
     deletions: int
 
 
-def _complete(patch, revision):
+def _diff_stats(patch):
     # A truncated last file can still have a perfectly valid file header.
     if not patch.startswith("diff --git ") or not patch.endswith("\n"):
-        return False
-    files = additions = deletions = 0
+        return None
+    files = additions = deletions = binary_files = 0
     hunk = False
     for line in diff_lines(patch):
         if line.startswith("diff --git "):
@@ -35,10 +36,107 @@ def _complete(patch, revision):
             hunk = False
         elif line.startswith("@@ "):
             hunk = True
+        elif not hunk and (line.startswith("Binary files ") or line.startswith("GIT binary patch")):
+            binary_files += 1
         elif hunk:
             additions += line.startswith("+")
             deletions += line.startswith("-")
-    return (files, additions, deletions) == (revision.files, revision.additions, revision.deletions)
+    return files, additions, deletions, binary_files
+
+
+def _complete(patch, revision):
+    stats = _diff_stats(patch)
+    return stats is not None and stats[:3] == (revision.files, revision.additions, revision.deletions)
+
+
+def _parse_numstat_z(output):
+    if output and not output.endswith("\0"):
+        raise ValueError(_INCOMPLETE)
+    entries = {}
+    fields = output[:-1].split("\0") if output else []
+    index = 0
+    while index < len(fields):
+        parts = fields[index].split("\t", 2)
+        if len(parts) != 3:
+            raise ValueError(_INCOMPLETE)
+        add_s, del_s, path = parts
+        if path == "":
+            if index + 2 >= len(fields):
+                raise ValueError(_INCOMPLETE)
+            key = (fields[index + 1], fields[index + 2])
+            index += 3
+        else:
+            key = (path,)
+            index += 1
+        if add_s == "-" and del_s == "-":
+            entries[key] = None
+        else:
+            try:
+                entries[key] = (int(add_s), int(del_s))
+            except ValueError:
+                raise ValueError(_INCOMPLETE) from None
+    return entries
+
+
+async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner):
+    # Pinned local git diff honors .gitattributes (-diff), emitting binary
+    # entries for marked text assets while GitHub counts their lines. Ask
+    # Git authoritatively which paths were binary-marked and verify the
+    # exact line deficit belongs to those paths alone.
+    files, additions, deletions, binary_files = stats
+    numstat_cmd = [
+        *git,
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--submodule=short",
+        ancestor,
+        head,
+        "--",
+    ]
+    attr_stat = _parse_numstat_z(
+        await runner(
+            numstat_cmd,
+            env={**isolated, "GIT_ATTR_SOURCE": head},
+            cwd=directory,
+            timeout=60,
+            stdout_limit=MAX_DIFF_BYTES,
+        )
+    )
+    attr_binary = sum(value is None for value in attr_stat.values())
+    attr_add = sum(value[0] for value in attr_stat.values() if value is not None)
+    attr_del = sum(value[1] for value in attr_stat.values() if value is not None)
+    if (len(attr_stat), attr_binary, attr_add, attr_del) != (files, binary_files, additions, deletions):
+        raise ValueError(_INCOMPLETE)
+    raw_stat = _parse_numstat_z(
+        await runner(
+            numstat_cmd,
+            env=isolated,
+            cwd=directory,
+            timeout=60,
+            stdout_limit=MAX_DIFF_BYTES,
+        )
+    )
+    marked = {path for key, value in attr_stat.items() if value is None for path in key}
+    extra_add = sum(
+        counts[0]
+        for key, counts in raw_stat.items()
+        if counts is not None and all(path in marked for path in key)
+    )
+    extra_del = sum(
+        counts[1]
+        for key, counts in raw_stat.items()
+        if counts is not None and all(path in marked for path in key)
+    )
+    if (files, additions + extra_add, deletions + extra_del) != (
+        revision.files,
+        revision.additions,
+        revision.deletions,
+    ):
+        raise ValueError(_INCOMPLETE)
 
 
 async def _git_diff(github, number, revision, env, runner):
@@ -137,15 +235,23 @@ async def _git_diff(github, number, revision, env, runner):
             )
 
         patch = await diff("--find-renames")
-        if _complete(patch, revision):
+        stats = _diff_stats(patch)
+        if stats is not None and stats[:3] == (revision.files, revision.additions, revision.deletions):
+            return patch
+        if stats is not None and stats[0] == revision.files and stats[3]:
+            await _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner)
             return patch
         # Providers can classify the same changes as a rename or as an add/delete.
         # Try just one alternate representation and require full parity for it too.
         if "\nrename from " in patch:
-            return await diff("--no-renames")
-        if "\nnew file mode " in patch and "\ndeleted file mode " in patch:
-            return await diff("--find-renames=25%")
-        return patch
+            alt = await diff("--no-renames")
+            if _complete(alt, revision):
+                return alt
+        elif "\nnew file mode " in patch and "\ndeleted file mode " in patch:
+            alt = await diff("--find-renames=25%")
+            if _complete(alt, revision):
+                return alt
+        raise ValueError(_INCOMPLETE)
 
 
 async def fetch_diff(job, args, env, revision, *, runner):
@@ -170,12 +276,9 @@ async def fetch_diff(job, args, env, revision, *, runner):
         if _complete(patch, revision):
             return patch
     try:
-        patch = await _git_diff(github, job["number"], revision, env, runner)
+        return await _git_diff(github, job["number"], revision, env, runner)
     except RuntimeError as exc:
         if "exceeded the output limit" in str(exc):
             limit = MAX_DIFF_BYTES // (1024 * 1024)
             raise ValueError(f"PR diff exceeded the {limit} MiB input limit. Review manually.") from None
         raise RuntimeError("Could not read the pinned PR diff") from None
-    if not _complete(patch, revision):
-        raise ValueError("The diff does not cover all reported files and changes. Review manually.")
-    return patch

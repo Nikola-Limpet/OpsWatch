@@ -189,12 +189,40 @@ def test_split_hunk_keeps_correct_old_and_new_line_numbers():
     raw = (
         "diff --git a/work.py b/work.py\n--- a/work.py\n+++ b/work.py\n"
         "@@ -70,3 +100,3 @@ method\n"
-        " context\n-" + "x" * 70000 + "\n+" + "y" * 70000 + "\n tail\n"
+        "-" + "x" * 70000 + "\n context\n+" + "y" * 70000 + "\n tail\n"
     )
     first, second = prepare_review(raw, allow_partial=True).batches
-    assert "@@ -70,2 +100,1 @@\n context\n-" in first
+    assert "@@ -70,2 +100,1 @@\n-" in first
+    assert first.endswith("\n context\n")
     assert "@@ -72,1 +101,2 @@\n+" in second
     assert second.endswith("\n tail\n")
+
+
+@pytest.mark.parametrize("marker", ["", "\\ No newline at end of file\n"])
+def test_paired_replacements_show_both_versions_and_preserve_every_utf8_byte(marker):
+    old = "ខ" * 54000 + "old end"
+    new = "🌿" * 41000 + "new end"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{old}\n{marker}+{new}\n{marker}"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert len(batches) == 3
+    before = after = ""
+    for index, batch in enumerate(batches):
+        assert len(batch.encode()) <= MAX_PATCH_BYTES
+        if marker:
+            assert batch.count(marker) == (2 if index == len(batches) - 1 else 0)
+            batch = batch.replace(marker, "")
+        header, deletion, addition = batch.splitlines()[-3:]
+        assert header.startswith("@@ -2,1 +2,1 @@ [paired fragments")
+        assert header.endswith(f"-{len(before.encode())} +{len(after.encode())}]")
+        assert deletion.startswith("-")
+        assert addition.startswith("+")
+        before += deletion[1:]
+        after += addition[1:]
+    assert before == old
+    assert after == new
 
 
 def test_mode_changes_and_renames_do_not_require_partial_coverage():
@@ -210,6 +238,71 @@ def test_local_input_limit_never_silently_reviews_a_prefix(monkeypatch):
     monkeypatch.setattr("opswatch.review_safety.MAX_DIFF_BYTES", len(VISIBLE.encode()) - 1)
     with pytest.raises(ValueError, match="local review limit"):
         prepare_review(VISIBLE, allow_partial=True)
+
+
+def test_minified_paired_replacement_elides_unchanged_edges_into_single_batch():
+    prefix = "a" * 10000 + "ខ" * 300 + ".before{display:flex}"
+    suffix = ".after{gap:4px}" + "🌿" * 400 + "b" * 150000
+    inserted = ".max-w-40{max-width:calc(var(--spacing) * 40)}"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n+{prefix}{inserted}{suffix}\n"
+    )
+    result = prepare_review(raw, allow_partial=True)
+    assert not result.limited
+    assert len(result.batches) == 1
+    batch = result.batches[0]
+    assert len(batch.encode()) < 4096
+    assert "[paired fragments at UTF-8 bytes -" in batch
+    assert "unchanged edges elided]" in batch
+    assert inserted in batch
+    assert ".before{display:flex}" in batch
+    assert ".after{gap:4px}" in batch
+
+
+def test_minified_paired_replacement_with_large_middle_preserves_true_offsets():
+    prefix = "p" * 20000
+    suffix = "s" * 20000
+    old_mid = "ខ" * 54000
+    new_mid = "🌿" * 41000
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{old_mid}{suffix}\n+{prefix}{new_mid}{suffix}\n"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert len(batches) >= 2
+    first_header = [line for line in batches[0].splitlines() if line.startswith("@@ ")][0]
+    expected_start = len(prefix.encode()) - 512
+    assert f"-{expected_start} +{expected_start}; unchanged edges elided]" in first_header
+    reconstructed_old = "".join(
+        line[1:]
+        for b in batches
+        for line in b.splitlines()
+        if line.startswith("-") and not line.startswith("--- ")
+    )
+    reconstructed_new = "".join(
+        line[1:]
+        for b in batches
+        for line in b.splitlines()
+        if line.startswith("+") and not line.startswith("+++ ")
+    )
+    assert old_mid in reconstructed_old
+    assert new_mid in reconstructed_new
+
+
+def test_minified_paired_replacement_preserves_differing_eof_newline_marker():
+    prefix = "a" * 10000
+    suffix = "b" * 150000
+    marker = "\\ No newline at end of file\n"
+    raw = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n{marker}+{prefix}.fix{{color:red}}{suffix}\n"
+    )
+    batches = prepare_review(raw, allow_partial=True).batches
+    assert any(".fix{color:red}" in batch for batch in batches)
+    assert batches[-1].count(marker) == 1
+    assert f"{suffix[-50:]}\n{marker}+" in batches[-1]
+    assert not batches[-1].endswith(marker)
 
 
 @pytest.mark.parametrize("path", [".aws/credentials", "ops/.docker/config.json", ".kube/config"])

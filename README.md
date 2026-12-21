@@ -224,8 +224,10 @@ delivery. Paste a GitHub PR URL in **PR number** to fill in the repository and n
 Click **Queue review** to start. Once reviews exist, the form folds under **Review a pull
 request** so results come first. Choose **Needs attention**, then filter by severity,
 category or text. **Copy fix brief** copies the displayed findings and reviewed commit for
-a coding agent. It starts no work. **Set up another review** fills in the form for a fresh
-review of the latest revision.
+a coding agent. It starts no work. On a review that requested changes, **Fix and push to PR**
+starts a local agent that fixes the findings and pushes one commit to the PR branch — see
+[how it works and what it refuses](docs/workflows.md#fix-a-reviewed-pr). **Set up another
+review** fills in the form for a fresh review of the latest revision.
 
 The quality reviewer checks access control, data handling, and build and dependency
 changes in the visible diff. Local filtering flags possible credential material before

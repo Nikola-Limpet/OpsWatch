@@ -212,8 +212,10 @@ When no source remains the worker stops before spending a review slot. Repair pu
 continues to require a complete, single-batch review.
 
 The worker checks the PR identity, open state, base branch and both commit IDs around the
-fetch, between batches and after review. A changed revision or failed batch stops the
-review and prevents a GitHub comment. The dashboard and combined comment show up to 20
+fetch, between batches and after review. A changed revision, invalid response or process
+failure stops the review and prevents a GitHub comment. If an agent cannot assess a
+particular fragment, the reviewers continue with the remaining changes; the incomplete
+verdict and any findings stay local. The dashboard and combined comment show up to 20
 distinct findings from each reviewer, with a count when more findings were reported.
 A review never starts a fix by itself.
 
@@ -232,8 +234,9 @@ repair worker. Progress appears on the review.
 4. The worker pushes one commit to the PR branch, then requests another review of the whole
    PR. The commit uses your GitHub no-reply address, not your local Git email.
 
-**Setup and checks run the code of the PR on your computer.** Request a fix only for a branch
-you would check out and run yourself.
+**Setup and checks run the code of the PR on your computer.** So the worker fixes only a PR
+that the signed-in GitHub account opened and wrote every commit of. Fix someone else's PR by
+hand after you read it.
 
 A repository without an entry in `repair.repositories` has no local checks. The dashboard says
 so before you start, and only the two reviews run before the push.

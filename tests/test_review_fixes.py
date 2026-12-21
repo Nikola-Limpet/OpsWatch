@@ -65,6 +65,8 @@ class Flow:
             "headRefName": "feature/value",
             "headRefOid": self.head,
             "baseRefName": "main",
+            "author": {"login": "octo"},
+            "commits": [{"oid": self.head, "authors": [{"login": "Octo"}]}],
         }
         self.default = "main"
         self.calls, self.prompts, self.reviewed, self.edits, self.verdicts = [], [], [], [], []
@@ -250,6 +252,11 @@ async def test_disputed_findings_leave_the_pr_unchanged(flow):
         ({"baseRefName": "release"}, "another branch"),
         ({"url": "https://github.com/other/web/pull/10"}, "verify the pull request"),
         ({"headRefName": "main", "baseRefName": "main"}, "pull request branch"),
+        ({"author": {"login": "mallory"}}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": "octo"}, {"login": "mallory"}]}]}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": ""}]}]}, "signed-in account"),
+        ({"commits": []}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": "octo"}]}] * 100}, "signed-in account"),
     ],
 )
 async def test_unverified_pull_requests_never_reach_the_agent(flow, change, message):

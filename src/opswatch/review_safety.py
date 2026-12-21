@@ -70,6 +70,37 @@ _GENERATED_LOCKS = {
 }
 _BUNDLE = re.compile(r"\.(?:(?:min|bundle)\.(?:[cm]?js|css)|(?:[cm]?js|css)\.map)$", re.I)
 _MINIFIED = re.compile(r"^[+-][^\n]{32768}", re.MULTILINE)
+_METADATA_CHANGE = re.compile(
+    r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", re.M
+)
+
+
+def _has_unpaired_minified_line(block):
+    # Paired -/+ edits to a long line can be elided by review_batches; unpaired
+    # huge additions or deletions carry no diffable context for a code reviewer.
+    pending_minus = None
+    for line in diff_lines(block):
+        if line.startswith(("diff --git ", "--- ", "+++ ", "@@ ")):
+            if pending_minus:
+                return True
+            pending_minus = None
+            continue
+        if line.removesuffix("\n") == "\\ No newline at end of file":
+            continue
+        is_long = len(line.removesuffix("\n")) > 32768
+        if line.startswith("-"):
+            if pending_minus:
+                return True
+            pending_minus = is_long
+        elif line.startswith("+"):
+            if pending_minus is None and is_long:
+                return True
+            pending_minus = None
+        else:
+            if pending_minus:
+                return True
+            pending_minus = None
+    return bool(pending_minus)
 
 
 def _generated_kind(block):
@@ -82,6 +113,7 @@ def _generated_kind(block):
     if all(_BUNDLE.search(path) for path in paths) or (
         all(path.lower().endswith((".js", ".mjs", ".cjs", ".css")) for path in paths)
         and _MINIFIED.search(block)
+        and _has_unpaired_minified_line(block)
     ):
         return "generated_files"
     return None
@@ -113,9 +145,10 @@ class ReviewInput(NamedTuple):
     files: int
     omitted_files: int
     masked_lines: int
-    flagged_files: int
+    flagged_files: int = 0
     generated_files: int = 0
     lock_files: int = 0
+    elided: bool = False
 
     @property
     def limited(self):
@@ -222,13 +255,7 @@ def _safe_file(block):
     # Do not misrepresent a hidden replacement as a deletion.
     if hidden and not (visible_addition if added else visible_deletion):
         return "", 0
-    if (
-        not added
-        and not visible_deletion
-        and not re.search(
-            r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", block, re.M
-        )
-    ):
+    if not added and not visible_deletion and not _METADATA_CHANGE.search(block):
         return "", 0
     return lines.getvalue(), hidden
 
@@ -272,8 +299,20 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
         if flagged_files:
             raise ValueError("Possible credential material in additions. Inspect privately before retrying.")
         raise ValueError("No safe complete review is available. Inspect the changes manually.")
+    elided = False
+
+    def mark_elided():
+        nonlocal elided
+        elided = True
+
     return ReviewInput(
-        tuple(pack_files(included)), len(starts), omitted, masked_lines, flagged_files, **excluded
+        tuple(pack_files(included, on_elide=mark_elided)),
+        len(starts),
+        omitted,
+        masked_lines,
+        flagged_files,
+        elided=elided,
+        **excluded,
     )
 
 

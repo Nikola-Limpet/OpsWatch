@@ -776,15 +776,66 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
 
-async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands):
+async def test_inconclusive_batch_still_allows_later_findings_but_no_comment(workspace, commands):
     large_pr(commands)
+    commands.results[2].update(verdict="blocked", summary="Cannot assess this fragment.")
+    commands.results[5].update(
+        verdict="changes_requested", findings=[finding("Input is not validated.", path="part2.py")]
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 6
+    assert result["review_progress"]["completed"] == 2
+    assert "part2.py:1 — Input is not validated." in str(result["reviews"])
+    assert "Batch 2 of 3 was blocked" in str(result["reviews"])
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    with pytest.raises(ValueError):
+        _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+
+
+@pytest.mark.parametrize("inconclusive", [False, True])
+async def test_push_between_batches_stops_before_more_paid_calls(workspace, commands, inconclusive):
+    large_pr(commands)
+    if inconclusive:
+        commands.results[0].update(verdict="blocked", summary="Cannot assess this fragment.")
     commands.after_review = {"headRefOid": "f" * 40}
     result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
-    assert result["review_progress"]["completed"] == 1
+    assert result["review_progress"]["completed"] == int(not inconclusive)
     assert result["status"] == "blocked"
     assert not result["reviews"]
     assert result["comment_status"] == "skipped"
+
+
+async def test_single_batch_minified_window_explains_elided_edges_in_prompt(workspace, commands):
+    prefix = "a" * 10000
+    suffix = "b" * 150000
+    commands.diff = (
+        "diff --git a/app.css b/app.css\n--- a/app.css\n+++ b/app.css\n@@ -2 +2 @@\n"
+        f"-{prefix}{suffix}\n+{prefix}.new-rule{{color:red}}{suffix}\n"
+    )
+    commands.metadata.update(changedFiles=1, additions=1, deletions=1, isDraft=False)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    assert result["review_progress"]["batches"] == 1
+    assert len(commands.prompts) == 2
+    for prompt in commands.prompts:
+        assert "identical prefix/suffix" in prompt
+        assert ".new-rule{color:red}" in prompt
+
+
+async def test_ordinary_diff_mentioning_fragment_label_gets_no_elision_instructions(workspace, commands):
+    commands.diff = (
+        "diff --git a/tests/example.py b/tests/example.py\n"
+        "--- a/tests/example.py\n+++ b/tests/example.py\n"
+        "@@ -1 +1 @@ [paired fragments at UTF-8 bytes -0 +0]\n"
+        "-old = ''\n+label = '[paired fragments at UTF-8 bytes -0 +0]'\n"
+    )
+    commands.metadata.update(changedFiles=1, additions=1, deletions=1, isDraft=False)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "passed"
+    for prompt in commands.prompts:
+        assert "identical prefix/suffix" not in prompt
 
 
 async def test_structured_report_preserves_priority_location_and_security_scope(workspace, commands):

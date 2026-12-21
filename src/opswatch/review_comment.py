@@ -350,8 +350,9 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
             lines.extend(
                 (
                     "",
-                    "The repository security scan checks the configured branch or default HEAD. "
-                    "Verify dependency versions separately at the reviewed PR commit.",
+                    "The queued repository security scan checks the configured branch or default HEAD. "
+                    "To check dependency versions at the reviewed PR commit, run "
+                    f"`opswatch scan-repo . --commit {head}` in a local clone containing that commit.",
                 )
             )
         if progress.get("corrections"):

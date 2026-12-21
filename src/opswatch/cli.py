@@ -71,6 +71,7 @@ def parser() -> argparse.ArgumentParser:
         "path", nargs="?", type=Path, help="Local Git repository (default: current directory)"
     )
     source.add_argument("--repo", help="Queue a configured repository on the review worker")
+    scan.add_argument("--commit", metavar="SHA", help="Scan a full commit ID already in the local repository")
     scan.add_argument("--json", action="store_true", help="Print a machine-readable report")
     scan.add_argument(
         "--refresh-db", action="store_true", help="Refresh missing or stale public advisories before scanning"
@@ -538,6 +539,8 @@ def main():
         return
     if args.command == "scan-repo" and args.repo is not None and not args.repo.strip():
         raise SystemExit("Supply a nonempty repository ID for --repo.")
+    if args.command == "scan-repo" and args.repo is not None and args.commit is not None:
+        raise SystemExit("--commit requires a local checkout. Omit --repo and supply its path.")
     if args.command == "scan-db" or (args.command == "scan-repo" and args.repo is None):
         from .security_scan import scan_command
 

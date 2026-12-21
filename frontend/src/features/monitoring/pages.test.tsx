@@ -917,10 +917,13 @@ describe('Local code reviews', () => {
     expect(row.queryByText(/passed/i)).toBeNull();
   });
 
-  it('distinguishes generated assets and lockfiles and shows a citation correction', () => {
+  it('distinguishes omitted lockfiles and offers the exact local scan without starting a job', async () => {
+    const user = userEvent.setup();
+    const head = 'e'.repeat(40);
     const data = snapshotFixture();
     data.pr_reviews = [{
       ...request,
+      head_sha: head,
       status: 'partial',
       coverage_limited: true,
       review_progress: {
@@ -934,7 +937,26 @@ describe('Local code reviews', () => {
     );
     expect(row.getByText(/correct a line citation/)).toBeVisible();
     expect(row.queryByText(/3 files omitted/)).toBeNull();
+    await user.click(row.getByRole('button', { name: 'Copy scan command' }));
+    expect(await navigator.clipboard.readText()).toBe(`opswatch scan-repo . --commit ${head}`);
   });
+
+  it.each([undefined, 'main', 'a'.repeat(40) + ' extra', 'a'.repeat(39)])(
+    'never offers a command for an unverified commit value %s',
+    (head) => {
+      const data = snapshotFixture();
+      data.pr_reviews = [{
+        ...request,
+        head_sha: head,
+        status: 'partial',
+        coverage_limited: true,
+        review_progress: { ...reviewProgress, completed: 4, omitted_files: 1, lock_files: 1 },
+      }];
+      mount(<ReviewsPage />, data);
+      expect(screen.getByText(/1 lockfile omitted/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Copy scan command' })).toBeNull();
+    },
+  );
 
   it('separates binary changes from files excluded by local filtering', () => {
     const data = snapshotFixture();

@@ -173,12 +173,16 @@ def populated_fixture(directory):
         ]
         with store.db as db:
             db.execute(
-                "UPDATE pr_reviews SET status='changes_requested',head_sha=?,base_sha=?,reviews=?,metrics=?",
+                "UPDATE pr_reviews SET status='changes_requested',head_sha=?,base_sha=?,reviews=?,metrics=?,"
+                "review_progress=?",
                 (
                     "a" * 40,
                     "b" * 40,
                     json.dumps(reports),
                     metrics.record("changes_requested", now - 100, time.monotonic() - 90, now - 90),
+                    json.dumps(
+                        dict(batches=3, completed=3, files=7, masked_lines=0, omitted_files=1, lock_files=1)
+                    ),
                 ),
             )
         studio = conversations(config, store, now)

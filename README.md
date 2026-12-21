@@ -350,6 +350,12 @@ For optional daily updates on Linux, run `opswatch install-scan-db-timer`, then
 `systemctl --user daemon-reload` and `systemctl --user enable --now opswatch-scan-db.timer`.
 The installer only writes the user units.
 
+When a PR review omits a lockfile, **Copy scan command** gives you
+`opswatch scan-repo . --commit FULL_SHA`. Run it in a local clone containing that commit.
+It reads the exact committed files without fetching, switching branches or touching your edits.
+The command fails if the commit is missing. A queued scan uses the configured branch
+or default HEAD and may check a different revision.
+
 Local path scans print a report without needing a monitor configuration. For machine-readable
 results use `opswatch scan-repo /path/to/repo --json`. Exit status 0 means no findings in the
 completed checks, 1 means findings, and 2 means partial coverage or failure. Inspect findings

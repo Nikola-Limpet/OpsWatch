@@ -153,10 +153,14 @@ changes or advisory updates.
 
 The dashboard accepts only a repository ID already in review scope. GitHub credentials
 are used for a shallow fetch into a private, temporary bare repository. The worker reads
-regular files directly from Git objects. A local CLI scan uses the supplied checkout's
-committed HEAD and prints its report without queuing or saving a job. Neither path
-executes checkout filters, setup scripts or package installation commands. Working-tree
-changes, untracked files and past commits are outside this check.
+regular files directly from Git objects. Local scans use the supplied checkout's HEAD
+by default and print a report without queuing or saving a job. To check a PR's dependency
+versions, use **Copy scan command** beside an omitted lockfile or run
+`opswatch scan-repo /path/to/clone --commit FULL_SHA --json`. Check `head_sha` against
+the PR revision. The local clone must contain that exact commit. Short IDs, branch names,
+tags and combining `--commit` with `--repo` are rejected. No checkout, package installation
+or fetch is needed for the local scan. Both modes check one committed tree, excluding
+untracked files, working-tree edits and other commits.
 
 | Check | How to read it |
 | --- | --- |

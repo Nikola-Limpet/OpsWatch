@@ -483,6 +483,11 @@ function coverageNotice(progress: PullRequestReview['review_progress']) {
 
 function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   const limited = job.status === 'partial' || job.coverage_limited;
+  const head = job.head_sha;
+  const scanCommit =
+    job.review_progress?.lock_files && head && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(head)
+      ? `opswatch scan-repo . --commit ${head}`
+      : null;
   return (
     <>
       <NightlyThreadLinks job={job} />
@@ -508,6 +513,14 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
               ? ' Scan the reviewed commit locally to check its dependency versions.'
               : ''}
           </span>
+        </p>
+      ) : null}
+      {scanCommit ? (
+        <p className="agent-summary">
+          In a local copy of this repository that has the commit, run{' '}
+          <CopyableCode text={scanCommit} label="Copy scan command">
+            <code className="wrap-anywhere">{scanCommit}</code>
+          </CopyableCode>
         </p>
       ) : null}
       {job.error ? (

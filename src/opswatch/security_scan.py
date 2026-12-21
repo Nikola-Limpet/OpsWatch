@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .process import run
 from .scan_report import MAX_DB_AGE, summarize
-from .scan_tree import fetch_repository, materialize
+from .scan_tree import fetch_repository, is_full_object_id, materialize
 from .storage import retry_write
 
 _FLAGS = ["--config=", "--no-progress", "--disable-telemetry", "--skip-version-check", "--timeout=4m"]
@@ -208,12 +208,14 @@ async def inspect_tree(tree, source):
         raise ScanFailure("The scanner returned an incomplete or unsupported report.") from None
 
 
-async def scan_repository(path: Path | None = None, *, github=None, base="", authorize=None):
+async def scan_repository(path: Path | None = None, *, github=None, base="", authorize=None, commit=None):
+    if commit is not None and (github or not is_full_object_id(commit)):
+        raise ScanFailure("Supply a full commit SHA from a local Git repository.")
     with tempfile.TemporaryDirectory(prefix="opswatch-scan-") as directory:
         source = Path(directory) / "source"
         try:
             async with asyncio.timeout(300):
-                ref = "HEAD"
+                ref = commit or "HEAD"
                 if github:
                     path = Path(directory) / "objects"
                     path.mkdir()
@@ -222,6 +224,11 @@ async def scan_repository(path: Path | None = None, *, github=None, base="", aut
                     raise ValueError
                 tree = await materialize(path, source, ref)
         except (ValueError, OSError, RuntimeError, TimeoutError):
+            if commit is not None:
+                raise ScanFailure(
+                    "Could not read the requested commit. Check that the full commit is present locally "
+                    "and the repository is within scan limits."
+                ) from None
             raise ScanFailure(
                 "Could not read the committed Git tree. Check access and scan size limits."
             ) from None
@@ -265,9 +272,12 @@ async def scan_command(args):
             updated = await update_database()
             print(f"Advisory database · {datetime.fromtimestamp(updated, UTC).isoformat()}")
             return 0
+        commit = args.commit.lower() if args.commit is not None else None
+        if commit is not None and not is_full_object_id(commit):
+            raise ScanFailure("Supply a full commit SHA from a local Git repository.")
         if args.refresh_db:
             await refresh_if_needed()
-        report = await scan_repository(args.path or Path.cwd())
+        report = await scan_repository(args.path or Path.cwd(), commit=commit)
         print(json.dumps(report, indent=2) if args.json else _text(report))
         if report["status"] == "partial":
             return 2

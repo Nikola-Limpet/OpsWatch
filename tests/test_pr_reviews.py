@@ -1088,6 +1088,7 @@ async def test_generated_assets_use_zero_inference_bytes_and_credential_checks_s
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
     assert "2 generated assets" in body and "1 lockfile" in body and "repository security scan" in body
     assert "configured branch or default HEAD" in body and "reviewed PR commit" in body
+    assert f"`opswatch scan-repo . --commit {HEAD}`" in body
     assert all("total = price" in p for p in commands.prompts)
     assert all(
         data not in str(commands.prompts) + str(result) + body for data in [marker, *generated.values()]

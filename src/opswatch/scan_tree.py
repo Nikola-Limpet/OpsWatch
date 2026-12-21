@@ -41,6 +41,10 @@ class Tree:
         return self.files - len(self.paths)
 
 
+def is_full_object_id(value: str) -> bool:
+    return bool(_OBJECT.fullmatch(value))
+
+
 async def fetch_repository(github: str, base: str, directory: Path) -> str:
     """Only the fetch process receives GitHub credentials. No PR or browser-provided ref."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]+/(?!\.{1,2}$)[a-zA-Z0-9_.-]+", github) or (
@@ -109,12 +113,15 @@ def _write_blobs(tree, output, batch, raw):
 
 
 async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree:
-    if ref not in {"HEAD", "FETCH_HEAD"}:
+    pinned = ref not in {"HEAD", "FETCH_HEAD"}
+    if pinned and not is_full_object_id(ref):
         raise ValueError("Unknown scan revision.")
     revision = (
         await run([*_GIT, "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repository, env=_LOCAL)
     ).strip()
-    if not _OBJECT.fullmatch(revision):
+    # An annotated tag's object ID can resolve to a different commit. Never
+    # substitute another object or a matching branch for the requested commit.
+    if not is_full_object_id(revision) or (pinned and revision != ref):
         raise ValueError("Missing scan revision.")
     listing = await run(
         [*_GIT, "ls-tree", "--full-tree", "-rlz", revision],

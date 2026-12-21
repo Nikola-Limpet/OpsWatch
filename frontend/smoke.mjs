@@ -18,6 +18,8 @@ const routes = [
 
 async function checkReview(page, offline) {
   if (!offline) {
+    await page.getByText(`opswatch scan-repo . --commit ${'a'.repeat(40)}`, { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Copy scan command' }).waitFor();
     await page.getByRole('button', { name: 'Earlier calls (2)' }).click();
     const threads = page.getByRole('group', { name: /T3 Code Nightly threads/ });
     const destinations = await threads.getByRole('link').evaluateAll(nodes => nodes.map(node => node.href));

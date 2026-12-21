@@ -327,6 +327,61 @@ async def test_missing_sandbox_never_executes_an_unisolated_scanner(monkeypatch,
     runner.assert_not_awaited()
 
 
+async def test_scan_reviewed_commit_without_switching_branches(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    reviewed = make_repository(repo, {"requirements.txt": "example==1.0\n"})
+    manifest = repo / "requirements.txt"
+    manifest.write_text("example==2.0\n")
+    git(repo, "commit", "-qam", "newer")
+    head = git(repo, "rev-parse", "HEAD")
+    manifest.write_text("working copy")
+
+    async def inspect(tree, source):
+        assert tree.revision == reviewed
+        assert (source / "requirements.txt").read_text() == "example==1.0\n"
+        return {"head_sha": tree.revision, "status": "complete", "finding_count": 0}
+
+    scanner = AsyncMock(side_effect=inspect)
+    monkeypatch.setattr(security_scan, "inspect_tree", scanner)
+    args = ["scan-repo", str(repo), "--json", "--commit"]
+    assert await scan_command(parser().parse_args([*args, reviewed.upper()])) == 0
+    assert json.loads(capsys.readouterr().out)["head_sha"] == reviewed
+    assert manifest.read_text() == "working copy" and git(repo, "rev-parse", "HEAD") == head
+
+    git(repo, "tag", "--no-sign", "-a", "release", "-m", "fixture", reviewed)
+    for invalid in (git(repo, "rev-parse", "release"), git(repo, "rev-parse", "HEAD^{tree}"), "b" * 40):
+        assert await scan_command(parser().parse_args([*args, invalid])) == 2
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["status"] == "failed" and "requested commit" in doc["error"]
+        assert invalid not in str(doc) and str(tmp_path) not in str(doc)
+    scanner.assert_awaited_once()
+
+
+@pytest.mark.parametrize("value", ["", "HEAD", "FETCH_HEAD", "a" * 39, "x" * 40, "a" * 40 + "~1", "a" * 65])
+async def test_only_full_commit_ids_are_accepted_before_an_advisory_refresh(value, monkeypatch, capsys):
+    refresh, scan = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(security_scan, "refresh_if_needed", refresh)
+    monkeypatch.setattr(security_scan, "scan_repository", scan)
+    args = parser().parse_args(["scan-repo", "--json", "--refresh-db", "--commit", value])
+    assert await scan_command(args) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    refresh.assert_not_awaited()
+    scan.assert_not_awaited()
+
+
+async def test_review_commit_never_overrides_the_remote_branch(monkeypatch):
+    from opswatch.cli import main
+
+    fetch = AsyncMock()
+    monkeypatch.setattr(security_scan, "fetch_repository", fetch)
+    with pytest.raises(ScanFailure, match="local Git repository"):
+        await security_scan.scan_repository(github="owner/repo", base="main", commit=HEAD)
+    fetch.assert_not_awaited()
+    monkeypatch.setattr("sys.argv", ["opswatch", "scan-repo", "--repo", "web", "--commit", HEAD])
+    with pytest.raises(SystemExit, match="local checkout"):
+        main()
+
+
 async def test_local_cli_pins_full_commit_and_reports_unavailable_advisories(tmp_path, monkeypatch, capsys):
     repo = tmp_path / "repo"
     sha = make_repository(repo, {"old.py": SENSITIVE, "uv.lock": "pinned"})

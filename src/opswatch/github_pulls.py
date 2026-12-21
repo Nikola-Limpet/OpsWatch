@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from time import time_ns
 from typing import Literal
 
@@ -23,6 +24,46 @@ query($owner: String!, $name: String!, $base: String!, $after: String) {
   }
 }
 """
+
+
+def github_account(user) -> tuple[str, int] | None:
+    """Require the GitHub account that authenticated the local CLI."""
+    login, number = (user.get("login"), user.get("id")) if isinstance(user, dict) else (None, None)
+    if type(number) is not int or number <= 0 or not isinstance(login, str):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login):
+        return None
+    return login, number
+
+
+def authored_by(info: dict, login: str) -> bool:
+    """Require affirmative author evidence for the PR and every commit, including the tip."""
+
+    def matches(author):
+        return (
+            isinstance(author, dict)
+            and isinstance(author.get("login"), str)
+            and author["login"].isascii()
+            and author.get("is_bot", False) is False
+            and author["login"].lower() == login.lower()
+        )
+
+    commits = info.get("commits")
+    # gh lists at most 100 commits. A longer list may hide another author.
+    if not matches(info.get("author")) or not isinstance(commits, list) or not 0 < len(commits) < 100:
+        return False
+    verified = set()
+    for commit in commits:
+        if not isinstance(commit, dict):
+            return False
+        oid, authors = commit.get("oid"), commit.get("authors")
+        if not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{40}", oid) or oid in verified:
+            return False
+        if not isinstance(authors, list) or not authors or not all(map(matches, authors)):
+            return False
+        verified.add(oid)
+    head = info.get("headRefOid")
+    return isinstance(head, str) and head in verified
 
 
 class _Pull(BaseModel):

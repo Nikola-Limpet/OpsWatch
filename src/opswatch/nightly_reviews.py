@@ -113,7 +113,7 @@ class NightlyReviews:
             failure_summary=_failure_summary,
         )
 
-    async def _verify(self, command, role, identity, model, *, run_id):
+    async def _verify(self, command, role, identity, model, *, run_id, call):
         state = _response(await command("thread", "show", identity, "--messages", "1", "--json"))
         thread = state.get("thread")
         if not isinstance(thread, dict) or any(
@@ -133,7 +133,7 @@ class NightlyReviews:
         if thread.get("latestRunId") != run_id:
             raise ValueError("Nightly reviewer run changed")
         if self.links:
-            await self.links.record(role, thread)
+            await self.links.record(role, thread, call=call)
         return state
 
     async def review(self, role, prompt, schema, model, config):
@@ -150,12 +150,13 @@ class NightlyReviews:
 
         # A fresh context per call keeps prior diffs out of later batches and corrections.
         self.calls[role] += 1
+        call = self.calls[role]
         label = {"bugs": "Bug review", "quality": "Quality & security review"}[role]
         args = [
             "start",
             self.project,
             "--title",
-            f"{label} · {self.title} · Call {self.calls[role]}",
+            f"{label} · {self.title} · Call {call}",
             "--provider",
             "codex",
             "--model",
@@ -163,7 +164,7 @@ class NightlyReviews:
             "--option",
             f"reasoningEffort={config.agent.reasoning}",
         ]
-        async with watch_start(self.links, command, args, role, model):
+        async with watch_start(self.links, command, args, role, model, call=call):
             # Ask for one final JSON reply. The CLI output-schema mode also asks
             # for an intermediate tool submission, which can precede a failed turn.
             result = _response(
@@ -199,5 +200,5 @@ class NightlyReviews:
         # Reserve this fresh thread before the other role can claim it, even if
         # its reply is malformed or the state lookup times out.
         self.threads.add(identity)
-        state = await self._verify(command, role, identity, model, run_id=run_id)
+        state = await self._verify(command, role, identity, model, run_id=run_id, call=call)
         return _final_report(state, run_id)

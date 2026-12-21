@@ -221,15 +221,20 @@ reference and check count. Review the detailed summary and command list locally 
 
 On the local dashboard, open **Agent work** or **Agent reviews** and choose **Coding**,
 **Bug review** or **Quality & security** under **Open in T3 Code Nightly**. The browser
-may ask to open the desktop app. Each reviewer keeps one thread across batches. A new
-review round has its own links. Jobs without a recorded thread have no links.
+may ask to open the desktop app. Each batch and citation retry opens a new thread.
+The latest links appear by role and round. Expand **Earlier calls** for previous
+threads. Only calls with a recorded destination have a link.
 
 For desktop routing, install Nightly’s bundled CLI at `~/.t3/bin/t3` and keep the app
 running. Set `OPSWATCH_CODING_BACKEND=t3-nightly` on the repair worker for coding.
 Set `OPSWATCH_NIGHTLY_REVIEW_PROJECT` to the ID of a dedicated empty Nightly project
-on both workers for reviews. Nightly refuses fork PRs and PRs whose origin cannot
-be verified. Each reviewer starts a fresh thread per batch and citation retry.
-The local dashboard links to the latest thread per role and round. Restart the affected workers when idle.
+on both workers for reviews. Nightly requires a same-repository PR authored by
+the signed-in GitHub account. Every commit, including the head, must list only
+that account as author. Missing or potentially truncated history (100 or more commits)
+blocks the desktop review before a review slot is charged. These checks use GitHub
+attribution and do not establish the authenticity of an unsigned commit. For
+collaborator PRs, leave the project variable unset to use the read-only Codex
+reviewer. Restart affected workers when idle.
 
 Nightly runs with full desktop access and retains prompts in thread history. The
 diff-only review instructions do not enforce a read-only sandbox. A worker timeout

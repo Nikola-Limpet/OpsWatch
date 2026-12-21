@@ -12,6 +12,7 @@ from functools import partial
 from types import SimpleNamespace
 
 from .account_reviews import ACCOUNT, AUTO_SINCE
+from .github_pulls import authored_by, github_account
 from .repair_feedback import actionable_findings
 from .repairs import (
     GITHUB_GIT,
@@ -41,33 +42,6 @@ FIX_REJECTED = (
     "The validated commit remains in the local worktree."
 )
 _SHA = re.compile(r"[a-f0-9]{40}")
-
-
-def _authored_by(info: dict, login: str) -> bool:
-    """Require affirmative author evidence for the PR and every commit, including the tip."""
-
-    def matches(author):
-        return (
-            isinstance(author, dict)
-            and isinstance(author.get("login"), str)
-            and author["login"].casefold() == login
-        )
-
-    commits = info.get("commits")
-    # gh lists at most 100 commits. A longer list may hide another author.
-    if not matches(info.get("author")) or not isinstance(commits, list) or not 0 < len(commits) < 100:
-        return False
-    verified = set()
-    for commit in commits:
-        if not isinstance(commit, dict):
-            return False
-        oid, authors = commit.get("oid"), commit.get("authors")
-        if not isinstance(oid, str) or not _SHA.fullmatch(oid) or oid in verified:
-            return False
-        if not isinstance(authors, list) or not authors or not all(map(matches, authors)):
-            return False
-        verified.add(oid)
-    return info["headRefOid"] in verified
 
 
 def configured_steps(config, github: str, base: str | None = None):
@@ -267,7 +241,7 @@ class ReviewFixWorker(RepairWorker):
         # Setup and checks run the branch's code on this machine. Only run code the
         # signed-in account wrote: another collaborator's PR is fixed locally by hand.
         login = (await self._account(command, github_env))[0].casefold()
-        if not _authored_by(info, login):
+        if not authored_by(info, login):
             raise ValueError(
                 f"Only pull requests whose commits are all by the signed-in account can be fixed here. "
                 f"{self.UNPUBLISHED}"
@@ -314,15 +288,10 @@ class ReviewFixWorker(RepairWorker):
 
     async def _account(self, command, github_env) -> tuple[str, int]:
         user = json.loads(await command(["gh", "api", "user"], environment=github_env))
-        login, number = (user.get("login"), user.get("id")) if isinstance(user, dict) else (None, None)
-        if (
-            type(number) is not int
-            or number <= 0
-            or not isinstance(login, str)
-            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
-        ):
+        identity = github_account(user)
+        if not identity:
             raise ValueError(f"Could not verify the signed-in GitHub account. {self.UNPUBLISHED}")
-        return login, number
+        return identity
 
     async def _identity(self, command, github_env) -> dict[str, str]:
         # The operator's Git email can be private. Publish GitHub's no-reply address instead.

@@ -135,12 +135,15 @@ class ReviewCommands:
     """Only support GitHub reads and sandboxed reviewers, never run setup or PR code."""
 
     def __init__(self):
+        self.viewer = {"login": "Owner", "id": 123}
         self.metadata = {
             "url": PR_URL,
             "state": "OPEN",
             "baseRefName": "main",
             "baseRefOid": "b" * 40,
             "headRefOid": HEAD,
+            "author": {"login": "owner"},
+            "commits": [{"oid": HEAD, "authors": [{"login": "OWNER"}]}],
             "changedFiles": 1,
             "additions": 1,
             "deletions": 1,
@@ -151,6 +154,8 @@ class ReviewCommands:
         self.after_review = {}
 
     async def run(self, argv, **kwargs):
+        if argv[:3] == ["gh", "api", "user"]:
+            return json.dumps(self.viewer)
         if argv[:2] == ["gh", "api"]:
             # An incomplete provider diff without a verifiable merge base must fail closed.
             return ""
@@ -1252,11 +1257,72 @@ async def test_nightly_rejects_unverified_or_fork_pr(workspace, commands, monkey
     assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
 
 
-async def test_nightly_large_review_isolates_each_batch(workspace, commands, monkeypatch):
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"author": {"login": "another-user"}},
+        {"author": {"login": "owner", "is_bot": True}},
+        {"author": None},
+        {"commits": []},
+        {"commits": [{"oid": HEAD, "authors": [{"login": "owner"}, {"login": "another-user"}]}]},
+        {"commits": [{"oid": HEAD, "authors": [{}]}]},
+        {"commits": [{"oid": "0" * 40, "authors": [{"login": "owner"}]}]},
+        {"commits": [{"oid": HEAD, "authors": [{"login": "owner"}]}] * 100},
+    ],
+)
+async def test_desktop_refuses_unknown_authorship_before_diff_or_reservation(
+    workspace, commands, monkeypatch, change
+):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata.update(isCrossRepository=False, **change)
+    desktop = AsyncMock()
+    reader = AsyncMock(wraps=commands.run)
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", reader)
+    result = await run_review(workspace)
+    assert "signed-in account" in result["error"] and "another-user" not in str(result)
+    assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    assert [call.args[0][:3] for call in reader.await_args_list] == [
+        ["gh", "api", "user"],
+        ["gh", "pr", "view"],
+    ]
+    assert "author,commits" in reader.await_args_list[1].args[0][-1]
+    desktop.assert_not_awaited()
+
+
+async def test_nightly_requires_verified_viewer_and_rechecks_after_diff(workspace, commands, monkeypatch):
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+    calls = []
+
+    async def changed(argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "diff"]:
+            commands.metadata["commits"][0]["authors"] = [{"login": "stranger"}]
+        calls.append(argv[:3])
+        return await commands.run(argv, **kwargs)
+
+    desktop = AsyncMock()
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", changed)
+    commands.viewer["id"] = True
+    assert "signed-in" in (await run_review(workspace))["error"]
+    assert calls == [["gh", "api", "user"]]
+    commands.viewer["id"] = 123
+    assert "signed-in" in (await run_review(workspace))["error"]
+    assert calls[-3:] == [["gh", "pr", "view"], ["gh", "pr", "diff"], ["gh", "pr", "view"]]
+    assert not workspace[1].db.execute("SELECT 1 FROM pr_reviews WHERE started IS NOT NULL").fetchone()
+    desktop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("author_changed", [False, True])
+async def test_nightly_large_review_isolates_each_batch(workspace, commands, monkeypatch, author_changed):
+    from opswatch.dashboard import snapshot
+
     monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
     large_pr(commands)
     commands.metadata["isCrossRepository"] = False
     prompts, reports = [], {}
+    origin = "https://app.t3.codes/threads/11111111-1111-1111-1111-111111111111/"
 
     async def desktop(argv, *, stdin, **kwargs):
         if argv[1] == "--version":
@@ -1268,6 +1334,7 @@ async def test_nightly_large_review_isolates_each_batch(workspace, commands, mon
                 {
                     "thread": dict(
                         threadId=argv[3],
+                        link=origin + argv[3],
                         projectId="project",
                         status="completed",
                         providerInstanceId="codex",
@@ -1280,17 +1347,29 @@ async def test_nightly_large_review_isolates_each_batch(workspace, commands, mon
             )
         assert argv[2] == "start"
         prompts.append(stdin)
+        if author_changed:
+            commands.metadata["author"] = {"login": "collaborator"}
         output = dict(verdict="pass", findings=[], summary="OK")
         if "Quality" in argv[argv.index("--title") + 1]:
             output["security"] = CHECKS
-        identity = str(len(prompts))
+        identity = f"22222222-2222-2222-2222-{len(prompts):012d}"
         reports[identity] = json.dumps(output)
         return json.dumps(dict(status="completed", threadId=identity, runId="run-" + identity))
 
     monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
     result = await run_review(workspace)
+    if author_changed:
+        assert result["status"] == "blocked" and "signed-in" in result["error"]
+        assert len(prompts) == 2
+        return
     assert result["status"] == "passed", result
     assert len(prompts) == 6 and all(p.count("run_part_") == 1 for p in prompts)
+    assert "nightly_thread_history" not in result
+    job = snapshot(workspace[0], include_nightly=True)["pr_reviews"][0]
+    calls = job["nightly_thread_history"]
+    assert set(calls) == {"bugs", "quality"}
+    assert all([item["call"] for item in role] == [1, 2, 3] for role in calls.values())
+    assert len({item["path"] for role in calls.values() for item in role}) == 6
 
 
 async def test_nightly_timeout_warns_about_desktop(workspace, commands, monkeypatch):

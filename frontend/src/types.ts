@@ -153,9 +153,15 @@ export type NightlyThreads = Partial<
   Record<'coding' | 'bugs' | 'quality' | 'bugs2' | 'quality2', string>
 >;
 
-export interface ReviewFix {
-  nightly_threads?: NightlyThreads;
+export interface NightlyJob {
   id: string;
+  nightly_threads?: NightlyThreads;
+  nightly_thread_history?: Partial<
+    Record<keyof NightlyThreads, readonly { call: number; path: string }[]>
+  >;
+}
+
+export interface ReviewFix extends NightlyJob {
   status:
     | 'queued'
     | 'preparing'
@@ -177,11 +183,9 @@ export interface ReviewFix {
   commit_url?: string;
   updated: number;
 }
-export interface PullRequestReview {
+export interface PullRequestReview extends NightlyJob {
   pr_state?: 'merged' | 'closed' | null;
   open_observed_at?: number | null;
-  nightly_threads?: NightlyThreads;
-  id: string;
   fix?: { available: boolean; checks: number; job: ReviewFix | null };
   automatic?: boolean;
   superseded?: boolean;
@@ -254,9 +258,7 @@ export interface RepositoryScan {
   by_kind?: Partial<Record<ScanFinding['kind'], number>>;
   findings?: ScanFinding[];
 }
-export interface Repair {
-  nightly_threads?: NightlyThreads;
-  id: string;
+export interface Repair extends NightlyJob {
   incident: string;
   status: string;
   summary?: string;

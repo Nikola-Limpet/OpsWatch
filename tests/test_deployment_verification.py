@@ -2577,6 +2577,88 @@ def test_reviewed_sha_alone_without_merge_or_merged_head_stays_unknown(tmp_path)
     store.close()
 
 
+def test_prune_respects_merge_order_active_work_and_owner_decisions(tmp_path):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    old = int(time.time()) - 10 * 86400
+    with store.db as db:
+        for number, env, status, merged in (
+            (1, "production", "verified", 6),
+            (2, "production", "rolled_back", 8),
+            (3, "production", "recurred", 8),
+            (4, "production", "verified", 7),
+            (5, "production", "awaiting_deployment", 3),
+            (6, "staging", "verified", 1),
+            (7, "production", "recurred", 1),
+            (8, "production", "recurred", 2),
+        ):
+            repair, incident = f"RF-{number:04d}", f"OW-{number:04d}"
+            payload = {"merged_at": old + merged}
+            if status == "recurred":
+                payload["recurrence"] = {"incident_ref": incident, "auto_repair_paused": number != 8}
+                db.execute("INSERT INTO state VALUES (?,?)", (f"recurrence_alert:{repair}:{incident}", old))
+            db.execute(
+                "INSERT INTO repair_verifications VALUES (?,?, 'web',?,'http','availability',?,?,?)",
+                (repair, incident, env, status, old + number, json.dumps(payload)),
+            )
+        db.executemany(
+            "INSERT INTO known_working_revisions(target,environment,deployment_id,source,observed_at) "
+            "VALUES('web',?,?,'healthy_checks',?)",
+            [(env, f"dep-{i}", old + i) for i in range(30) for env in ("staging", "production")],
+        )
+    store.set("recurrence_alert:RF-0001:OW-4444", old)
+    store.set("deploy-first-seen:web:production", {"first_seen": old})
+    store.set("deploy-first-seen:web:staging", {"first_seen": old})
+    store.set("deploy-first-seen:retired:production", {"first_seen": old})
+    store.prune(1, targets=cfg.targets)
+    assert {row[0] for row in db.execute("SELECT repair_id FROM repair_verifications")} == {
+        "RF-0003",
+        "RF-0005",
+        "RF-0006",
+        "RF-0007",
+    }
+    assert store.get("recurrence_alert:RF-0003:OW-0003") == old
+    assert store.get("recurrence_alert:RF-0007:OW-0007") == old
+    assert not store.get("recurrence_alert:RF-0008:OW-0008")
+    assert not store.get("recurrence_alert:RF-0001:OW-4444")
+    assert store.get("deploy-first-seen:web:production")
+    assert not store.get("deploy-first-seen:web:staging")
+    assert not store.get("deploy-first-seen:retired:production")
+    assert db.execute("SELECT COUNT(*) FROM known_working_revisions").fetchone()[0] == 20
+    for env in ("production", "staging"):
+        assert [
+            r["deployment_id"] for r in VerificationTracker(cfg, store).working_revisions("web", env)
+        ] == [f"dep-{i}" for i in reversed(range(20, 30))]
+    store.close()
+
+
+def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp_path):
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    tracker = VerificationTracker(cfg, store)
+    now = time.time() - 7 * 86400
+    for i in range(3):
+        when = now + i * 1000
+        _create_merged_repair(cfg, store, now=when - 120)
+        store.set("heartbeat", when)
+        _observe_deployment(
+            store, cfg, deployment_id=f"dep-{i}", commit_sha=SHA_MERGED, now=when - 20, deployed_at=when - 20
+        )
+        _observe_probes_and_coverage(store, cfg, when)
+        assert tracker.reconcile(now=when)[0]["status"] == "verified"
+    assert len(tracker.list()) == 3
+    store.prune(1, targets=cfg.targets)
+    assert len(tracker.list()) == 1
+    store.close()
+    store = Store(cfg.data_dir)
+    tracker = VerificationTracker(cfg, store)
+    tracker.reconcile(target_id="web")
+    tracker.reconcile()
+    assert [row["repair_ref"] for row in tracker.list()] == ["RF-0003"]
+    assert store.db.execute("SELECT count(*) FROM repair_jobs").fetchone()[0] == 3
+    store.close()
+
+
 def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path):
     """Large history (>1000 merges) reconciles in bounded batches and skips unchanged writes."""
     cfg = _config(tmp_path)

@@ -380,7 +380,7 @@ class Service:
                     await retry_write(self._verify, max_attempts=6)
                     await self.external_heartbeat()
                     if self.store.get("last_prune", 0) < time.time() - 3600:
-                        self.store.prune(self.config.retention_days)
+                        self.store.prune(self.config.retention_days, targets=self.config.targets)
                         self.store.set("last_prune", time.time())
                 except sqlite3.OperationalError as error:
                     if not _database_busy(error):

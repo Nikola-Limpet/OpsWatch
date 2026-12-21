@@ -599,7 +599,9 @@ class Store:
                 (pattern, len(pattern), cutoff),
             )
 
-    def prune(self, retention_days: int):
+    def prune(self, retention_days: int, *, targets: list[Target] | None = None):
+        from .verification import prune_verifications
+
         cutoff = time.time() - retention_days * 86400
         with self.db:
             if self.db.execute("PRAGMA table_info(finding_feedback)").fetchone():
@@ -629,6 +631,7 @@ class Store:
                 "(SELECT 1 FROM incidents WHERE id=CAST(substr(state.name,17) AS INTEGER))"
             )
             self._prune_links(cutoff)
+            prune_verifications(self, cutoff, targets)
             self.db.execute("DELETE FROM audit WHERE created<?", (cutoff,))
             self.db.execute("DELETE FROM agent_runs WHERE created<?", (cutoff,))
             self.db.execute(

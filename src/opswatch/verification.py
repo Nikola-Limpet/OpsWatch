@@ -1611,6 +1611,83 @@ def public_verification_summary(record: dict | None) -> dict | None:
     return sanitize(result)
 
 
+def _deployment_key(target: Target) -> str:
+    return f"deploy-first-seen:{target.id}:{target_environment_id(target)}"
+
+
+def prune_verifications(store: Store, cutoff: float, targets: list[Target] | None):
+    """Run in Store.prune's transaction. Keep the winner that governs each recurrence pause."""
+    db = store.db
+    # A late owner acknowledgement can make an older merge look newer by update time.
+    # Use the same ordering as _merge_rank, including the numeric RF tie-break.
+    removed = db.execute(
+        """
+        DELETE FROM repair_verifications
+        WHERE updated<? AND status IN ('verified','rolled_back','recurred')
+        AND repair_id IN (
+            SELECT repair_id FROM (
+                SELECT repair_id, row_number() OVER (
+                    PARTITION BY target,environment,condition_key
+                    ORDER BY coalesce(json_extract(payload,'$.merged_at'),updated) DESC,
+                             CAST(substr(repair_id,4) AS INTEGER) DESC
+                ) AS position FROM repair_verifications
+            ) WHERE position>1
+        )
+        AND (status!='recurred' OR json_extract(payload,'$.recurrence.auto_repair_paused')=0)
+        """,
+        (cutoff,),
+    ).rowcount
+    if removed:
+        # Historical merged jobs remain in the repair audit log. A single watermark
+        # prevents re-importing expired, superseded verifications on every restart.
+        floor = max(cutoff, store.get("verification_history_cutoff", 0))
+        db.execute(
+            "INSERT OR REPLACE INTO state VALUES ('verification_history_cutoff',?)", (json.dumps(floor),)
+        )
+    db.execute("""
+        DELETE FROM known_working_revisions WHERE id IN (
+            SELECT id FROM (
+                SELECT id, row_number() OVER (
+                    PARTITION BY target,environment ORDER BY observed_at DESC,id DESC
+                ) AS position FROM known_working_revisions
+            ) WHERE position>10
+        )
+    """)
+    db.execute(
+        """
+        DELETE FROM state WHERE name GLOB 'recurrence_alert:*' AND CAST(value AS REAL)<?
+        AND name NOT IN (
+            SELECT 'recurrence_alert:'||repair_id||':'||json_extract(payload,'$.recurrence.incident_ref')
+            FROM repair_verifications WHERE status='recurred'
+            AND json_extract(payload,'$.recurrence.incident_ref') IS NOT NULL
+        )
+    """,
+        (cutoff,),
+    )
+    # A healthy deployment can stay live far longer than the retention window.
+    # Standalone maintenance without config falls back to recent deployment observations.
+    active = (
+        None
+        if targets is None
+        else {_deployment_key(t) for t in targets if t.enabled and applicable(t, "deployment")}
+    )
+    for (name,) in db.execute(
+        "SELECT name FROM state WHERE name GLOB 'deploy-first-seen:*' "
+        "AND json_extract(value,'$.first_seen')<?",
+        (cutoff,),
+    ).fetchall():
+        if active is None:
+            keep = db.execute(
+                "SELECT 1 FROM checks WHERE key='deployment' AND checked>=? "
+                "AND instr(?, 'deploy-first-seen:'||target||':')=1 LIMIT 1",
+                (cutoff, name),
+            ).fetchone()
+        else:
+            keep = name in active
+        if not keep:
+            db.execute("DELETE FROM state WHERE name=?", (name,))
+
+
 class VerificationTracker:
     """Persist deployment verification state, working revisions, and one-time recurrence alerts."""
 
@@ -1777,7 +1854,7 @@ class VerificationTracker:
 
     def _queue_recurrence_alert(self, record: dict, incident: dict, now: float) -> bool:
         recurrence = record.get("recurrence")
-        if not recurrence:
+        if not recurrence or recurrence.get("alerted_at"):
             return False
         key = f"recurrence_alert:{record['repair_ref']}:{incident['ref']}"
         claimed = self.store.db.execute(
@@ -1815,7 +1892,7 @@ class VerificationTracker:
                 (
                     f"log-poll:{target.id}:runtime-logs",
                     f"log-poll:{target.id}:http-logs",
-                    f"deploy-first-seen:{target.id}:{target_environment_id(target)}",
+                    _deployment_key(target),
                 )
             )
         if target_id is None:
@@ -1861,7 +1938,7 @@ class VerificationTracker:
                         and not active_rev.get("rollback")
                         and _deployment_environment_matches(target, active_rev)
                     ):
-                        seen_key = f"deploy-first-seen:{target.id}:{env_id}"
+                        seen_key = _deployment_key(target)
                         seen = state.get(seen_key)
                         dep_id = str(active_rev["deployment_id"])
                         if (
@@ -1950,6 +2027,7 @@ class VerificationTracker:
 
         # Limit reconciliation work to unsaved repairs and the latest merge per (target, env, key).
         relevant_jobs: list[dict] = []
+        history_cutoff = self.store.get("verification_history_cutoff", 0)
         for job in jobs:
             ev = job.get("evidence") or {}
             tgt_id, key = ev.get("target"), ev.get("key")
@@ -1960,7 +2038,7 @@ class VerificationTracker:
                 latest_merged_by_condition.get((tgt_id, rec_env_id, key)) if rec_env_id is not None else None
             )
             is_latest = bool(winner and winner[1] == job["id"])
-            if job["id"] not in saved_verifications or is_latest:
+            if is_latest or (job["id"] not in saved_verifications and _merge_rank(job)[0] >= history_cutoff):
                 relevant_jobs.append(job)
 
         # Process bounded batches so write transactions remain short and never exceed parameter limits.

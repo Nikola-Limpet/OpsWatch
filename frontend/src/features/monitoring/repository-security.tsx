@@ -31,12 +31,14 @@ const kinds = {
   dependency: 'Dependency',
   configuration: 'Configuration',
   workflow: 'Workflow',
+  asset: 'Image or font',
 };
 const kindCounts = {
   credential: ['possible credential', 'possible credentials'],
   dependency: ['dependency', 'dependencies'],
   configuration: ['configuration', 'configuration'],
   workflow: ['workflow', 'workflow'],
+  asset: ['asset', 'assets'],
 } as const;
 
 function findingKey(item: ScanFinding) {
@@ -241,6 +243,13 @@ function Coverage({ scan }: { readonly scan: RepositoryScan }) {
           {files - omitted} of {files} tracked entries submitted ·{' '}
           {scan.binary_files} binary · {scan.configs} configuration targets
         </p>
+        {scan.checked_assets ? (
+          <p className="muted">
+            {scan.checked_assets} image and font{' '}
+            {scan.checked_assets === 1 ? 'file' : 'files'} checked for header,
+            size and Git mode
+          </p>
+        ) : null}
         <p>
           {scan.packages} package entries · {scan.checked_manifests} of{' '}
           {scan.manifests} dependency inputs returned versions

@@ -205,6 +205,40 @@ it('keeps partial coverage visible while filtering one ranked finding at a time'
   expect(screen.getByText('web/package-lock.json')).toBeVisible();
 });
 
+it('filters image or font findings and explains the checks performed', async () => {
+  const user = await mount([
+    {
+      ...report,
+      checked_assets: 2,
+      by_kind: { asset: 1, dependency: 1 },
+      findings: [
+        {
+          kind: 'asset',
+          severity: 'high',
+          rule: 'ASSET-CODE',
+          path: 'kit/logo.png',
+          title: 'Check the source.',
+        },
+        report.findings![1],
+      ],
+    },
+  ]);
+  expect(screen.getByText(/2 image and font files checked/)).toBeVisible();
+  expect(screen.getByText('1 asset')).toBeVisible();
+  await choose(
+    screen.getByLabelText('Security category'),
+    'Image or font',
+    user,
+  );
+  const results = within(
+    screen.getByRole('list', { name: 'Repository findings' }),
+  );
+  expect(results.getAllByRole('listitem')).toHaveLength(1);
+  expect(results.getByText('kit/logo.png')).toBeVisible();
+  expect(results.getByText('ASSET-CODE')).toBeVisible();
+  expect(results.queryByRole('link')).toBeNull();
+});
+
 it('distinguishes historical evidence from a failed rescan and reports outdated advisory data', async () => {
   const user = await mount([
     {

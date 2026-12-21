@@ -232,7 +232,7 @@ export interface PullRequestReview extends NightlyJob {
   error?: string | null;
 }
 export interface ScanFinding {
-  kind: 'dependency' | 'configuration' | 'credential' | 'workflow';
+  kind: 'dependency' | 'configuration' | 'credential' | 'workflow' | 'asset';
   severity: 'critical' | 'high' | 'medium' | 'low' | 'unknown';
   rule: string;
   path: string;
@@ -255,6 +255,7 @@ export interface RepositoryScan {
   files?: number;
   omitted_files?: number;
   binary_files?: number;
+  checked_assets?: number;
   configs?: number;
   database_updated?: number | null;
   manifests?: number;

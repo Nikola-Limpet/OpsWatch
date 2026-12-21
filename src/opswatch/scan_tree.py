@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .process import run
 from .repairs import GITHUB_GIT, _github_environment, repair_environment
+from .scan_assets import AssetChecks
 
 MAX_FILES = 50_000
 MAX_FILE = 16 * 1024**2
@@ -35,6 +36,7 @@ class Tree:
     paths: set[str] = field(default_factory=set)
     binary: int = 0
     skipped: Counter[str] = field(default_factory=Counter)
+    assets: AssetChecks = field(default_factory=AssetChecks)
 
     @property
     def omitted(self):
@@ -90,7 +92,7 @@ def _safe_path(name):
 
 def _write_blobs(tree, output, batch, raw):
     offset = 0
-    for sha, name, size in batch:
+    for sha, name, size, executable in batch:
         end = raw.index(b"\n", offset)
         if raw[offset:end] != f"{sha} blob {size}".encode():
             raise ValueError("Could not verify a repository object.")
@@ -102,6 +104,7 @@ def _write_blobs(tree, output, batch, raw):
         if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
             tree.skipped["Git LFS pointers"] += 1
             continue
+        tree.assets.inspect(name, executable, content)
         path = output / name
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as stream:
@@ -145,7 +148,7 @@ async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree
             cwd=repository,
             env=_LOCAL,
             binary=True,
-            stdin="".join(f"{sha}\n" for sha, _, _ in batch),
+            stdin="".join(f"{item[0]}\n" for item in batch),
             stdout_limit=sum(item[2] + 100 for item in batch),
         )
         await asyncio.to_thread(_write_blobs, tree, output, batch, raw)
@@ -169,11 +172,13 @@ async def materialize(repository: Path, output: Path, ref: str = "HEAD") -> Tree
             continue
         if not 0 <= length <= MAX_FILE or used + length > MAX_TREE:
             tree.skipped["size limits"] += 1
+            if length > MAX_FILE:
+                tree.assets.inspect(name, mode == "100755", None)
             continue
         if batch and (size + length > MAX_FILE or len(batch) >= 512):
             await flush()
             size = 0
-        batch.append((sha, name, length))
+        batch.append((sha, name, length, mode == "100755"))
         size += length
         used += length
     if batch:

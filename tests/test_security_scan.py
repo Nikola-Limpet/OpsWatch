@@ -11,6 +11,7 @@ import pytest
 
 from opswatch import scan_tree, security_scan
 from opswatch.cli import parser
+from opswatch.repository_scans import relay_scan
 from opswatch.scan_report import MAX_DB_AGE, summarize
 from opswatch.scan_tree import Tree, fetch_repository, materialize
 from opswatch.security_scan import ScanFailure, inspect_tree, scan_command
@@ -103,6 +104,74 @@ async def test_snapshot_uses_only_pinned_objects_even_with_filters_and_staged_ch
     assert not (tmp_path / "executed").exists()
     assert not (out / "link").exists() and not (out / "module").exists()
     assert summarize(DOCUMENT, tree, out, time.time())["status"] == "partial"
+
+
+async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(tmp_path, monkeypatch):
+    repo, out = tmp_path / "repo", tmp_path / "tree"
+    webp = b"RIFF" + (12).to_bytes(4, "little") + b"WEBPVP8L" + b"\0" * 4
+    font = b"wOF2" + b"\0" * 4 + (48).to_bytes(4, "big") + b"\0" * 36
+    make_repository(
+        repo,
+        {
+            "private/logo.PNG": b"\x7fELF\0" + SENSITIVE.encode(),
+            "icon.webp": webp,
+            "other.webp": webp + b"\0",
+            "font.woff2": font,
+            "broken.woff2": font[:-1],
+            "wrong.woff": font,
+            "empty.gif": b"",
+            "huge.ttf": b"x" * 300,
+            "large.jpg": b"version https://git-lfs.github.com/spec/v1\nsize 500",
+            "tool": b"\x7fELF\0",
+        },
+    )
+    git(repo, "update-index", "--chmod=+x", "icon.webp")
+    git(repo, "commit", "-qm", "mode")
+    pinned = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-index", "--chmod=-x", "icon.webp")
+    (repo / "private/logo.PNG").write_bytes(b"replacement")
+    monkeypatch.setattr(scan_tree, "MAX_FILE", 256)
+    tree = await materialize(repo, out, pinned)
+    assert not (out / "icon.webp").stat().st_mode & 0o111
+    report = summarize(DOCUMENT, tree, out, time.time())
+    assert report["status"] == "partial" and report["omitted_files"] == 2
+    assert report["checked_assets"] == 7
+    # The embedded test marker must still reach the independent credential check.
+    assert report["by_kind"] == {"asset": 7, "credential": 1}
+    assert {(f["path"], f["rule"]) for f in report["findings"] if f["kind"] == "asset"} == {
+        ("private/logo.PNG", "ASSET-CODE"),
+        ("icon.webp", "ASSET-MODE"),
+        ("other.webp", "ASSET-SIZE"),
+        ("broken.woff2", "ASSET-SIZE"),
+        ("wrong.woff", "ASSET-HEADER"),
+        ("empty.gif", "ASSET-HEADER"),
+        ("huge.ttf", "ASSET-LIMIT"),
+    }
+    assert report["findings"][0]["severity"] == "high" and report["findings"][0]["rule"] == "ASSET-CODE"
+    assert SENSITIVE not in json.dumps(report)
+    assert "7 image and font files" in security_scan._text(report)
+    summary = relay_scan(report)
+    assert summary["checked_assets"] == 7 and summary["by_kind"] == report["by_kind"]
+    assert "private/logo" not in json.dumps(summary) and "ASSET-CODE" not in json.dumps(summary)
+
+
+@pytest.mark.parametrize(
+    "name,prefix",
+    [
+        ("pixel.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        ("photo.jpeg", b"\xff\xd8\xff\xe1"),
+        ("pixel.gif", b"GIF89a"),
+        ("note.ttf", b"\0\x01\0\0"),
+        ("note.otf", b"OTTO"),
+        ("note.woff", b"wOFF" + b"\0" * 4 + (44).to_bytes(4, "big")),
+    ],
+)
+def test_asset_headers_are_checked_without_rendering(tmp_path, name, prefix):
+    tree = Tree(HEAD, 1)
+    tree.assets.inspect(name, False, prefix.ljust(44, b"\0"))
+    assert tree.assets.checked == 1 and not tree.assets.issues
+    tree.assets.inspect(name, False, b"#!/bin/false")
+    assert tree.assets.issues == [(name, "ASSET-CODE")]
 
 
 @pytest.mark.parametrize(

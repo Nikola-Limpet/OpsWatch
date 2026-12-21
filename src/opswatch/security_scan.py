@@ -245,6 +245,8 @@ def _text(report):
         f"{report['packages']} package entries · {report['checked_manifests']} of "
         f"{report['manifests']} dependency inputs returned versions",
     ]
+    if report.get("checked_assets"):
+        lines.append(f"{report['checked_assets']} image and font files checked for header, size and Git mode")
     if updated := report["database_updated"]:
         lines.append(f"Advisory database · {datetime.fromtimestamp(updated, UTC).isoformat()}")
     for inventory in report["inventory"]:

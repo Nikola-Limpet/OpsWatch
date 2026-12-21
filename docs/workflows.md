@@ -191,7 +191,12 @@ Missing data or a database over 48 hours old produces partial coverage. Missing 
 tools, invalid results and timeouts produce a failed scan. Git LFS pointers, symlinks,
 submodules, unsupported paths, files over 16 MiB and entries beyond 50,000 files or
 512 MiB are counted as omissions. Very large Git trees and reports can fail the scan.
-Binary files are submitted but text checks have limited coverage on binaries.
+The worker also compares image and font headers with file extensions, checks minimum
+header sizes and flags Git execute permissions. This covers PNG, JPEG, GIF, WebP, BMP,
+ICO, WOFF, WOFF2, TTF, OTF and TTC. WebP and WOFF files also get a declared-length
+check. Filter by **Image or font** to inspect a mismatch locally. The worker reads
+committed bytes without rendering them. These checks cannot establish that a binary
+is safe to open, and text checks have limited coverage on binaries.
 
 The dashboard shows the latest 20 visible jobs plus active work and the most recent
 retained result per repository. Local storage keeps 100 recent jobs, active work and

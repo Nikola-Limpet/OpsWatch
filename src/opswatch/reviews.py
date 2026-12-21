@@ -263,7 +263,9 @@ class PullRequests:
             if attempt:
                 raise ValueError("Conflicting pull request states. Retry after GitHub refreshes.")
 
-    def record_state(self, github, number, state, observed_ns, *, since=None, review_id=None, fix_id=None):
+    def record_state(
+        self, github, number, state, observed_ns, *, since=None, mapping=None, review_id=None, fix_id=None
+    ):
         """Order observations by request start, including unchanged state and older revisions."""
         if state not in ("OPEN", "MERGED", "CLOSED"):
             return
@@ -271,6 +273,8 @@ class PullRequests:
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
             if since is not None and read_state(db, AUTO_SINCE) != since:
+                return
+            if mapping is not None and mapping not in self._refresh_mappings():
                 return
             if (
                 review_id is not None
@@ -313,11 +317,14 @@ class PullRequests:
 
         return value or "open"
 
-    async def _refresh_targets(self, open_keys):
-        """Process inventory matches immediately and rotate the bounded direct lookup budget."""
+    def _refresh_mappings(self):
         scope = self.store.get(ACCOUNT)
         repos = account_targets(scope).values() if scope else self.destinations()
-        mapped = [[repo.id, repo.github, repo.base] for repo in repos]
+        return {(repo.id, repo.github, repo.base) for repo in repos}
+
+    async def _refresh_targets(self, open_keys):
+        """Process inventory matches immediately and rotate the bounded direct lookup budget."""
+        mapped = list(self._refresh_mappings())
         database = self.store.directory / "opswatch.sqlite3"
         return await asyncio.to_thread(
             self._read_targets, database.as_uri() + "?mode=ro", mapped, open_keys, self._state_cursor
@@ -349,13 +356,14 @@ class PullRequests:
                ORDER BY (github, number) <= (?, ?), github, number""",
             (json.dumps(mapped), cursor_repo, cursor_number),
         )
+        mappings = {mapping[0]: mapping for mapping in mapped}
         matches, direct = [], []
         for github, number, repository in rows:
             key = (github, number)
             if key in open_keys:
-                matches.append(key)
+                matches.append((key, mappings[repository]))
             elif len(direct) < STATE_LOOKUPS_PER_SCAN:
-                direct.append((key, repository))
+                direct.append((key, mappings[repository]))
         return matches, direct
 
     async def _apply_inventory(self, matches, open_keys, since):
@@ -364,15 +372,17 @@ class PullRequests:
                 db.execute(BEGIN_IMMEDIATE)
                 if read_state(db, AUTO_SINCE) != since:
                     return
-                for key in batch:
-                    self._record_locked(*key, None, open_keys[key])
+                current = self._refresh_mappings()
+                for key, mapping in batch:
+                    if mapping in current:
+                        self._record_locked(*key, None, open_keys[key])
             # Let cancellation and heartbeats run only after releasing the write lock.
             await asyncio.sleep(0)
 
-    async def _refresh_one(self, repository, key, since, env):
+    async def _refresh_one(self, mapping, key, since, env):
         github, number = key
-        repo, _ = self.destination(repository)
-        if repo.github.casefold() != github:
+        repo, _ = self.destination(mapping[0])
+        if (repo.id, repo.github, repo.base) != mapping or repo.github.casefold() != github:
             raise ValueError("Repository mapping changed")
         lookup_ns = time.time_ns()
         raw = await run(
@@ -386,7 +396,7 @@ class PullRequests:
             raise ValueError("Unexpected PR identity")
         if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
             raise ValueError("Unexpected PR state")
-        self.record_state(github, number, info["state"], lookup_ns, since=since)
+        self.record_state(github, number, info["state"], lookup_ns, since=since, mapping=mapping)
 
     async def refresh_states(self, open_keys, since):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
@@ -394,12 +404,12 @@ class PullRequests:
         failures = 0
         matches, direct = await self._refresh_targets(open_keys)
         await self._apply_inventory(matches, open_keys, since)
-        for key, repository in direct:
+        for key, mapping in direct:
             if self.store.get(AUTO_SINCE) != since:
                 break
             try:
                 self._state_cursor = key
-                await self._refresh_one(repository, key, since, env)
+                await self._refresh_one(mapping, key, since, env)
             except (ValueError, OSError, RuntimeError):
                 failures += 1
         if failures:

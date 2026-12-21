@@ -515,6 +515,35 @@ async def test_restarted_scan_discards_inflight_lookup(flow, monkeypatch):
     assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] is None
 
 
+async def test_disabled_target_discards_inflight_merge(flow, monkeypatch):
+    flow.store.set(AUTO_SINCE, 123)
+
+    async def view(*args, **kwargs):
+        flow.config.targets[0].enabled = False
+        return json.dumps({**flow.pull, "state": "MERGED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await flow.jobs.requests.refresh_states({}, 123)
+    assert not flow.config.targets[0].enabled
+    assert flow.store.get(AUTO_SINCE) == 123
+    row = flow.store.db.execute("SELECT pr_state,pr_observed_ns FROM pr_reviews").fetchone()
+    assert tuple(row) == (None, None)
+
+
+async def test_inventory_rechecks_account_mapping_before_reopening(flow):
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    flow.store.set(ACCOUNT, {"account": "owner", "repositories": ["owner/web"]})
+    requests.record_state("owner/web", 10, "CLOSED", 10)
+    keys = {("owner/web", 10): 20}
+    matches, _ = await requests._refresh_targets(keys)
+    assert matches
+    flow.store.set(ACCOUNT, {"account": "owner", "repositories": ["owner/other"]})
+    await requests._apply_inventory(matches, keys, 123)
+    row = flow.store.db.execute("SELECT pr_state,pr_observed_ns FROM pr_reviews").fetchone()
+    assert tuple(row) == ("closed", 10)
+
+
 async def test_failed_lookup_is_counted_without_exposing_output(flow, monkeypatch, caplog):
     flow.store.set(AUTO_SINCE, 123)
     flow.save_review("web", 11)

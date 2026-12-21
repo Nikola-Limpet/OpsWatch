@@ -844,8 +844,10 @@ async def test_merged_receipt_and_deployment_tracking_survive_brief_locks(
         await worker.reconcile_pr()
     job = worker.jobs.get(ref)
     assert len(calls) == 1
-    assert job["status"] == "merged" and job["merged_at"] > 0
-    assert job["merge_commit_sha"] == "d" * 40 and job["merged_head_sha"] == "c" * 40
+    assert job["status"] == "merged"
+    assert job["merged_at"] > 0
+    assert job["merge_commit_sha"] == "d" * 40
+    assert job["merged_head_sha"] == "c" * 40
     assert (
         worker.store.db.execute(
             "SELECT count(*) FROM repair_verifications WHERE repair_id=?", (ref,)

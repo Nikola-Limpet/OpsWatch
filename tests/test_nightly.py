@@ -123,7 +123,8 @@ async def test_offline_coding_stops_before_checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(flow.worker, "_checkout", checkout)
     try:
         result = await flow.execute()
-        assert "Nightly" in result["error"] and "private" not in result["error"]
+        assert "Nightly" in result["error"]
+        assert "private" not in result["error"]
         checkout.assert_not_awaited()
     finally:
         flow.store.close()

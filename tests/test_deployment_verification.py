@@ -934,7 +934,8 @@ async def test_target_poll_retries_only_verification_and_never_initializes_schem
     assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 75
     assert not any("CREATE " in sql.upper() for sql in statements)
     reads = [sql for sql in statements if sql.startswith("SELECT * FROM checks")]
-    assert len(reads) > 1 and all("WHERE target='web'" in sql for sql in reads)
+    assert len(reads) > 1
+    assert all("WHERE target='web'" in sql for sql in reads)
     tracker = VerificationTracker(cfg, store)
     assert tracker.get("RF-0001")["status"] == "verified"
     assert tracker.reconcile(target_id="removed") == []
@@ -2754,7 +2755,8 @@ def test_recovery_before_rollout_requires_manual_evidence_even_after_fresh_probe
             _observe_probes_and_coverage(store, cfg, checked)
             (record,) = VerificationTracker(cfg, store).reconcile(now=checked)
             assert record["status"] == "manual_verification_required"
-            assert record["verified_at"] is None and record["manual_verification_required"]
+            assert record["verified_at"] is None
+            assert record["manual_verification_required"]
             assert "before deployment" in record["manual_verification_reason"]
             _, saved = verification.load_read_only_timelines(
                 store.db, cfg, [], checked, repair_ids=[job["id"]]
@@ -2993,7 +2995,8 @@ def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_
     before_changes = store.db.total_changes
     second = tracker.reconcile(now=now + 5)
     assert len(second) == len(decoded) == 10
-    assert 501 in decoded and 1041 not in decoded
+    assert 501 in decoded
+    assert 1041 not in decoded
     assert store.db.total_changes == before_changes
 
     # Both local and external writes invalidate the cached IDs. An unchanged
@@ -3013,7 +3016,8 @@ def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_
             decoded.clear()
             tracker.reconcile(now=now + 7)
             assert len(decoded) == 10
-            assert number in decoded and 501 not in decoded
+            assert number in decoded
+            assert 501 not in decoded
     finally:
         store.db.set_trace_callback(None)
 

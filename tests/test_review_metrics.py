@@ -44,8 +44,10 @@ def test_unsupported_or_ambiguous_receipts_are_unmeasured(events):
     metrics = ReviewMetrics(calls=1)
     metrics.count_usage(events)
     data = parse_metrics(metrics.record("passed", 5, review_metrics.time.monotonic(), 4))
-    assert data["calls"] == 1 and "usage_calls" not in data
-    assert "input_tokens" not in data and "queue_wait_ms" not in data
+    assert data["calls"] == 1
+    assert "usage_calls" not in data
+    assert "input_tokens" not in data
+    assert "queue_wait_ms" not in data
 
 
 def test_timing_boundaries_and_combined_receipts(monkeypatch):
@@ -56,15 +58,21 @@ def test_timing_boundaries_and_combined_receipts(monkeypatch):
     assert metrics.record("queued", 100, 50, 115) is None
     for start in (False, None, "x", float("nan"), 2**1024):
         damaged_clock = parse_metrics(metrics.record("changes_requested", start, 50, 115))
-        assert "queue_wait_ms" not in damaged_clock and "to_findings_ms" not in damaged_clock
+        assert "queue_wait_ms" not in damaged_clock
+        assert "to_findings_ms" not in damaged_clock
     data = parse_metrics(metrics.record("changes_requested", 100, 50, 115))
     assert (data["queue_wait_ms"], data["elapsed_ms"], data["to_findings_ms"]) == (15000, 1250, 16250)
-    assert data["usage_calls"] == 2 and data["output_tokens"] == 14
-    assert data["input_tokens"] == 30 and data["cached_input_tokens"] == 10
+    assert data["usage_calls"] == 2
+    assert data["output_tokens"] == 14
+    assert data["input_tokens"] == 30
+    assert data["cached_input_tokens"] == 10
     for damaged in ({"usage_calls": 4}, {"cached_input_tokens": 31}, {"input_tokens": "private"}):
         parsed = parse_metrics(json.dumps({**data, **damaged, "queue_wait_ms": False, "body": "private"}))
-        assert "usage_calls" not in parsed and "output_tokens" not in parsed and "queue_wait_ms" not in parsed
-        assert parsed["elapsed_ms"] == 1250 and "private" not in str(parsed)
+        assert "usage_calls" not in parsed
+        assert "output_tokens" not in parsed
+        assert "queue_wait_ms" not in parsed
+        assert parsed["elapsed_ms"] == 1250
+        assert "private" not in str(parsed)
 
 
 def test_nightly_calls_are_counted_without_borrowing_another_calls_tokens():
@@ -74,6 +82,8 @@ def test_nightly_calls_are_counted_without_borrowing_another_calls_tokens():
     metrics.count_usage(RECEIPT)
     raw = metrics.record("passed", 1, review_metrics.time.monotonic(), 1)
     result = parse_metrics(raw)
-    assert result["calls"] == 2 and result["nightly_calls"] == 1 and result["usage_calls"] == 1
+    assert result["calls"] == 2
+    assert result["nightly_calls"] == 1
+    assert result["usage_calls"] == 1
     assert "usage_calls" not in parse_metrics(json.dumps({**result, "usage_calls": 2}))
     assert parse_metrics(raw.replace('"calls":', '"calls":1,"calls":')) is None

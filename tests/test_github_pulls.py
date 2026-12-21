@@ -104,7 +104,8 @@ async def test_signatures_require_exact_revision_and_personal_signer(signature_r
     args = fetch.await_args.args[0]
     assert args[:3] == ["gh", "api", "graphql"]
     assert args[-6:] == ["-f", "owner=owner", "-f", "name=web", "-F", "number=17"]
-    assert "wasSignedByGitHub" in args[4] and "signer { login databaseId }" in args[4]
+    assert "wasSignedByGitHub" in args[4]
+    assert "signer { login databaseId }" in args[4]
 
 
 def pull(number, offset=0, **fields):

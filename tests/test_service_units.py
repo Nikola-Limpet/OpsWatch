@@ -36,8 +36,10 @@ async def test_services_escape_paths_without_starting_or_overwriting(
     if command == "scan-db":
         timer = unit.with_suffix(".timer")
         assert timer.stat().st_mode & 0o777 == 0o600
-        assert "Type=oneshot" in text and "Restart=" not in text
-        assert "OnCalendar=daily" in timer.read_text() and "Persistent=true" in timer.read_text()
+        assert "Type=oneshot" in text
+        assert "Restart=" not in text
+        assert "OnCalendar=daily" in timer.read_text()
+        assert "Persistent=true" in timer.read_text()
         units.append(str(timer))
     if shutil.which("systemd-analyze"):
         checked = subprocess.run(
@@ -63,6 +65,8 @@ async def test_existing_scan_timer_preserved_without_orphan_service(tmp_path, mo
     timer = tmp_path / ".config/systemd/user/opswatch-scan-db.timer"
     timer.parent.mkdir(parents=True)
     timer.write_text("existing")
+    args = parser().parse_args(["install-scan-db-timer"])
     with pytest.raises(ValueError, match="timer already exists"):
-        await execute(parser().parse_args(["install-scan-db-timer"]), None, None)
-    assert timer.read_text() == "existing" and not timer.with_suffix(".service").exists()
+        await execute(args, None, None)
+    assert timer.read_text() == "existing"
+    assert not timer.with_suffix(".service").exists()

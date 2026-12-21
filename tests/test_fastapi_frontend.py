@@ -68,7 +68,8 @@ async def test_react_routes_and_assets_preserve_csrf_and_reject_arbitrary_files(
             nonces.add(nonce)
             policy = page.headers["content-security-policy"]
             assert f"style-src 'self' 'nonce-{nonce}';" in policy
-            assert "script-src 'self';" in policy and "unsafe-inline" not in policy
+            assert "script-src 'self';" in policy
+            assert "unsafe-inline" not in policy
             assert page.headers["cache-control"] == "no-store"
         assert "nonce-" not in (await client.get("/api/csrf")).headers["content-security-policy"]
         assert (await client.get("/assets/app.js")).text == "/* compiled react entry */"

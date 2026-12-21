@@ -24,8 +24,10 @@ def test_exclusions_separate_binary_and_locally_filtered_files_without_disclosin
     output = prepare_review(raw, allow_partial=True)
     counts = output.progress(1)
     assert counts["binary_files"] == counts["filtered_files"] == 1
-    assert counts["omitted_files"] == 2 and output.batches == (VISIBLE,)
-    assert "asset.bin" not in str(counts) and ".env" not in str(counts)
+    assert counts["omitted_files"] == 2
+    assert output.batches == (VISIBLE,)
+    assert "asset.bin" not in str(counts)
+    assert ".env" not in str(counts)
     with pytest.raises(ValueError, match="safe complete review"):
         prepare_review(raw, allow_partial=False)
 
@@ -46,7 +48,8 @@ def test_each_patch_uses_one_fresh_set_of_private_values(monkeypatch):
         monkeypatch.setenv("EXAMPLE_TEST_SECRET", value)
         raw = "".join(patch(f"part_{i}.py", f'+name = "{value}"\n+safe()') for i in range(60))
         result = prepare_review(raw, allow_partial=True)
-        assert result.files == 60 and result.masked_lines == 60
+        assert result.files == 60
+        assert result.masked_lines == 60
         assert value not in str(result)
         assert result.batches[0].count("+safe()") == 60
     assert captured == 2
@@ -197,17 +200,23 @@ def test_three_batches_compact_only_at_complete_hunk_boundaries_after_filtering(
     two = "@@ -88 +94,2 @@\n-earlier()\n+" + "c" * 39000 + f'\n+log("{SECRET}")\n'
     raw = first + header + one + two + last
     report = prepare_review(raw, allow_partial=True)
-    assert report.files == 3 and report.masked_lines == 1 and report.omitted_files == 0
-    assert not report.elided and report.limited
+    assert report.files == 3
+    assert report.masked_lines == 1
+    assert report.omitted_files == 0
+    assert not report.elided
+    assert report.limited
     assert report.batches == (
         first + header + one,
         header + two.replace(f'log("{SECRET}")', "[line omitted]") + last,
     )
     assert all(len(batch.encode()) <= MAX_PATCH_BYTES for batch in report.batches)
     a, b = map(visible_lines, report.batches)
-    assert a["middle.py", 10] == {"LEFT"} and a["middle.py", 11] == {"RIGHT"}
-    assert b["middle.py", 88] == {"LEFT"} and b["middle.py", 94] == {"RIGHT"}
-    assert a.keys().isdisjoint(b) and ("middle.py", 95) not in b
+    assert a["middle.py", 10] == {"LEFT"}
+    assert a["middle.py", 11] == {"RIGHT"}
+    assert b["middle.py", 88] == {"LEFT"}
+    assert b["middle.py", 94] == {"RIGHT"}
+    assert a.keys().isdisjoint(b)
+    assert ("middle.py", 95) not in b
     with pytest.raises(ValueError, match="single-review limit"):
         prepare_review(raw, allow_partial=False)
 
@@ -613,7 +622,8 @@ def test_closed_expression_is_entirely_hidden_while_neighbors_survive(name, code
     result = prepare_review(raw, allow_partial=True)
     assert result.batches == (raw.replace(code, "[line omitted]"),)
     assert "sensitive-input" not in str(result)
-    assert result.masked_lines == 1 and result.limited
+    assert result.masked_lines == 1
+    assert result.limited
     with pytest.raises(ValueError):
         prepare_review(raw, allow_partial=False)
 
@@ -674,7 +684,8 @@ def test_subscript_writes_are_screened_in_source_and_reports(key):
 def test_generic_types_and_control_flow_never_bypass_independent_provider_detection():
     code = "function canAccess(token: Record<string, " + "ghp_" + SECRET + ">): Promise<Auth | null> {"
     result = prepare_review(patch("helpers.ts", f"+{code}\n+    keep()") + VISIBLE, allow_partial=True)
-    assert result.flagged_files == 1 and SECRET not in str(result)
+    assert result.flagged_files == 1
+    assert SECRET not in str(result)
 
 
 @pytest.mark.parametrize(
@@ -697,7 +708,9 @@ def test_auth_reference_cannot_exempt_defaults_comments_or_configured_values(nam
     with pytest.raises(ValueError):
         prepare_review(raw, allow_partial=False)
     visible = prepare_review(raw + VISIBLE, allow_partial=True)
-    assert visible.limited and "PrivateValue" not in str(visible) and "sensitive-input" not in str(visible)
+    assert visible.limited
+    assert "PrivateValue" not in str(visible)
+    assert "sensitive-input" not in str(visible)
 
 
 @pytest.mark.parametrize("name", ["package-lock.json", "dist/app.min.js"])

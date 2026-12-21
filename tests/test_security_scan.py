@@ -134,7 +134,8 @@ async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(t
     tree = await materialize(repo, out, pinned)
     assert not (out / "icon.webp").stat().st_mode & 0o111
     report = summarize(DOCUMENT, tree, out, time.time())
-    assert report["status"] == "partial" and report["omitted_files"] == 2
+    assert report["status"] == "partial"
+    assert report["omitted_files"] == 2
     assert report["checked_assets"] == 7
     # The embedded test marker must still reach the independent credential check.
     assert report["by_kind"] == {"asset": 7, "credential": 1}
@@ -147,12 +148,15 @@ async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(t
         ("empty.gif", "ASSET-HEADER"),
         ("huge.ttf", "ASSET-LIMIT"),
     }
-    assert report["findings"][0]["severity"] == "high" and report["findings"][0]["rule"] == "ASSET-CODE"
+    assert report["findings"][0]["severity"] == "high"
+    assert report["findings"][0]["rule"] == "ASSET-CODE"
     assert SENSITIVE not in json.dumps(report)
     assert "7 image and font files" in security_scan._text(report)
     summary = relay_scan(report)
-    assert summary["checked_assets"] == 7 and summary["by_kind"] == report["by_kind"]
-    assert "private/logo" not in json.dumps(summary) and "ASSET-CODE" not in json.dumps(summary)
+    assert summary["checked_assets"] == 7
+    assert summary["by_kind"] == report["by_kind"]
+    assert "private/logo" not in json.dumps(summary)
+    assert "ASSET-CODE" not in json.dumps(summary)
 
 
 @pytest.mark.parametrize(
@@ -169,7 +173,8 @@ async def test_asset_checks_use_pinned_git_mode_and_blob_without_exposing_data(t
 def test_asset_headers_are_checked_without_rendering(tmp_path, name, prefix):
     tree = Tree(HEAD, 1)
     tree.assets.inspect(name, False, prefix.ljust(44, b"\0"))
-    assert tree.assets.checked == 1 and not tree.assets.issues
+    assert tree.assets.checked == 1
+    assert not tree.assets.issues
     tree.assets.inspect(name, False, b"#!/bin/false")
     assert tree.assets.issues == [(name, "ASSET-CODE")]
 
@@ -415,14 +420,17 @@ async def test_scan_reviewed_commit_without_switching_branches(tmp_path, monkeyp
     args = ["scan-repo", str(repo), "--json", "--commit"]
     assert await scan_command(parser().parse_args([*args, reviewed.upper()])) == 0
     assert json.loads(capsys.readouterr().out)["head_sha"] == reviewed
-    assert manifest.read_text() == "working copy" and git(repo, "rev-parse", "HEAD") == head
+    assert manifest.read_text() == "working copy"
+    assert git(repo, "rev-parse", "HEAD") == head
 
     git(repo, "tag", "--no-sign", "-a", "release", "-m", "fixture", reviewed)
     for invalid in (git(repo, "rev-parse", "release"), git(repo, "rev-parse", "HEAD^{tree}"), "b" * 40):
         assert await scan_command(parser().parse_args([*args, invalid])) == 2
         doc = json.loads(capsys.readouterr().out)
-        assert doc["status"] == "failed" and "requested commit" in doc["error"]
-        assert invalid not in str(doc) and str(tmp_path) not in str(doc)
+        assert doc["status"] == "failed"
+        assert "requested commit" in doc["error"]
+        assert invalid not in str(doc)
+        assert str(tmp_path) not in str(doc)
     scanner.assert_awaited_once()
 
 
@@ -786,9 +794,11 @@ def test_ci_proves_the_revision_without_replacing_a_diverged_merge_tree(tmp_path
     )
     assert git(repo, "rev-parse", "HEAD^{tree}") == tree
     if case in {"dirty", "missing"}:
-        assert result.returncode != 0 and git(repo, "rev-parse", "HEAD") == event
+        assert result.returncode != 0
+        assert git(repo, "rev-parse", "HEAD") == event
     else:
         expected = event if case == "diverged" else candidate
-        assert result.returncode == 0 and git(repo, "rev-parse", "HEAD") == expected
+        assert result.returncode == 0
+        assert git(repo, "rev-parse", "HEAD") == expected
         assert result.stdout.startswith(f"sha={expected} dirty=false tree={tree}")
         assert f"event={event} candidate={candidate}" in result.stdout

@@ -170,14 +170,19 @@ def test_sanitizing_batch_forgets_credentials_and_mutable_state_even_on_failure(
     first = "synthetic-first-secret"
     second = "synthetic-rotated-secret"
     monkeypatch.setenv("TEST_SECRET", first)
-    with pytest.raises(RuntimeError), redact.sanitizing_batch():
-        assert sanitize(first) == "[redacted]"
-        assert sanitize(second) == second
-        assert sanitize(second, depth=7) == "[truncated]"
-        sample = {"detail": first}
-        sanitize(sample)["detail"] = "changed"
-        assert sanitize(sample) == {"detail": "[redacted]"}
-        raise RuntimeError("interrupted batch")
+
+    def interrupt_batch():
+        with redact.sanitizing_batch():
+            assert sanitize(first) == "[redacted]"
+            assert sanitize(second) == second
+            assert sanitize(second, depth=7) == "[truncated]"
+            sample = {"detail": first}
+            sanitize(sample)["detail"] = "changed"
+            assert sanitize(sample) == {"detail": "[redacted]"}
+            raise RuntimeError("interrupted batch")
+
+    with pytest.raises(RuntimeError, match="interrupted batch"):
+        interrupt_batch()
 
     monkeypatch.setenv("TEST_SECRET", second)
     assert sanitize(second) == "[redacted]"

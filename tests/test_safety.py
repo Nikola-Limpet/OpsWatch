@@ -284,7 +284,8 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
     text = capsys.readouterr().out
     assert text.count("backend: t3-nightly") == 2
     assert ("verified personal signatures" if strict else "author only") in text
-    assert "~/.t3/bin/t3: missing" in text and "private-marker" not in text
+    assert "~/.t3/bin/t3: missing" in text
+    assert "private-marker" not in text
 
 
 @pytest.mark.parametrize(
@@ -333,8 +334,10 @@ def test_safety_follows_up_vercel_challenge_only_on_original_path(tmp_path, monk
 
     @contextmanager
     def stream(method, url, **kwargs):
-        assert not kwargs["follow_redirects"] and not kwargs["trust_env"]
-        assert method == "GET" and url in (origin + "/", origin + "/api/snapshot")
+        assert not kwargs["follow_redirects"]
+        assert not kwargs["trust_env"]
+        assert method == "GET"
+        assert url in (origin + "/", origin + "/api/snapshot")
         accept = kwargs["headers"]["Accept"]
         visits.append((url, accept))
         status = 302 if accept == "*/*" else second

@@ -81,7 +81,8 @@ async def test_live_thread_is_visible_in_local_api_before_review_finishes(tmp_pa
         assert local["nightly_threads"] == {"bugs": _thread(2)["link"].split("/threads/")[1]}
         assert local["nightly_thread_history"]["bugs"][0] == {"call": 1, "path": PATH}
         relay = json.dumps(relay_snapshot(config))
-        assert "nightly_thread" not in relay and ENV not in relay
+        assert "nightly_thread" not in relay
+        assert ENV not in relay
 
 
 def _thread(n):

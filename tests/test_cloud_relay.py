@@ -92,10 +92,12 @@ async def test_style_nonce_is_fresh_per_relay_page_and_does_not_enable_inline_sc
         page = await http.get("/reviews")
         nonce = re.search(r'property="csp-nonce" nonce="([A-Za-z0-9_-]{32})"', page.text)[1]
         policy = page.headers["content-security-policy"]
-        assert nonce not in seen and "stable-secret" not in policy
+        assert nonce not in seen
+        assert "stable-secret" not in policy
         seen.add(nonce)
         assert f"style-src 'self' 'nonce-{nonce}';" in policy
-        assert "unsafe-inline" not in policy and "script-src 'self';" in policy
+        assert "unsafe-inline" not in policy
+        assert "script-src 'self';" in policy
         assert "no-store" in page.headers["cache-control"]
     assert "nonce-" not in (await http.get("/api/snapshot")).headers["content-security-policy"]
 

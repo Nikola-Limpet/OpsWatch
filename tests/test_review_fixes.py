@@ -199,11 +199,14 @@ async def test_signature_policy_blocks_unverified_branch_before_code_or_push(
     monkeypatch.setattr(repairs, "run", read)
     result = await flow.execute()
     if failure:
-        assert result["status"] == "blocked" and "signature" in result["error"]
-        assert flow.tip() == flow.head and not flow.pushed()
+        assert result["status"] == "blocked"
+        assert "signature" in result["error"]
+        assert flow.tip() == flow.head
+        assert not flow.pushed()
         assert bool(flow.prompts) is (failure == "publication")
     else:
-        assert result["status"] == "pushed" and len(flow.pushed()) == 1
+        assert result["status"] == "pushed"
+        assert len(flow.pushed()) == 1
     if failure == "checkout":
         assert not any("clone" in call for call in flow.calls)
     else:
@@ -219,8 +222,10 @@ async def test_tightened_signature_policy_stops_before_setup_or_coding(flow, mon
 
     monkeypatch.setattr(repairs, "run", read)
     result = await flow.execute()
-    assert result["status"] == "blocked" and "Signature policy changed" in result["error"]
-    assert not flow.prompts and not flow.pushed()
+    assert result["status"] == "blocked"
+    assert "Signature policy changed" in result["error"]
+    assert not flow.prompts
+    assert not flow.pushed()
     assert not any("worktree" in call for call in flow.calls)
 
 
@@ -427,8 +432,10 @@ def test_superseded_queued_fix_cancels_before_claim_without_spending_a_slot(flow
     flow.save_review("web", status="passed")
     assert flow.jobs.claim() is None
     saved = flow.jobs.get(job["id"])
-    assert saved["status"] == "cancelled" and "out of date" in saved["summary"]
-    assert not flow.prompts and not flow.pushed()
+    assert saved["status"] == "cancelled"
+    assert "out of date" in saved["summary"]
+    assert not flow.prompts
+    assert not flow.pushed()
 
 
 async def test_newer_verdict_while_coding_prevents_a_stale_push(flow):
@@ -438,8 +445,10 @@ async def test_newer_verdict_while_coding_prevents_a_stale_push(flow):
 
     flow.edits = [(replace, {})]
     result = await flow.execute()
-    assert result["status"] == "cancelled" and "out of date" in result["summary"]
-    assert len(flow.prompts) == 1 and not flow.pushed()
+    assert result["status"] == "cancelled"
+    assert "out of date" in result["summary"]
+    assert len(flow.prompts) == 1
+    assert not flow.pushed()
     assert flow.tip() == flow.head
 
 

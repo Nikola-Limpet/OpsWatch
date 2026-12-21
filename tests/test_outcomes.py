@@ -212,10 +212,12 @@ def test_outcomes_separate_receipt_latency_and_fully_metered_usage(config, tmp_p
     result = outcomes(config)
     current = result["current"]["reviews"]
     assert current["timed_receipts"] == 2
-    assert current["median_to_receipt_ms"] == 40000 and current["p95_to_receipt_ms"] == 60000
+    assert current["median_to_receipt_ms"] == 40000
+    assert current["p95_to_receipt_ms"] == 60000
     assert result["previous"]["reviews"]["median_to_receipt_ms"] == 20000
     assert current["reviews_with_full_usage"] == 2
-    assert current["median_review_tokens"] == 210 and current["p95_review_tokens"] == 310
+    assert current["median_review_tokens"] == 210
+    assert current["p95_review_tokens"] == 310
     assert current["nightly_calls"] == 2
     assert current["routed_calls"] == 2
     assert "2 calls without per-call token receipts" in outcomes_text(result)
@@ -325,7 +327,8 @@ async def test_local_ratings_hide_from_relay_and_protect_verdict(config, client)
         bugs, quality = await local_reports(client)
         first, second = bugs["assessments"]
         assert first == quality["assessments"][0]
-        assert first["decision"] is None and len(first["id"]) == 64
+        assert first["decision"] is None
+        assert len(first["id"]) == 64
         assert second["id"] != quality["assessments"][1]["id"]
         body = {"id": first["id"], "previous": None, "decision": "confirmed"}
         assert (await client.post(RATE, json=body)).status_code == 403

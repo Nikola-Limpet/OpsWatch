@@ -266,9 +266,12 @@ async def test_long_unicode_report_keeps_problem_correction_and_check_on_dashboa
     rendered = result["reviews"][0]["findings"][0]
     assert len(rendered) <= 600
     assert "cart.py:1 — Negative stock." in rendered
-    assert " Fix: Reserve stock." in rendered and " Verify: Race two orders." in rendered
+    assert " Fix: Reserve stock." in rendered
+    assert " Verify: Race two orders." in rendered
     public = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
-    assert "Negative stock." in public and "Reserve stock." in public and "Race two orders." in public
+    assert "Negative stock." in public
+    assert "Reserve stock." in public
+    assert "Race two orders." in public
 
 
 def test_compacting_a_long_finding_never_recovers_redacted_contents():
@@ -1064,7 +1067,8 @@ async def test_over_budget_pr_reports_cost_before_reserving_a_slot(workspace, co
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
     metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
-    assert metrics["over_budget"] == 1 and metrics["batches"] == metrics["calls"] == 0
+    assert metrics["over_budget"] == 1
+    assert metrics["batches"] == metrics["calls"] == 0
     assert "3 batches (6 reviewer calls)" in result["error"] and "limit is 2" in result["error"]
     assert result["review_progress"]["completed"] == 0 and not commands.prompts
     assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
@@ -1109,7 +1113,8 @@ def test_citation_guide_uses_only_visible_lines_and_omits_an_oversized_index():
     )
     guide = citation_guide(patch)
     assert json.loads(guide.splitlines()[-1]) == {"a.py": {"LEFT": [[9, 9]], "RIGHT": [[11, 13]]}}
-    assert "before" not in guide and "line omitted" not in guide
+    assert "before" not in guide
+    assert "line omitted" not in guide
     assert not citation_guide("".join(patch.replace("a.py", f"{i}.py") for i in range(200)))
 
 
@@ -1121,9 +1126,12 @@ async def test_citation_correction_cannot_swap_security_controls(workspace, comm
         {**response, "findings": [{**issue, "line": 1}], "security": {**CHECKS, "access": "finding"}}
     )
     result = await run_automatic_review(workspace, commands)
-    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
-    assert len(commands.prompts) == 3 and "Private observation" not in commands.prompts[2]
-    assert issue["problem"] in commands.prompts[2] and "cart.py:51" not in commands.prompts[2]
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert len(commands.prompts) == 3
+    assert "Private observation" not in commands.prompts[2]
+    assert issue["problem"] in commands.prompts[2]
+    assert "cart.py:51" not in commands.prompts[2]
     assert json.dumps(commands.results[1]["security"]) in commands.prompts[2]
     assert "changed the original findings" in str(result)
 
@@ -1131,9 +1139,12 @@ async def test_citation_correction_cannot_swap_security_controls(workspace, comm
 async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspace, commands):
     commands.results[1]["security"] = {"private-field-name": "private-model-data"}
     result = await run_automatic_review(workspace, commands)
-    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
-    assert "security checklist" in str(result) and len(commands.prompts) == 2
-    assert "private-field-name" not in str(result) and "private-model-data" not in str(result)
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert "security checklist" in str(result)
+    assert len(commands.prompts) == 2
+    assert "private-field-name" not in str(result)
+    assert "private-model-data" not in str(result)
 
 
 @pytest.mark.parametrize(
@@ -1171,13 +1182,15 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     assert store.db.execute("SELECT count(*) FROM pr_reviews WHERE started IS NOT NULL").fetchone()[0] == 1
     assert "_citation" not in str(result)
     metrics = json.loads(store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
-    assert metrics["calls"] == len(commands.prompts) and metrics["batches"] == 1
+    assert metrics["calls"] == len(commands.prompts)
+    assert metrics["batches"] == 1
     assert metrics["citation_retries"] == int(len(commands.prompts) == 3)
     assert metrics["citation_successes"] == int(outcome == "valid")
     assert metrics["prompt_bytes"] == sum(len(prompt.encode()) for prompt in commands.prompts)
     assert ("to_findings_ms" in metrics) == (outcome == "valid")
     assert metrics["elapsed_ms"] >= 0
-    assert "metrics" not in result and "elapsed_ms" not in str(result)
+    assert "metrics" not in result
+    assert "elapsed_ms" not in str(result)
     if outcome == "valid":
         assert result["status"] == "changes_requested" and result["comment_status"] == "pending"
         assert result["review_progress"]["corrections"] == 1
@@ -1320,7 +1333,8 @@ async def test_nightly_offline_does_not_consume_review_slot(workspace, commands,
     monkeypatch.setattr("opswatch.nightly_reviews.run", AsyncMock(side_effect=responses))
     monkeypatch.setattr(workspace[2], "_start", lambda *args: pytest.fail("slot claimed"))
     result = await run_review(workspace)
-    assert "Nightly" in result["error"] and "private" not in str(result)
+    assert "Nightly" in result["error"]
+    assert "private" not in str(result)
     assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
 
 
@@ -1356,7 +1370,8 @@ async def test_desktop_refuses_unknown_authorship_before_diff_or_reservation(
     monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
     monkeypatch.setattr("opswatch.reviews.run", reader)
     result = await run_review(workspace)
-    assert "signed-in account" in result["error"] and "another-user" not in str(result)
+    assert "signed-in account" in result["error"]
+    assert "another-user" not in str(result)
     assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
     assert [call.args[0][:3] for call in reader.await_args_list] == [
         ["gh", "api", "user"],
@@ -1422,9 +1437,11 @@ async def test_strict_nightly_requires_signatures_before_review(
     monkeypatch.setattr("opswatch.reviews.run", read)
     job = await run_review(workspace)
     if when == "codex":
-        assert job["status"] == "passed" and ["gh", "api", "graphql"] not in calls
+        assert job["status"] == "passed"
+        assert ["gh", "api", "graphql"] not in calls
     else:
-        assert job["status"] == "blocked" and "signature" in job["error"].lower()
+        assert job["status"] == "blocked"
+        assert "signature" in job["error"].lower()
         assert (["gh", "pr", "diff"] in calls) is (when != "before")
         assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
     desktop.assert_not_awaited()
@@ -1487,17 +1504,20 @@ async def test_nightly_large_review_isolates_each_batch(
     monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
     result = await run_review(workspace)
     if author_changed:
-        assert result["status"] == "blocked" and "signed-in" in result["error"]
+        assert result["status"] == "blocked"
+        assert "signed-in" in result["error"]
         assert len(prompts) == 2
         return
     assert result["status"] == "passed", result
     assert len(signatures) == 5  # Before and after diff, between batches, at completion.
-    assert len(prompts) == 6 and all(p.count("run_part_") == 1 for p in prompts)
+    assert len(prompts) == 6
+    assert all(p.count("run_part_") == 1 for p in prompts)
     assert "nightly_thread_history" not in result
     job = snapshot(workspace[0], include_nightly=True)["pr_reviews"][0]
     calls = job["nightly_thread_history"]
     metrics = json.loads(workspace[1].db.execute("SELECT metrics FROM pr_reviews").fetchone()[0])
-    assert metrics["nightly_calls"] == 6 and "usage_calls" not in metrics
+    assert metrics["nightly_calls"] == 6
+    assert "usage_calls" not in metrics
     assert set(calls) == {"bugs", "quality"}
     assert all([item["call"] for item in role] == [1, 2, 3] for role in calls.values())
     assert len({item["path"] for role in calls.values() for item in role}) == 6
@@ -1551,7 +1571,8 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
         result = await commands.run(argv, **kwargs)
         if argv[0] != "codex":
             return result
-        assert "--json" in argv and "--output-last-message" in argv
+        assert "--json" in argv
+        assert "--output-last-message" in argv
         if len(commands.prompts) == 2:
             return "unavailable"
         return (
@@ -1569,11 +1590,15 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
     assert measurements["queue_wait_ms"] == round(1000 * (job["updated"] - job["created"]))
     assert measurements["elapsed_ms"] < 7200000 <= measurements["queue_wait_ms"]
     assert "to_findings_ms" not in measurements
-    assert measurements["calls"] == 2 and measurements["usage_calls"] == 1
-    assert measurements["input_tokens"] == 500 and measurements["cached_input_tokens"] == 234
+    assert measurements["calls"] == 2
+    assert measurements["usage_calls"] == 1
+    assert measurements["input_tokens"] == 500
+    assert measurements["cached_input_tokens"] == 234
     assert measurements["output_tokens"] == 100
     for result in (health_report(config)["review_metrics"], outcomes(config)["current"]["reviews"]):
-        assert result["usage_calls"] == 1 and result["input_tokens"] == 500 and result["timed_queue"] == 1
+        assert result["usage_calls"] == 1
+        assert result["input_tokens"] == 500
+        assert result["timed_queue"] == 1
     assert "private-marker" not in store.db.execute("SELECT metrics FROM pr_reviews").fetchone()[0]
     for public in (snapshot(config), relay_snapshot(config)):
         assert "local_metrics" not in json.dumps(public)
@@ -1588,10 +1613,14 @@ async def test_health_aggregates_only_numeric_local_metrics(workspace, commands)
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "passed"
     metrics = health_report(config)["review_metrics"]
-    assert metrics["reviews"] == 1 and metrics["batches"] == 3 and metrics["calls"] == 6
-    assert metrics["elapsed_ms"] >= 0 and all(type(v) is int for v in metrics.values())
+    assert metrics["reviews"] == 1
+    assert metrics["batches"] == 3
+    assert metrics["calls"] == 6
+    assert metrics["elapsed_ms"] >= 0
+    assert all(type(v) is int for v in metrics.values())
     public = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
-    assert "elapsed_ms" not in public and "metrics" not in public
+    assert "elapsed_ms" not in public
+    assert "metrics" not in public
     with store.db as db:
         db.execute("UPDATE pr_reviews SET metrics='private-marker'")
     assert "review_metrics" not in health_report(config)

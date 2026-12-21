@@ -1,0 +1,151 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { snapshotFixture } from '../../test/fixtures';
+import type { PullRequestReview, ReviewFix, Snapshot } from '../../types';
+import { ReviewsPage } from './reviews';
+import { reviewInProgress } from './work-status';
+
+const review: PullRequestReview = {
+  id: 'PR-0010',
+  repository: 'store',
+  number: 37,
+  pr_url: 'https://github.com/example/store/pull/37',
+  status: 'changes_requested',
+  head_sha: 'a'.repeat(40),
+  superseded: false,
+  updated: 33,
+  fix: { available: true, checks: 3, job: null },
+  reviews: [
+    {
+      role: 'bugs',
+      round: 1,
+      verdict: 'changes_requested',
+      summary: 'Review complete.',
+      findings: ['[High][Reliability] api.ts:9 — Handle timeout.'],
+    },
+  ],
+};
+const fix: ReviewFix = {
+  id: 'FX-0001',
+  status: 'queued',
+  summary: '',
+  updated: 40,
+};
+
+function mount(job: PullRequestReview, change: Partial<Snapshot> = {}) {
+  const data: Snapshot = {
+    ...snapshotFixture(),
+    review_repositories: [{ id: 'store', github: 'example/store' }],
+    pr_reviews: [job],
+    ...change,
+  };
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+  });
+  client.setQueryData(['snapshot'], data);
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <ReviewsPage />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  return data;
+}
+
+let csrf: HTMLMetaElement;
+beforeEach(() => {
+  csrf = document.createElement('meta');
+  csrf.name = 'opswatch-csrf';
+  csrf.content = 'token';
+  document.head.append(csrf);
+});
+afterEach(() => {
+  csrf.remove();
+  vi.unstubAllGlobals();
+});
+
+const button = () =>
+  screen.queryByRole('button', { name: /Fix and push|Try fix again/ });
+
+it('starts one fix from the saved review and shows its progress', async () => {
+  const posts: [string, unknown][] = [];
+  let data: Snapshot | undefined;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string, options: RequestInit) => {
+      if (options.method === 'POST') {
+        posts.push([path, JSON.parse(String(options.body))]);
+        return Response.json(fix, { status: 202 });
+      }
+      return Response.json({
+        ...data,
+        pr_reviews: [
+          { ...review, fix: { available: false, checks: 3, job: fix } },
+        ],
+      });
+    }),
+  );
+  data = mount(review);
+  expect(button()).toHaveAccessibleDescription(
+    /pushes one commit to this PR\. 3 local checks and two reviews must pass/,
+  );
+  await userEvent.click(button()!);
+  expect(await screen.findByText(/Fix queued/)).toBeVisible();
+  await waitFor(() => expect(button()).toBeNull());
+  expect(posts).toEqual([['/api/reviews/PR-0010/fix', {}]]);
+});
+
+it('says when no local checks will run', () => {
+  mount({ ...review, fix: { available: true, checks: 0, job: null } });
+  expect(button()).toHaveAccessibleDescription(/no local checks set up/);
+});
+
+it('needs a running repair worker', () => {
+  mount(review, { repair_worker: { status: 'stale' } });
+  expect(button()).toBeDisabled();
+  expect(button()).toHaveAccessibleDescription(/Start the repair worker/);
+});
+
+it('stays hidden when an older local service sends no fix details', () => {
+  mount({ ...review, fix: undefined });
+  expect(button()).toBeNull();
+});
+
+it('links the pushed commit and stops polling', () => {
+  const pushed: ReviewFix = {
+    ...fix,
+    status: 'pushed',
+    commit_url: `https://github.com/example/store/commit/${'b'.repeat(40)}`,
+  };
+  const job = { ...review, fix: { available: false, checks: 3, job: pushed } };
+  mount(job);
+  expect(
+    screen.getByRole('link', { name: /View fix commit/ }),
+  ).toHaveAttribute('href', pushed.commit_url);
+  expect(button()).toBeNull();
+  expect(reviewInProgress(job)).toBe(false);
+});
+
+it('explains a stopped fix, rejects an unsafe link and offers a retry', () => {
+  mount({
+    ...review,
+    fix: {
+      available: true,
+      checks: 3,
+      job: {
+        ...fix,
+        status: 'blocked',
+        failed_check: 'Check 2 of 3 (bun)',
+        commit_url: 'javascript:alert(1)',
+      },
+    },
+  });
+  expect(screen.getByText(/Nothing was pushed/)).toBeVisible();
+  expect(screen.getByText('Failed check: Check 2 of 3 (bun)')).toBeVisible();
+  expect(screen.queryByRole('link', { name: /View fix commit/ })).toBeNull();
+  expect(button()).toHaveTextContent('Try fix again');
+});

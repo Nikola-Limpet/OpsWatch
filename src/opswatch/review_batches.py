@@ -7,7 +7,7 @@ from math import ceil
 
 MAX_PATCH_BYTES = 128 * 1024
 MAX_DIFF_BYTES = 32 * 1024 * 1024
-_HUNK = re.compile(r"^@@ -(\d{1,10})(?:,(\d{1,10}))? \+(\d{1,10})(?:,(\d{1,10}))? @@", re.M)
+HUNK = re.compile(r"^@@ -(\d{1,10})(?:,(\d{1,10}))? \+(\d{1,10})(?:,(\d{1,10}))? @@", re.M)
 _INVALID = "Cannot safely split this diff. Inspect the changes manually."
 _NO_NEWLINE = "\\ No newline at end of file"
 _ELIDE_CONTEXT = 512
@@ -159,7 +159,7 @@ def _fragments(change, capacity, *, base_offsets=None, elided=False):
 
 def _split_hunk(hunk, budget, *, on_elide=None):
     lines = diff_lines(hunk)
-    match = _HUNK.match(next(lines))
+    match = HUNK.match(next(lines))
     if not match:
         raise ValueError(_INVALID)
     # Track the next source and destination lines. A range of zero lines
@@ -206,7 +206,7 @@ def _split_hunk(hunk, budget, *, on_elide=None):
 
 
 def _large_file(block, *, on_elide=None):
-    starts = [m.start() for m in _HUNK.finditer(block)]
+    starts = [m.start() for m in HUNK.finditer(block)]
     if not starts:
         raise ValueError(_INVALID)
     header = block[: starts[0]]

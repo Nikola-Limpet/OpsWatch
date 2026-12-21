@@ -6,20 +6,18 @@ import re
 from io import StringIO
 from typing import NamedTuple
 
+from .redact import KEY_BOUNDARY as _KEY_BOUNDARY
+from .redact import PROVIDER_TOKEN as _TOKEN
 from .redact import SECRET_KEY, redact_diff, redact_text
-from .review_batches import MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
+from .review_batches import HUNK, MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
 
-_KEY_BOUNDARY = re.compile(r"-----(?:BEGIN|END) [^\r\n]*PRIVATE KEY-----", re.I)
-_TOKEN = re.compile(
-    r"(?i)(?:gh[oprsu]_|github_pat_|(?<!\w)sk-|xox[baprs]-|glpat-|sk_live_|rk_live_)"
-    r"[\w-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}"
-)
 _FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?[ \t]*[=:][ \t]*""")
 # Only a self-contained, single-line value may be hidden one line at a time.
 _SCALAR = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*'|[\w./+~-]+)[,;]?[ \t]*""")
 _PATH = re.compile(
     r"(?i)(?:^|/)(?:\.env[^/]*|credentials\.json|auth\.json|\.npmrc|\.netrc|\.pypirc|"
-    r"\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)|[^/]+\.(?:pem|key|p12|pfx|jks))(?:/|$)"
+    r"\.git-credentials|\.aws/credentials|\.docker/config\.json|\.kube/config|"
+    r"id_(?:rsa|ed25519|ecdsa|dsa)|[^/]+\.(?:pem|key|p12|pfx|jks))(?:/|$)"
 )
 _LOCATION = re.compile(r"^[\w./-]+\.\w{1,12}:\d+\b")
 _FILE = re.compile(r"^diff --git ", re.MULTILINE)
@@ -36,6 +34,7 @@ class ReviewInput(NamedTuple):
     files: int
     omitted_files: int
     masked_lines: int
+    flagged_files: int = 0
     elided: bool = False
 
     @property
@@ -49,7 +48,16 @@ class ReviewInput(NamedTuple):
             "files": self.files,
             "omitted_files": self.omitted_files,
             "masked_lines": self.masked_lines,
+            **({"flagged_files": self.flagged_files} if self.flagged_files else {}),
         }
+
+
+class NoVisibleChanges(ValueError):
+    """Only aggregate counts may leave preflight when every file is excluded."""
+
+    def __init__(self, files, flagged_files):
+        super().__init__("No safe complete review is available. Inspect the changes manually.")
+        self.progress = ReviewInput((), files, files, 0, flagged_files).progress(0)
 
 
 def _sensitive_fields(text):
@@ -155,14 +163,26 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
         raise ValueError("This repair exceeds the single-review limit. Inspect the changes manually.")
     starts = [match.start() for match in _FILE.finditer(patch)]
     included = []
-    masked_lines = 0
+    masked_lines = flagged_files = 0
     for start, end in zip(starts, [*starts[1:], len(patch)], strict=True):
-        safe, hidden = _safe_file(patch[start:end])
+        block = patch[start:end]
+        safe, hidden = _safe_file(block)
+        if not safe or hidden:
+            # Only count strong indicators in additions. Never expose the file, line or value.
+            flagged_files += any(
+                line.startswith("+") and (_TOKEN.search(line) or _KEY_BOUNDARY.search(line))
+                for line in diff_lines(block)
+                if not line.startswith("+++ ")
+            )
         if safe:
             included.append(safe)
             masked_lines += hidden
     omitted = len(starts) - len(included)
-    if not included or (not allow_partial and (omitted or masked_lines)):
+    if allow_partial and not included:
+        raise NoVisibleChanges(omitted, flagged_files)
+    if not allow_partial and (omitted or masked_lines):
+        if flagged_files:
+            raise ValueError("Possible credential material in additions. Inspect privately before retrying.")
         raise ValueError("No safe complete review is available. Inspect the changes manually.")
     elided = False
 
@@ -171,5 +191,49 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
         elided = True
 
     return ReviewInput(
-        tuple(pack_files(included, on_elide=mark_elided)), len(starts), omitted, masked_lines, elided
+        tuple(pack_files(included, on_elide=mark_elided)),
+        len(starts),
+        omitted,
+        masked_lines,
+        flagged_files,
+        elided,
     )
+
+
+def visible_lines(batch: str) -> dict[tuple[str, int], set[str]]:
+    """Map visible changed lines to their GitHub diff sides. File metadata has no side."""
+    locations: dict[tuple[str, int], set[str]] = {}
+    paths = None
+    old = new = None
+    for line in diff_lines(batch):
+        if header := _HEADER.fullmatch(line.removesuffix("\n")):
+            paths = header.groups()
+            old = new = None
+        elif not paths:
+            continue
+        elif match := HUNK.match(line):
+            old, new = int(match[1]), int(match[3])
+        elif old is None:
+            if line.startswith(("old mode ", "new file mode ", "deleted file mode ", "rename ", "copy ")):
+                locations.setdefault((paths[1], 0), set())
+        elif line.startswith(" "):
+            old += 1
+            new += 1
+        elif line.startswith(("+", "-")):
+            if line[1:].removesuffix("\n") != _OMITTED:
+                if line[0] == "+":
+                    locations.setdefault((paths[1], new), set()).add("RIGHT")
+                else:
+                    sides = locations.setdefault((paths[0], old), set())
+                    # GitHub addresses a renamed file by its new path, so an old line
+                    # under the old path stays reviewable but cannot hold a comment.
+                    if paths[0] == paths[1]:
+                        sides.add("LEFT")
+            old += line[0] == "-"
+            new += line[0] == "+"
+    return locations
+
+
+def visible_locations(batch: str) -> set[tuple[str, int]]:
+    """Accept references only to visible changed lines or file-level metadata in this batch."""
+    return set(visible_lines(batch))

@@ -270,9 +270,11 @@ async def test_complete_repair_uses_real_worktree_and_pushes_only_its_branch(
             return json.dumps({"nameWithOwner": "owner/web", "viewerPermission": "WRITE"})
         if argv[0] == "codex" and "read-only" in argv:
             assert "+value = 2" in kwargs["stdin"]
-            Path(argv[argv.index("--output-last-message") + 1]).write_text(
-                json.dumps({"verdict": "pass", "summary": "Reviewed", "findings": []})
-            )
+            review = {"verdict": "pass", "summary": "Reviewed", "findings": []}
+            schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+            if "security" in schema["required"]:
+                review["security"] = dict(access="unaffected", privacy="unaffected", delivery="unaffected")
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(review))
             return ""
         if argv[0] == "codex":
             tree = Path(kwargs["cwd"])

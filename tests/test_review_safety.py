@@ -305,3 +305,58 @@ def test_minified_paired_replacement_preserves_differing_eof_newline_marker():
     assert batches[-1].count(marker) == 1
     assert f"{suffix[-50:]}\n{marker}+" in batches[-1]
     assert not batches[-1].endswith(marker)
+
+
+@pytest.mark.parametrize("path", [".aws/credentials", "ops/.docker/config.json", ".kube/config"])
+def test_service_credential_files_are_hidden_even_without_named_secrets(path):
+    hidden = patch(path, f"+{SECRET}")
+    result = prepare_review(hidden + VISIBLE, allow_partial=True)
+    assert result.omitted_files == 1
+    assert result.batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(hidden, allow_partial=False)
+
+
+def test_only_new_provider_material_gets_a_warning_and_each_file_counts_once():
+    replaced = patch("a.py", "+keep()").replace("-old()", "-ghp_deleted_sample")
+    added = patch("b.py", "+ghp_first_sample\n+ghp_other_sample\n+keep()")
+    key = patch("keys.pem", "+-----BEGIN PRIVATE KEY-----")
+    result = prepare_review(replaced + added + key, allow_partial=True)
+    assert result.flagged_files == 2
+    assert result.masked_lines == 3
+    assert result.omitted_files == 1
+    assert "ghp_" not in str(result)
+    assert "keys.pem" not in str(result)
+
+
+def test_review_anchors_exclude_context_and_hidden_lines_and_keep_deletions_and_renames():
+    from opswatch.review_safety import visible_locations
+
+    batch = (
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n"
+        "--- a/old.py\n+++ b/new.py\n@@ -40,2 +51,3 @@\n context\n-before\n+[line omitted]\n+after\n"
+        "diff --git a/other.py b/other.py\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+    )
+    assert visible_locations(batch) == {
+        ("new.py", 0),
+        ("old.py", 41),
+        ("new.py", 53),
+        ("other.py", 1),
+        ("other.py", 2),
+    }
+
+
+def test_diff_sides_distinguish_replacements_and_leave_unaddressable_lines_unset():
+    from opswatch.review_safety import visible_lines
+
+    batch = (
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n@@ -4 +4 @@\n-a\n+b\n"
+        "diff --git a/x.py b/x.py\n@@ -7,2 +7 @@\n-a\n-b\n+c\n"
+    )
+    assert visible_lines(batch) == {
+        ("new.py", 0): set(),
+        ("old.py", 4): set(),
+        ("new.py", 4): {"RIGHT"},
+        ("x.py", 7): {"LEFT", "RIGHT"},
+        ("x.py", 8): {"LEFT"},
+    }

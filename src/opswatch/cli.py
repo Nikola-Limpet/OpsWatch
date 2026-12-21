@@ -54,8 +54,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "install-cloud-service", help="Install the separate outbound dashboard bridge service"
     )
-    repair = commands.add_parser("fix", help="Queue a worktree repair and draft PR for an incident")
-    repair.add_argument("id")
+    repair = commands.add_parser("fix", help="Fix an incident in a draft PR, or push fixes to a reviewed PR")
+    repair.add_argument("id", metavar="OW-0001|PR-0001", help="Incident or pull request review reference")
     repair.add_argument("--repo", help="Explicit configured repository ID for an unmapped target")
     commands.add_parser("repairs", help="List repair jobs")
     review = commands.add_parser("review-pr", help="Queue two read-only reviews for a mapped GitHub PR")
@@ -77,7 +77,9 @@ def parser() -> argparse.ArgumentParser:
         help="Confirm you inspected the worktree and verified there is no open or merged PR",
     )
     cancel_repair = commands.add_parser("cancel-repair", help="Request cancellation before publication")
-    cancel_repair.add_argument("id", metavar="RF-0001", help="Repair reference from opswatch repairs")
+    cancel_repair.add_argument(
+        "id", metavar="RF-0001|FX-0001", help="Repair or PR fix reference from opswatch repairs"
+    )
     commands.add_parser("install-repair-service", help="Install the separate repair worker service")
     commands.add_parser("install-review-service", help="Install the dedicated PR review worker")
     commands.add_parser("status", help="Show the most recent recorded status")
@@ -193,17 +195,23 @@ WantedBy=default.target
     agent = Agent(config, store)
     if args.command in {"repair-worker", "fix", "repairs", "retry-repair", "cancel-repair"}:
         from .repairs import Repairs, RepairWorker, repair_message
+        from .review_fixes import ReviewFixes
 
         if args.command == "repair-worker":
             await RepairWorker(config, store).serve()
+        elif args.command == "fix" and args.id.upper().startswith("PR-"):
+            if args.repo:
+                raise ValueError("A PR fix uses the repository of its review. Remove --repo.")
+            print(repair_message(ReviewFixes(config, store).enqueue(args.id.upper(), "local-cli")))
         elif args.command == "fix":
             print(repair_message(Repairs(config, store).enqueue(args.id, "local-cli", args.repo)))
         elif args.command == "retry-repair":
             print(repair_message(await RepairWorker(config, store).retry_reviewed(args.id.upper())))
         elif args.command == "cancel-repair":
-            print(repair_message(Repairs(config, store).cancel(args.id.upper())))
+            queue = ReviewFixes if args.id.upper().startswith("FX-") else Repairs
+            print(repair_message(queue(config, store).cancel(args.id.upper())))
         else:
-            jobs = Repairs(config, store).list()
+            jobs = Repairs(config, store).list() + ReviewFixes(config, store).list()
             print("\n\n".join(repair_message(j) for j in jobs) or "No repair jobs.")
     elif args.command in {"install-repair-service", "install-review-service"}:
         role = "review" if args.command == "install-review-service" else "repair"

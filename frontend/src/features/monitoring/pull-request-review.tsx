@@ -15,6 +15,7 @@ import { action } from '../../api';
 import { Mascot, workPose } from '../../brand';
 import { age, Badge, External } from '../../components';
 import type { PullRequestReview, Repair, Snapshot } from '../../types';
+import { FixReviewButton, ReviewFixStatus } from './fix-review';
 import { trustedPullRequest } from './repair-outcome';
 import { ReviewFindings } from './review-findings';
 import { automaticReviewWarnings, workActive } from './work-status';
@@ -373,6 +374,11 @@ export function PullRequestReviewRow({
   )?.github;
   const { pr, comment } = reviewLinks(job, github);
   const delivery = deliveryOnly ? job.comment_status : null;
+  const actionable =
+    current &&
+    !delivery &&
+    !workActive(job) &&
+    !['closed', 'merged'].includes(linked?.status ?? '');
   const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
   return (
     <article className="agent-row">
@@ -398,6 +404,7 @@ export function PullRequestReviewRow({
       </div>
       <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
       {!delivery ? <ReviewDetails job={job} /> : null}
+      <ReviewFixStatus job={job} />
       <div className="agent-actions">
         {linked ? (
           <Button asChild variant="outline">
@@ -405,6 +412,12 @@ export function PullRequestReviewRow({
               Inspect incident {linked.incident}
             </a>
           </Button>
+        ) : null}
+        {pr && actionable ? (
+          <FixReviewButton
+            job={job}
+            workerOnline={data.repair_worker?.status === 'running'}
+          />
         ) : null}
         <External href={comment} primary>
           View GitHub review

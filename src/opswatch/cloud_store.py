@@ -79,6 +79,14 @@ def validate_target(snapshot: dict, kind: str, target: str):
         if target != "workspace":
             raise RelayError(404, "Agent workspace not found.")
         return
+    if kind == "fix" and target.startswith("PR-"):
+        review = next((r for r in snapshot.get("pr_reviews", []) if r.get("id") == target), None)
+        if not review:
+            raise RelayError(404, "Review not found.")
+        # An older local bridge publishes no fix details and cannot run this command.
+        if not (review.get("fix") or {}).get("available"):
+            raise RelayError(409, "A fix is unavailable for this review.")
+        return
     if kind == "fix":
         incidents = snapshot.get("incidents", []) + snapshot.get("repair_incidents", [])
         incident = next((i for i in incidents if i.get("ref") == target), None)

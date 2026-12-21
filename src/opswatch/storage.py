@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -13,6 +14,30 @@ from .types import Observation
 
 QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
+
+
+async def retry_write(operation):
+    """Retry only a rolled-back SQLite transaction, never agent, GitHub or scanner work."""
+    delay = 0.05
+    while True:
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+            if asyncio.current_task().cancelling():
+                # The next worker recovers jobs that could not be settled at shutdown.
+                raise asyncio.CancelledError from None
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 1)
+
+
+async def write_row(db, sql, parameters):
+    def update():
+        with db:
+            return db.execute(sql, parameters).rowcount
+
+    return await retry_write(update)
 
 
 class Store:

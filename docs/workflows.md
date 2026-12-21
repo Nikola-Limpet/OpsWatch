@@ -45,7 +45,8 @@ that clear before the configured delay remain available in the dashboard.
 
 The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
 handles open PRs independently. Each batch runs two Codex processes concurrently in separate
-temporary directories. One looks for bugs and the other checks code quality and test coverage.
+temporary directories. One checks behavior and the other checks defensive controls, code
+quality and test coverage.
 They use the configured repair model, or the selected agent model when no repair model is set.
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
@@ -54,8 +55,19 @@ The worker screens each complete file diff locally before dividing it into batch
 hides lines with detected secrets or email addresses. Git's `+` and `-` markers leave
 decorators such as `@pytest.mark.parametrize` visible. A sensitive argument still hides
 the entire line. The worker omits credential files, files with ambiguous multiline values,
-private keys, binary data or unreadable text. The filter cannot recognize every possible
-secret. Keep credentials out of source control.
+private keys, binary data or unreadable text. It also excludes cloud credential files such
+as `.aws/credentials`, `.docker/config.json` and `.kube/config`. An added line matching
+a recognized provider token or private key marker raises a warning with only the number
+of affected files. Ordinary masking and removal of old credentials do not by themselves
+raise this warning. Inspect the flagged additions privately. The filter cannot recognize
+every possible secret. Keep credentials out of source control.
+
+The quality reviewer records three checks for each batch. **Access control** covers
+permissions and account boundaries. **Data handling** covers masking, storage and who
+receives sensitive fields. **Build and dependencies** covers dependency changes, CI
+permissions and release checks. Each area can be unaffected, reviewed, have a finding
+or be incomplete. Missing or inconsistent responses block the review. An incomplete
+check also blocks publication. These are assessments of visible changes by the reviewer.
 
 **Partial review** means some changes still need manual inspection. The dashboard and
 GitHub comment label these reviews even when the agents found no issues in the visible
@@ -71,11 +83,22 @@ see the same staged diff, recorded failure, check count and saved Workflow prefe
 for principles, review focus and verification. They do not see each other's findings.
 **Agent work** shows both verdicts and the original repair commit when published.
 
-A change request gives the coding agent one opportunity to address the findings.
-The revised patch must differ from the first one and pass the entire check and review
-sequence again. An incomplete review, invalid response, timeout, check failure or unresolved
-finding stops publication. An attempt uses at most two coding calls and four reviewer calls
-under the existing repair job limit. Each call uses `repair.timeout_seconds`.
+A repair has **one correction pass**. A failed validation command or patch formatting
+check can use it before the first review. The agent gets filtered failure output and
+the staged patch. When
+the diagnostic contains no detected sensitive data, the worker keeps both ends of a
+long log so the agent can see the final assertion. Setup failures, missing executables,
+timeouts and unexpected branch or index changes stop the attempt. The worker removes non-ignored, untracked check
+artifacts in its private worktree before the correction.
+
+If both reviews finish and either asks for changes while that pass is still available, the
+agent receives ranked findings with IDs. It records which it fixed or disputed.
+Missing responses are marked unanswered. These notes describe the agent's claims.
+The revised patch must differ from the first, pass every check and receive two fresh
+passing reviews. A second failed check, an incomplete review or remaining finding stops
+publication. At most two coding calls and four reviewer calls run per repair. Each uses
+`repair.timeout_seconds`. A fresh attempt on the same incident and destination can
+receive filtered notes from an earlier attempt. It starts from a fresh checkout.
 Review the draft and CI results yourself before merging. Confirm recovery after rollout.
 
 ### Review an open PR
@@ -102,7 +125,38 @@ failure stops the review. If an agent cannot assess a particular fragment, the r
 continue with the remaining changes. The incomplete verdict and any findings stay local.
 The dashboard and combined comment show up to 20
 distinct findings from each reviewer, with a count when more findings were reported.
-A review cannot start a repair.
+A review never starts a fix by itself.
+
+### Fix a reviewed PR
+
+**Fix and push to PR** appears on the latest review of an open PR when that review requested
+changes. You can also run `opswatch fix PR-0010`. It needs `repair.enabled: true` and a running
+repair worker. Progress appears on the review.
+
+1. The worker confirms that the PR is open, comes from the same repository and still points
+   to the reviewed commit. It checks out that commit in a private worktree.
+2. The coding agent receives up to 20 saved findings, most severe first. It fixes or disputes
+   each one. Its shell has no network access and no GitHub credentials.
+3. Your configured `setup` and `checks` for that repository run. Both reviewers then review
+   the fix. One correction pass is available for a failed check or a new finding.
+4. The worker pushes one commit to the PR branch, then requests another review of the whole
+   PR. The commit uses your GitHub no-reply address, not your local Git email.
+
+**Setup and checks run the code of the PR on your computer.** So the worker fixes only a PR
+that the signed-in GitHub account opened and wrote every commit of. Fix someone else's PR by
+hand after you read it.
+
+A repository without an entry in `repair.repositories` has no local checks. The dashboard says
+so before you start, and only the two reviews run before the push.
+
+Nothing is pushed if the branch moved, the PR closed, a check failed or a reviewer still
+requests changes. The worker never overwrites another commit, pushes to a default or
+configured base branch, changes a fork, edits GitHub Actions files or merges the PR.
+
+Fixes have their own limit of `repair.max_per_day` in 24 hours, separate from incident
+repairs. The repair worker runs one job at a time and takes incident repairs first. Run
+`opswatch repairs` to list fixes and `opswatch cancel-repair FX-0001` to stop one before it
+is pushed.
 
 ### Choose automatic review coverage
 
@@ -114,7 +168,7 @@ SQLite and scans GitHub every two minutes while online.
 | --- | --- | --- |
 | `opswatch auto-reviews on` | New PRs targeting configured base branches of repositories mapped to enabled services. Requires enabled repairs. | None |
 | `opswatch auto-reviews on --account YOUR_LOGIN` | New PRs and new pushes to open PRs on any base branch in repositories owned by the signed-in account. | None |
-| `opswatch auto-reviews on --account YOUR_LOGIN --post-comments` | Same account coverage. | One comment with both verdicts per reviewed commit |
+| `opswatch auto-reviews on --account YOUR_LOGIN --post-comments` | Same account coverage. | One review per reviewed commit, with inline comments on affected lines |
 
 **Account coverage** includes accessible public and private repositories, even without
 OpsWatch mappings. It excludes archived or disabled repositories and repositories owned by
@@ -144,8 +198,29 @@ fetch. Once the reviewers have started, an interrupted job needs a manual re-rev
 ### Check GitHub delivery
 
 With `--post-comments`, completed automatic account reviews appear under your signed-in
-GitHub account. One review uses GitHub's **Comment** action with **Bug review** and
-**Code quality** sections. It never approves, formally requests changes or merges.
+GitHub account. One GitHub **Comment** opens with a merge confidence score, then shows
+both verdicts, security areas, coverage and the five highest-ranked findings. Expand the
+other findings, reviewer summaries or a prompt you can copy to a coding agent as needed.
+
+OpsWatch calculates the score from the recorded findings. The reviewers do not choose it.
+
+| Score | Rule |
+| --- | --- |
+| 5 | No findings and full coverage |
+| 4 | Only low severity findings, or a partial review with no findings |
+| 3 | At least one medium or unrated finding |
+| 2 | One high severity finding |
+| 1 | Several high severity findings, a high severity security finding, or possible credentials |
+
+When both reviewers report the same category on the same line, they share one finding and
+OpsWatch keeps both descriptions. High and medium findings also appear on the exact added or deleted line, up to ten per
+review. The summary keeps their description and points to the inline comment for the fix.
+Low findings, and findings without a confirmed line, stay in the summary. If GitHub rejects
+an inline position, OpsWatch posts the complete summary without inline comments. Each new
+push gets a new review, so a finding that remains can receive another inline comment.
+
+The score does not change the verdict or replace CI and human review.
+OpsWatch never approves, formally requests changes or merges.
 Everyone who can read the PR can see the posted findings. Published reviews omit saved
 Workflow preferences and incident context. The worker filters generated summaries and
 findings again before saving or posting. If either agent fails or returns a blocked verdict,

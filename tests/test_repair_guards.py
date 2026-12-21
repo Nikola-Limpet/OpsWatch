@@ -63,7 +63,18 @@ PASS = {"verdict": "pass", "summary": "No issues", "findings": []}
 CHANGE = {
     "verdict": "changes_requested",
     "summary": "Missing error path",
-    "findings": ["app.py:8 Missing customer throws. Add a regression test. token=private-value"],
+    "findings": [
+        {
+            "severity": "High",
+            "category": "Reliability",
+            "path": "app.py",
+            "line": 8,
+            "side": "new",
+            "problem": "Missing customer throws. token=private-value",
+            "fix": "Handle an absent customer.",
+            "verify": "Check the missing customer case.",
+        }
+    ],
 }
 
 
@@ -99,6 +110,10 @@ async def run_job(
                 review = next(review_results) if review_results else PASS
                 if isinstance(review, Exception):
                     raise review
+                schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+                if "security" in schema["required"]:
+                    checks = dict(access="unaffected", privacy="unaffected", delivery="unaffected")
+                    review = {"security": checks, **review}
                 report.write_text(json.dumps(review))
             else:
                 if revised and report.name == "correction.json":
@@ -106,7 +121,7 @@ async def run_job(
                 report.write_text(json.dumps({"outcome": "fixed", "summary": "Check missing customer"}))
         if "--unified=8" in argv:
             assert tree in argv
-            return f"diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-foo\n+{tree}\n"
+            return f"diff --git a/app.py b/app.py\n@@ -8 +8 @@\n-foo\n+{tree}\n"
         if "write-tree" in argv:
             return tree
         if "commit-tree" in argv:
@@ -123,6 +138,7 @@ async def run_job(
         return ""
 
     monkeypatch.setattr("opswatch.repairs.run", command)
+    monkeypatch.setattr("opswatch.repairs._worktree_link", lambda _: "gitdir: synthetic")
     await worker.execute(job)
     return worker.jobs.get(job["id"]), calls
 

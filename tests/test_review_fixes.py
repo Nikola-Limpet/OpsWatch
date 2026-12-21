@@ -1,0 +1,435 @@
+"""PR fixes against real Git remotes. GitHub, reviews and the coding agent are scripted."""
+
+import asyncio
+import json
+import subprocess
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from opswatch import repairs
+from opswatch.account_reviews import ACCOUNT, AUTO_SINCE
+from opswatch.config import Config
+from opswatch.dashboard import application, snapshot
+from opswatch.process import run as real_run
+from opswatch.review_fixes import FIX_CONFLICT, FIX_LIMIT, ReviewFixes, ReviewFixWorker
+from opswatch.reviews import PullRequests
+from opswatch.storage import Store
+
+FINDING = "[High][Reliability] app.py:1 — Wrong value. Fix: use 3. Verify: add a test."
+IDENTITY = {
+    f"GIT_{role}_{field}": value
+    for role in ("AUTHOR", "COMMITTER")
+    for field, value in (("NAME", "Private"), ("EMAIL", "private@school.example"))
+}
+
+
+class Flow:
+    def __init__(self, tmp_path, monkeypatch, *, mapped=True):
+        self.source, self.remote = tmp_path / "source", tmp_path / "remote.git"
+        self.source.mkdir()
+        (self.source / "app.py").write_text("value = 1\n")
+        for args in (["init", "-b", "main"], ["add", "."], ["commit", "-m", "baseline"]):
+            self.git(*args)
+        self.git("switch", "-c", "feature/value")
+        self.head = self.commit("value = 2\n")
+        self.git("clone", "--bare", str(self.source), str(self.remote))
+        repositories = [{"id": "web", "github": "owner/web", "checks": [["true"]]}] if mapped else []
+        self.config = Config.model_validate(
+            {
+                "data_dir": str(tmp_path / "data"),
+                "repair": {"enabled": True, "max_per_day": 2, "repositories": repositories},
+                "targets": [
+                    {
+                        "id": "web",
+                        "name": "Web",
+                        "kind": "http",
+                        "url": "https://example.com",
+                        **({"repair_repo": "web"} if mapped else {}),
+                    }
+                ],
+            }
+        )
+        self.store = Store(self.config.data_dir)
+        self.worker = ReviewFixWorker(self.config, self.store)
+        self.jobs = self.worker.jobs
+        self.pull = {
+            "url": "https://github.com/owner/web/pull/10",
+            "state": "OPEN",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": "feature/value",
+            "headRefOid": self.head,
+            "baseRefName": "main",
+            "author": {"login": "octo"},
+            "commits": [{"oid": self.head, "authors": [{"login": "Octo"}]}],
+        }
+        self.default = "main"
+        self.calls, self.prompts, self.reviewed, self.edits, self.verdicts = [], [], [], [], []
+        self.before_push = None
+        self.review_id = self.save_review("web")
+        monkeypatch.setattr(repairs, "run", self.run)
+        monkeypatch.setattr(repairs, "review_patch", self.review)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.source,
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**repairs.repair_environment(), **IDENTITY},
+        ).stdout.strip()
+
+    def commit(self, text):
+        (self.source / "app.py").write_text(text)
+        self.git("commit", "-am", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def tip(self):
+        return self.git("rev-parse", "refs/heads/feature/value", cwd=self.remote)
+
+    def save_review(self, repository, number=10, status="changes_requested"):
+        reviews = [
+            {
+                "role": role,
+                "round": 1,
+                "verdict": "changes_requested",
+                "summary": "Done",
+                "findings": [FINDING],
+            }
+            for role in ("bugs", "quality")
+        ]
+        with self.store.db as db:
+            cursor = db.execute(
+                "INSERT INTO pr_reviews"
+                "(repository,github,base,number,status,created,updated,head_sha,reviews)"
+                " VALUES (?,'owner/web','main',?,?,1,1,?,?)",
+                (repository, number, status, self.head, json.dumps(reviews)),
+            )
+        return f"PR-{cursor.lastrowid:04d}"
+
+    async def run(self, argv, **options):
+        argv = [str(self.remote) if part == "https://github.com/owner/web.git" else part for part in argv]
+        self.calls.append(argv)
+        if argv[:3] == ["gh", "repo", "view"]:
+            return json.dumps(
+                {
+                    "nameWithOwner": "owner/web",
+                    "viewerPermission": "WRITE",
+                    "defaultBranchRef": {"name": self.default},
+                }
+            )
+        if argv[:3] == ["gh", "pr", "view"]:
+            return json.dumps(self.pull)
+        if argv == ["gh", "api", "user"]:
+            return json.dumps({"login": "octo", "id": 42, "email": "private@school.example"})
+        if argv[0] == "codex":
+            self.prompts.append(options["stdin"])
+            edit, result = self.edits.pop(0)
+            if callable(edit):
+                await edit(Path(options["cwd"]))
+            elif edit is not None:
+                (Path(options["cwd"]) / "app.py").write_text(edit)
+            output = Path(argv[argv.index("--output-last-message") + 1])
+            response = {"id": "F1", "action": "fixed", "evidence": "Set to 3."}
+            output.write_text(
+                json.dumps({"outcome": "fixed", "summary": "Corrected", "responses": [response], **result})
+            )
+            return ""
+        if "push" in argv and self.before_push:
+            self.before_push()
+        return await real_run(argv, **options)
+
+    async def review(self, config, model, patch, context, *, runner, round_number):
+        self.reviewed.append((patch, context))
+        verdict = self.verdicts.pop(0) if self.verdicts else "pass"
+        return [
+            {
+                "role": role,
+                "round": round_number,
+                "verdict": verdict,
+                "summary": "Done",
+                "findings": [FINDING] if verdict == "changes_requested" else [],
+            }
+            for role in ("bugs", "quality")
+        ]
+
+    async def execute(self):
+        job = self.jobs.enqueue(self.review_id, "owner")
+        await self.worker.execute(self.jobs.claim())
+        return self.jobs.get(job["id"])
+
+    def pushed(self):
+        return [call for call in self.calls if "push" in call]
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch):
+    value = Flow(tmp_path, monkeypatch)
+    yield value
+    value.store.close()
+
+
+async def test_fix_pushes_one_reviewed_commit_to_the_pr_branch_and_requests_a_new_review(flow):
+    flow.edits = [("value = 3\n", {})]
+    result = await flow.execute()
+    assert result["status"] == "pushed", result
+    tip = flow.tip()
+    assert tip == result["commit_sha"] != flow.head
+    assert flow.git("rev-list", f"{flow.head}..{tip}", cwd=flow.remote) == tip
+    assert flow.git("show", f"{tip}:app.py", cwd=flow.remote) == "value = 3"
+    assert flow.git("rev-parse", "main", cwd=flow.remote) == flow.git("rev-parse", "main")
+    author = flow.git("show", "-s", "--format=%an <%ae> %cn <%ce>%n%B", tip, cwd=flow.remote)
+    assert author.count("octo <42+octo@users.noreply.github.com>") == 2
+    assert "private" not in author.lower()
+    assert "address review findings on #10" in author
+    # The first pass receives the saved findings. The fresh reviewers do not.
+    assert "Wrong value" in flow.prompts[0] and "1 fixed" in result["summary"]
+    assert "Wrong value" not in json.dumps(flow.reviewed)
+    assert "-value = 2" in flow.reviewed[0][0] and "value = 1" not in flow.reviewed[0][0]
+    queued = flow.store.db.execute("SELECT * FROM pr_reviews WHERE status='queued'").fetchall()
+    assert len(queued) == 1 and f"PR-{queued[0]['id']:04d}" in result["review_note"]
+    # The queued review replaces this one, so the button moves to the newest result.
+    with pytest.raises(ValueError, match="out of date"):
+        flow.jobs.enqueue(flow.review_id, "owner")
+
+
+async def test_account_coverage_reviews_the_new_commit_without_a_second_request(tmp_path, monkeypatch):
+    flow = Flow(tmp_path, monkeypatch, mapped=False)
+    flow.store.set(ACCOUNT, {"account": "owner", "post_comments": True, "repositories": ["owner/web"]})
+    flow.store.set(AUTO_SINCE, 1)
+    flow.edits = [("value = 3\n", {})]
+    visible = snapshot(flow.config)["pr_reviews"][0]
+    # The account scope alone has no local commands, and the dashboard says so.
+    assert visible["fix"] == {"available": True, "checks": 0, "job": None}
+    result = await flow.execute()
+    assert result["status"] == "pushed", result
+    assert "automatic review" in result["review_note"]
+    with pytest.raises(ValueError, match="already has a pushed fix"):
+        flow.jobs.enqueue(flow.review_id, "owner")
+    assert not flow.store.db.execute("SELECT 1 FROM pr_reviews WHERE status='queued'").fetchone()
+    flow.store.close()
+
+
+async def test_failed_check_stops_the_push_after_one_correction(flow):
+    flow.config.repair.repositories[0].checks = [
+        ["python3", "-B", "-c", "from app import value; assert value == 3, value"]
+    ]
+    flow.edits = [("value = 4\n", {}), ("value = 5\n", {})]
+    result = await flow.execute()
+    assert result["status"] == "blocked" and result["failed_check"] == "Check 1 of 1 (python3)"
+    assert len(flow.prompts) == 2 and "Wrong value" in flow.prompts[1]
+    assert not flow.pushed() and flow.tip() == flow.head
+
+
+async def test_reviewers_can_stop_the_push(flow):
+    flow.edits, flow.verdicts = [("value = 4\n", {}), ("value = 5\n", {})], ["changes_requested"] * 2
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "Nothing was pushed." in result["error"]
+    assert not flow.pushed()
+
+
+async def test_disputed_findings_leave_the_pr_unchanged(flow):
+    dispute = {"id": "F1", "action": "disputed", "evidence": "The value is read from settings."}
+    flow.edits = [(None, {"responses": [dispute]})]
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "no file changes" in result["error"]
+    assert "read from settings" in result["summary"]
+    assert flow.tip() == flow.head
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"state": "MERGED"}, "no longer open"),
+        ({"isCrossRepository": True}, "fork"),
+        ({"headRefOid": "b" * 40}, "newer commits"),
+        ({"baseRefName": "release"}, "another branch"),
+        ({"url": "https://github.com/other/web/pull/10"}, "verify the pull request"),
+        ({"headRefName": "main", "baseRefName": "main"}, "pull request branch"),
+        ({"author": {"login": "mallory"}}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": "octo"}, {"login": "mallory"}]}]}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": ""}]}]}, "signed-in account"),
+        ({"commits": []}, "signed-in account"),
+        ({"commits": [{"authors": [{"login": "octo"}]}] * 100}, "signed-in account"),
+    ],
+)
+async def test_unverified_pull_requests_never_reach_the_agent(flow, change, message):
+    flow.pull.update(change)
+    result = await flow.execute()
+    assert result["status"] == "blocked" and message in result["error"]
+    assert not flow.prompts and not flow.pushed()
+    # No agent ran, so the request does not use one of the two daily fixes.
+    for _ in range(2):
+        assert (await flow.execute())["status"] == "blocked"
+
+
+async def test_a_main_branch_never_receives_an_agent_commit(flow):
+    flow.default = "feature/value"
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "main branch" in result["error"]
+    assert not flow.prompts
+
+
+@pytest.mark.parametrize("rewound", [False, True])
+async def test_a_branch_that_moves_before_the_push_is_never_overwritten(flow, rewound):
+    newer = flow.git("rev-parse", "main") if rewound else flow.commit("value = 9\n")
+
+    def move():
+        flow.git("push", "--force", str(flow.remote), f"{newer}:refs/heads/feature/value")
+
+    flow.edits, flow.before_push = [("value = 3\n", {})], move
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "did not accept the push" in result["error"]
+    assert flow.tip() == newer
+    assert "commit_url" not in snapshot(flow.config)["pr_reviews"][0]["fix"]["job"]
+
+
+async def test_a_lost_push_response_is_confirmed_from_the_branch(flow, monkeypatch):
+    original = flow.run
+
+    async def lost(argv, **options):
+        result = await original(argv, **options)
+        if "push" in argv:
+            raise RuntimeError("git exited 128: connection reset")
+        return result
+
+    monkeypatch.setattr(repairs, "run", lost)
+    flow.edits = [("value = 3\n", {})]
+    result = await flow.execute()
+    assert result["status"] == "pushed" and flow.tip() == result["commit_sha"]
+
+
+async def test_workflow_and_secret_files_cannot_be_pushed(flow):
+    async def edit(tree):
+        (tree / ".github/workflows").mkdir(parents=True)
+        (tree / ".github/workflows/ci.yml").write_text("on: push\n")
+
+    flow.edits = [(edit, {})]
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "GitHub Actions" in result["error"]
+    assert flow.tip() == flow.head
+
+
+async def test_cancellation_and_withdrawn_access_stop_before_publication(flow):
+    async def cancel(tree):
+        flow.jobs.cancel("FX-0001")
+
+    async def withdraw(tree):
+        flow.config.targets[0].enabled = False
+
+    flow.edits = [(cancel, {}), (withdraw, {})]
+    assert (await flow.execute())["status"] == "cancelled"
+    result = await flow.execute()
+    assert result["status"] == "cancelled" and "review scope" in result["summary"]
+    assert not flow.pushed()
+
+
+def test_queue_is_idempotent_limited_and_only_accepts_current_findings(flow):
+    first = flow.jobs.enqueue(flow.review_id, "owner")
+    assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == first["id"]
+    newer = flow.save_review("web")
+    with pytest.raises(ValueError, match=FIX_CONFLICT):
+        flow.jobs.enqueue(newer, "owner")
+    flow.jobs.cancel(first["id"])
+    with pytest.raises(ValueError, match="out of date"):
+        flow.jobs.enqueue(flow.review_id, "owner")
+    with pytest.raises(ValueError, match="requested changes"):
+        flow.jobs.enqueue(flow.save_review("web", 11, "passed"), "owner")
+    for ref in ("PR-9999", "OW-0001", "PR-1; rm", None):
+        with pytest.raises(ValueError, match="Review not found"):
+            flow.jobs.enqueue(ref, "owner")
+    for number in (12, 13):
+        flow.jobs.enqueue(flow.save_review("web", number), "owner")
+    with pytest.raises(ValueError, match=FIX_LIMIT):
+        flow.jobs.enqueue(flow.save_review("web", 14), "owner")
+
+
+async def test_repair_worker_runs_queued_review_fixes(flow):
+    flow.edits = [("value = 3\n", {})]
+    flow.jobs.enqueue(flow.review_id, "owner")
+    service = asyncio.create_task(repairs.RepairWorker(flow.config, flow.store).serve())
+    try:
+        async with asyncio.timeout(20):
+            while flow.jobs.get("FX-0001")["status"] != "pushed":
+                await asyncio.sleep(0.05)
+    finally:
+        service.cancel()
+        await asyncio.gather(service, return_exceptions=True)
+    assert flow.tip() != flow.head
+
+
+async def test_dashboard_starts_a_fix_without_accepting_code_or_targets(flow):
+    app = application(flow.config)
+    url = f"/api/reviews/{flow.review_id}/fix"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        token = (await client.get("/api/csrf")).json()
+        headers = {"Origin": "http://localhost", "X-OpsWatch-CSRF": next(iter(token.values()))}
+        assert (await client.post(url, json={})).status_code == 403
+        assert (await client.post(url, headers=headers, json={"branch": "main"})).status_code == 400
+        assert (await client.post("/api/reviews/OW-1/fix", headers=headers, json={})).status_code == 404
+        response = await client.post(url, headers=headers, json={})
+        assert response.status_code == 202 and response.json()["status"] == "queued"
+        data = (await client.get("/api/snapshot")).json()["pr_reviews"][0]["fix"]
+        assert data["available"] is False and data["job"]["id"] == "FX-0001"
+        assert data["checks"] == 1
+        assert str(flow.config.data_dir) not in json.dumps(data)
+
+
+async def test_cloud_fix_round_trip_names_only_a_fixable_review(flow):
+    from test_cloud_store import MemoryRelay
+
+    from opswatch.cloud_bridge import CloudBridge
+    from opswatch.cloud_relay import application as relay_application
+
+    relay = MemoryRelay()
+    app = relay_application(relay, "bridge-secret-test", "csrf-secret")
+    identity = str(uuid4())
+    headers = {
+        "Origin": "http://localhost",
+        "X-OpsWatch-CSRF": "csrf-secret",
+        "X-OpsWatch-Request-ID": identity,
+    }
+    other = flow.save_review("web", 11, "passed")
+    url = f"/api/reviews/{flow.review_id}/fix"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        bridge = CloudBridge(
+            flow.config,
+            flow.store,
+            client=client,
+            clock=relay.clock,
+            url="http://localhost",
+            token="bridge-secret-test",
+            publish_icons=False,
+        )
+        assert await bridge.sync_once()
+        assert (await client.post(url, json={})).status_code == 403
+        assert (await client.post(url, headers=headers, json={"head": "x"})).status_code == 400
+        assert (await client.post(f"/api/reviews/{other}/fix", headers=headers, json={})).status_code == 409
+        assert (await client.post(url, headers=headers, json={})).status_code == 202
+        assert await bridge.sync_once()
+        receipt = (await client.get(f"/api/commands/{identity}")).json()
+        assert receipt["state"] == "done", receipt
+        assert receipt["result"]["id"] == "FX-0001"
+        review = next(
+            r for r in (await client.get("/api/snapshot")).json()["pr_reviews"] if r["id"] == flow.review_id
+        )
+        assert review["fix"]["job"]["status"] == "queued"
+
+
+def test_interrupted_fix_is_recorded_and_can_be_requested_again(flow):
+    flow.jobs.enqueue(flow.review_id, "owner")
+    flow.jobs.claim()
+    ReviewFixes(flow.config, flow.store).recover_interrupted()
+    assert flow.jobs.get("FX-0001")["status"] == "interrupted"
+    assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == "FX-0002"
+    assert PullRequests(flow.config, flow.store).claim() is None
+    assert time.time() - flow.jobs.get("FX-0002")["created"] < 60

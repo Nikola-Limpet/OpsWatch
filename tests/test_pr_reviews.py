@@ -13,7 +13,8 @@ from opswatch.auto_reviews import discovery, scan
 from opswatch.cli import execute, parser
 from opswatch.config import Config
 from opswatch.repairs import Repairs
-from opswatch.review_comment import _body
+from opswatch.review_comment import _body, _review
+from opswatch.review_report import BatchReport, merge_anchors
 from opswatch.reviews import SCAN_INTERVAL, PullRequests, review_snapshot
 from opswatch.storage import Store
 from opswatch.types import Observation
@@ -114,6 +115,22 @@ def test_review_budget_is_independent_of_repair_budget(workspace):
     assert Repairs(config, store).enqueue(incident["ref"], "owner")["status"] == "queued"
 
 
+CHECKS = {"access": "unaffected", "privacy": "unaffected", "delivery": "unaffected"}
+
+
+def finding(problem, *, path="cart.py", line=1, side="new", severity="Medium", category="Correctness"):
+    return {
+        "path": path,
+        "line": line,
+        "side": side,
+        "severity": severity,
+        "category": category,
+        "problem": problem,
+        "fix": "Use the unit price times the quantity.",
+        "verify": "Two items at five should total ten.",
+    }
+
+
 class ReviewCommands:
     """Only support GitHub reads and sandboxed reviewers, never run setup or PR code."""
 
@@ -153,6 +170,9 @@ class ReviewCommands:
         result = self.results[len(self.prompts) - 1]
         if isinstance(result, Exception):
             raise result
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        if "security" in schema["required"]:
+            result = {"security": CHECKS, **result}
         report.write_text(json.dumps(result))
         return ""
 
@@ -213,7 +233,7 @@ async def test_one_finding_blocks_a_clean_result_and_redacts_secrets(workspace, 
     commands.results[1] = {
         "verdict": "changes_requested",
         "summary": "Incorrect total, token=private-value",
-        "findings": ["cart.py:1 adds the quantity to the unit price. password=private-value"],
+        "findings": [finding("Adds the quantity to the unit price. password=private-value")],
     }
     result = await run_review(workspace)
     assert result["status"] == "changes_requested", result
@@ -262,7 +282,7 @@ async def test_limited_review_uses_only_safe_evidence_and_never_returns_a_full_p
     commands.results[1] = {
         "verdict": verdict,
         "summary": "cart.py:1 ghp_sensitiveoutput",
-        "findings": ["cart.py:1 wrong total"] if verdict == "changes_requested" else [],
+        "findings": [finding("Wrong total")] if verdict == "changes_requested" else [],
     }
     result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
@@ -303,7 +323,7 @@ async def test_ineligible_pull_requests_stop_before_inference(workspace, command
 @pytest.mark.parametrize(
     "failure",
     [
-        {"verdict": "pass", "summary": "Conflicting result", "findings": ["cart.py:1 wrong total"]},
+        {"verdict": "pass", "summary": "Conflicting result", "findings": [finding("Wrong total")]},
         {"verdict": "pass"},
         RuntimeError("Review failed token=private-value"),
     ],
@@ -688,7 +708,7 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
             assert "synthetic-hidden" not in prompt
             assert ("partial review" in prompt) is filtered
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
-    assert "completed all 3 batches" in body
+    assert "all 3 batches completed" in body
     assert ("Partial review" in body) is filtered
     assert "synthetic-hidden" not in body
     assert "run_part_" not in str(result)
@@ -699,20 +719,24 @@ async def test_both_roles_cover_every_batch_once_with_live_progress_and_one_slot
 
 async def test_findings_from_first_and_last_batches_reach_a_single_filtered_comment(workspace, commands):
     large_pr(commands)
+    # Exercise the same credential pattern at runtime without committing a token-shaped value.
+    synthetic = "ghp_" + "synthetic_hidden_"
     commands.results[0].update(
         verdict="changes_requested",
-        summary="ghp_synthetic_hidden_summary",
-        findings=["first.py:1 regression"],
+        summary=synthetic + "summary",
+        findings=[finding("Regression", path="part0.py")],
     )
     commands.results[5].update(
-        verdict="changes_requested", findings=["last.py:9 bug", "last.py:10 ghp_synthetic_hidden_report"]
+        verdict="changes_requested",
+        findings=[finding("Bug", path="part2.py"), finding(synthetic + "report", path="part2.py")],
     )
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "changes_requested"
     assert result["comment_status"] == "pending"
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
-    assert body.count("first.py:1 regression") == body.count("last.py:9 bug") == 1
-    assert "last.py:10 [redacted]" in body
+    assert body.count("`part0.py:1` · *Bug review*<br>Regression") == 1
+    assert body.count("`part2.py:1` · *Code quality*<br>Bug") == 1
+    assert r"`part2.py:1` · *Code quality*<br>\[redacted\]" in body
     assert "synthetic_hidden" not in str(commands.prompts) + str(result) + body
     assert "Batch notes 1" not in commands.prompts[2]
     assert "Batch notes 1" in commands.prompts[3]
@@ -734,11 +758,13 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
 async def test_inconclusive_batch_still_allows_later_findings_but_no_comment(workspace, commands):
     large_pr(commands)
     commands.results[2].update(verdict="blocked", summary="Cannot assess this fragment.")
-    commands.results[5].update(verdict="changes_requested", findings=["part2.py:1 missing validation"])
+    commands.results[5].update(
+        verdict="changes_requested", findings=[finding("Input is not validated.", path="part2.py")]
+    )
     result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 6
     assert result["review_progress"]["completed"] == 2
-    assert "part2.py:1 missing validation" in str(result["reviews"])
+    assert "part2.py:1 — Input is not validated." in str(result["reviews"])
     assert "Batch 2 of 3 was blocked" in str(result["reviews"])
     assert result["status"] == "blocked"
     assert result["comment_status"] == "skipped"
@@ -789,3 +815,154 @@ async def test_ordinary_diff_mentioning_fragment_label_gets_no_elision_instructi
     assert result["status"] == "passed"
     for prompt in commands.prompts:
         assert "identical prefix/suffix" not in prompt
+
+
+async def test_structured_report_preserves_priority_location_and_security_scope(workspace, commands):
+    commands.results[1] = {
+        "verdict": "changes_requested",
+        "summary": "Check the new receipt.",
+        "security": {**CHECKS, "privacy": "finding", "access": "reviewed"},
+        "findings": [
+            finding("Add a rounding test.", severity="Low", category="Testing"),
+            finding("Remove private details from receipts.", severity="High", category="Security"),
+        ],
+    }
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "changes_requested"
+    quality = result["reviews"][1]
+    assert quality["security"] == commands.results[1]["security"]
+    first, second = quality["findings"]
+    assert first.startswith("[High][Security] cart.py:1 — Remove private details")
+    assert " Fix: " in first and " Verify: " in first
+    assert second.startswith("[Low][Testing]")
+    assert "permission checks" in commands.prompts[1] and "lockfiles" in commands.prompts[1]
+    assert "permission checks" not in commands.prompts[0]
+    body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+    assert "| Security · Access control | ✅ No findings |" in body
+    assert "| Security · Data handling | ⚠️ See findings |" in body
+    assert body.index("High · Security") < body.index("Low · Testing")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"security": None},
+        {"security": {"access": "reviewed"}},
+        {"security": {**CHECKS, "delivery": "incomplete"}},
+        {"security": {**CHECKS, "access": "finding"}},
+        {"findings": [finding("Unaccounted for.", category="Security")]},
+        {"findings": [finding("Invented file.", path="private.py")]},
+        {"findings": [finding("Invented line.", line=900)]},
+        {"findings": [finding("Invalid category.", category="Other")]},
+        {"findings": [finding("Bad severity.", severity="Urgent")]},
+        {"findings": [finding("Missing check.") | {"verify": " "}]},
+        {"findings": ["legacy raw result"]},
+    ],
+)
+async def test_invalid_or_ungrounded_new_reports_cannot_publish(workspace, commands, change):
+    if "findings" in change:
+        change["verdict"] = "changes_requested"
+    commands.results[1].update(change)
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked"
+    assert result["comment_status"] == "skipped"
+    assert "private.py" not in str(result)
+    assert "legacy raw result" not in str(result)
+
+
+async def test_incomplete_security_check_explains_block_and_cannot_publish(workspace, commands):
+    commands.results[1].update(
+        verdict="blocked",
+        summary="Access policy evidence is missing.",
+        security={**CHECKS, "access": "incomplete"},
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "blocked"
+    assert result["reviews"][1]["security"]["access"] == "incomplete"
+    assert result["comment_status"] == "skipped"
+    with pytest.raises(ValueError):
+        _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+
+
+@pytest.mark.parametrize("only_sensitive", [True, False])
+async def test_local_credential_warning_contains_only_counts_and_never_clears_pr(
+    workspace, commands, only_sensitive
+):
+    secret = "ghp_" + "synthetic_review_sample"
+    commands.diff = DIFF.replace("+total = price + count", f"+{secret}")
+    if not only_sensitive:
+        commands.diff += "+calculate()\n"
+        commands.metadata["additions"] = 2
+    result = await run_automatic_review(workspace, commands)
+    assert result["review_progress"]["flagged_files"] == 1
+    assert result["coverage_limited"]
+    assert secret not in str(result) + str(commands.prompts)
+    if only_sensitive:
+        assert result["status"] == "blocked"
+        assert result["comment_status"] == "skipped"
+        assert not commands.prompts
+        assert workspace[1].db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    else:
+        assert result["status"] == "partial"
+        body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
+        assert "Possible credential material" in body and secret not in body
+
+
+async def test_quality_scope_combines_each_batch_without_weakening_prior_findings(workspace, commands):
+    large_pr(commands)
+    commands.results[1].update(
+        security={**CHECKS, "privacy": "finding"},
+        verdict="changes_requested",
+        findings=[finding("Mask contact details.", category="Security", path="part0.py")],
+    )
+    commands.results[3]["security"] = {**CHECKS, "access": "reviewed", "privacy": "reviewed"}
+    result = await run_automatic_review(workspace, commands)
+    assert result["status"] == "changes_requested"
+    assert result["reviews"][1]["security"] == {**CHECKS, "privacy": "finding", "access": "reviewed"}
+    assert "Mask contact details." not in commands.prompts[4]
+
+
+def test_summary_limit_prioritizes_late_high_impact_findings_and_retains_redactions():
+    from opswatch.reviewers import _combine
+
+    reports = [
+        {"verdict": "changes_requested", "findings": [f"[Low][Testing] f.py:{n} — Missing test."]}
+        for n in range(1, 24)
+    ]
+    hidden = "[High][Security] sensitive.py:4 [redacted]"
+    reports.append({"verdict": "changes_requested", "findings": [hidden, hidden]})
+    result = _combine(reports, 24, 24)
+    assert result["findings"][:2] == [hidden, hidden]
+    assert len(result["findings"]) == 20
+    assert "Showing 20 of 25" in result["summary"]
+
+
+async def test_confirmed_diff_sides_reach_the_comment_but_not_the_dashboard(workspace, commands):
+    commands.results[0].update(
+        verdict="changes_requested", findings=[finding("Removed the product.", side="old")]
+    )
+    commands.results[1].update(verdict="changes_requested", findings=[finding("Wrong total.")])
+    result = await run_automatic_review(workspace, commands)
+    _, store, _ = workspace
+    saved = json.loads(store.db.execute("SELECT reviews FROM pr_reviews").fetchone()[0])
+    assert [record["anchors"] for record in saved] == [{"cart.py:1": "LEFT"}, {"cart.py:1": "RIGHT"}]
+    assert "anchors" not in str(result["reviews"])
+    _, comments = _review(HEAD, saved, base_sha=commands.metadata["baseRefOid"], inline=True)
+    assert [(c["side"], c["line"]) for c in comments] == [("LEFT", 1), ("RIGHT", 1)]
+
+
+def test_anchor_sides_follow_the_diff_and_conflicts_are_dropped():
+    batch = "diff --git a/a.py b/a.py\n@@ -1,0 +1,2 @@\n+one\n+two\n@@ -9 +10,0 @@\n-gone\n"
+    report = BatchReport.model_validate(
+        {
+            "verdict": "changes_requested",
+            "summary": "Two",
+            "findings": [
+                finding("Mislabelled.", path="a.py", line=2, side="old"),
+                finding("Deleted.", path="a.py", line=9, side="old"),
+            ],
+        }
+    )
+    assert report.record(batch)["anchors"] == {"a.py:2": "RIGHT", "a.py:9": "LEFT"}
+    left, right = {"a.py:1": "LEFT"}, {"a.py:1": "RIGHT", "b.py:1": "RIGHT"}
+    assert merge_anchors([left, right, left]) == {"b.py:1": "RIGHT"}

@@ -27,6 +27,7 @@ ASSETS = Path(__file__).with_name("dashboard_assets")
 LIMIT = 4 * 1024 * 1024
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\Z")
 INCIDENT = re.compile(r"OW-[0-9]{1,17}\Z")
+REVIEW = re.compile(r"PR-[0-9]{4,17}\Z")
 ASSET_NAMES = {"app.css", "app.js", "geist-sans.woff2", "geist-mono.woff2", "FONT-LICENSE.txt"}
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -118,6 +119,10 @@ def validate_snapshot(snapshot):
             raise ValueError("Invalid project services")
         for service in services:
             validate_service(service)
+    for review in snapshot.get("pr_reviews", []):
+        fix = review.get("fix")
+        if fix is not None and not (isinstance(fix, dict) and isinstance(fix.get("job") or {}, dict)):
+            raise ValueError("Invalid review fix")
     for incident in snapshot.get("incidents", []) + snapshot.get("repair_incidents", []):
         if not isinstance(incident.get("ref"), str) or not INCIDENT.fullmatch(incident["ref"]):
             raise ValueError("Invalid incident reference")
@@ -347,6 +352,16 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
             raise RelayError(400, "Supply only an enabled value of true or false.")
         return await enqueue_command(request, kind, target, payload)
 
+    async def enqueue_fix(request: Request):
+        if not authorized(request):
+            raise RelayError(403, "Reload the dashboard before starting a fix.")
+        target = request.path_params["target"]
+        if not REVIEW.fullmatch(target):
+            return Response(status_code=404)
+        if await read_json(request, 128, allow_empty=True):
+            raise RelayError(400, "Supply no options with this request.")
+        return await enqueue_command(request, "fix", target, {})
+
     async def review(request: Request):
         if not authorized(request):
             raise RelayError(403, "Reload the dashboard before requesting a review.")
@@ -405,6 +420,7 @@ def application(store, bridge_token: str, csrf_token: str, assets_path=None) -> 
         ("/api/bridge/sync", sync, ["POST"]),
         ("/api/incidents/{target}/fix", enqueue, ["POST"]),
         ("/api/reviews", review, ["POST"]),
+        ("/api/reviews/{target}/fix", enqueue_fix, ["POST"]),
         ("/api/{kind}/{target}/monitoring", enqueue, ["POST"]),
         ("/api/commands/{identity}", command, ["GET"]),
         ("/api/studio", studio_state, ["GET"]),

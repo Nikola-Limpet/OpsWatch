@@ -500,9 +500,11 @@ reference, reviewed commit, merge commit, and provider deployment revision.
   requires a running monitor, fresh post-deployment probes, and complete post-deployment
   source coverage from that environment. A rollback, stopped monitor, failed or challenged
   probe, or delayed or partial log coverage never produces a verified state.
-- **Manual verification:** For event- and log-based failures, fresh probes and quiet logs
-  alone cannot confirm that the failing operation works. OpsWatch marks these as **Needs
-  manual verification** rather than verified recovery.
+- **Manual verification** applies when an incident recovered before the fix went live,
+  when the original incident expired without a verified recovery, or when quiet logs
+  cannot prove the failing operation works. Exercise the operation on the active release.
+  After the original incident expires, a saved verification can still confirm the same
+  deployment with fresh health and coverage checks. A rollback invalidates that proof.
 - **Recurring failures:** If the same failure returns after a merged repair or verified
   recovery, OpsWatch links the new incident to the earlier repair attempt, sends one
   recurrence alert, shows the last known working revision when available, and pauses

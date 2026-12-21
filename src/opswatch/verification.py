@@ -721,6 +721,8 @@ def evaluate_verification(
     working_rows: list[dict],
     prior: dict | None,
     now: float,
+    *,
+    incident_archived: bool = False,
 ) -> dict:
     """Compute the durable post-merge verification record for one merged repair."""
     prior = prior if isinstance(prior, dict) else {}
@@ -1023,12 +1025,29 @@ def evaluate_verification(
         direct_healthy = bool(direct_fresh and direct_check.get("healthy") == 1)
         direct_failed = bool(direct_fresh and direct_check.get("healthy") == 0)
         recovery_evidence = (incident.get("evidence") or {}).get("recovery") or {}
+        resolved_at = (
+            _positive_time(incident.get("updated"))
+            if incident.get("status") == "resolved" and not incident_archived
+            else None
+        )
+        # A job's initial evidence predates the recovery. Once the original
+        # incident expires, only this deployment's own saved proof can replace it.
+        saved_recovery = (
+            incident_archived
+            and verified_at is not None
+            and post_deploy_since <= verified_at <= now
+            and prior.get("repair_ref") == job["id"]
+            and prior.get("incident_ref") == incident["ref"]
+            and prior.get("condition_key") == incident["key"]
+            and prior.get("target") == incident["target"]
+            and valid_sha((verified_revision or {}).get("commit_sha")) in expected_commits
+            and (verified_revision or {}).get("deployment_id") == (matched or {}).get("deployment_id")
+        )
         probe_verified = bool(
             incident.get("kind") not in QUIET_KINDS
             and probe_status == "passed"
             and direct_healthy
-            and incident.get("status") == "resolved"
-            and (_positive_time(incident.get("updated")) or 0) >= deploy_boundary
+            and (saved_recovery or (resolved_at is not None and resolved_at >= deploy_boundary))
             and not recovery_evidence.get("quiet_seconds")
             and recovery_evidence.get("sample_status") != "no_recent_sample"
         )
@@ -1049,6 +1068,20 @@ def evaluate_verification(
                 f"Verified recovery in {environment}: {_revision_label(matched)} passed fresh probes "
                 "with complete source coverage."
             )
+        elif (
+            direct_healthy
+            and incident.get("kind") not in QUIET_KINDS
+            and (incident_archived or (resolved_at is not None and resolved_at < deploy_boundary))
+        ):
+            status = "manual_verification_required"
+            manual_verification_required = True
+            reason = (
+                "The original recovery record has expired."
+                if incident_archived
+                else "The incident recovered before deployment."
+            )
+            manual_reason = f"{reason} Verify the failing operation on the active deployment."
+            summary = manual_reason
         elif incident.get("kind") in QUIET_KINDS or probe_status == "not_applicable":
             status = "manual_verification_required"
             manual_verification_required = True
@@ -2098,6 +2131,7 @@ class VerificationTracker:
                 working_rows,
                 prior,
                 now,
+                incident_archived=job["incident"] not in incidents_by_ref,
             )
             if rec_env_id is not None and record["status"] == "verified" and record.get("verified_revision"):
                 self._save_working_revision(
@@ -2482,6 +2516,7 @@ def load_read_only_timelines(
             working_by_key.get((target.id, rec_env_id), []) if rec_env_id is not None else [],
             saved,
             now,
+            incident_archived=job["incident"] not in incident_by_ref,
         )
         records_by_repair[job["id"]] = record
         rec = record.get("recurrence")

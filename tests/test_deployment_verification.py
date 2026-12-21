@@ -2739,6 +2739,72 @@ def test_prune_respects_merge_order_active_work_and_owner_decisions(tmp_path):
     store.close()
 
 
+def test_recovery_before_rollout_requires_manual_evidence_even_after_fresh_probes(tmp_path):
+    cfg = _config(tmp_path)
+    now = time.time()
+    with closing(Store(cfg.data_dir)) as store:
+        incident, job = _create_merged_repair(cfg, store, now=now - 120)
+        _observe_probes_and_coverage(store, cfg, now - 90)
+        assert store.incident(incident["ref"])["status"] == "resolved"
+        for checked in (now, now + 60):
+            store.set("heartbeat", checked)
+            _observe_deployment(
+                store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=checked, deployed_at=now - 30
+            )
+            _observe_probes_and_coverage(store, cfg, checked)
+            (record,) = VerificationTracker(cfg, store).reconcile(now=checked)
+            assert record["status"] == "manual_verification_required"
+            assert record["verified_at"] is None and record["manual_verification_required"]
+            assert "before deployment" in record["manual_verification_reason"]
+            _, saved = verification.load_read_only_timelines(
+                store.db, cfg, [], checked, repair_ids=[job["id"]]
+            )
+            assert saved[job["id"]]["status"] == record["status"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_retired_incident_preserves_only_proven_recovery_with_fresh_evidence(tmp_path, verified):
+    cfg = _config(tmp_path)
+    now = time.time()
+    then = now - 8 * 86400
+    with closing(Store(cfg.data_dir)) as store:
+        incident, job = _create_merged_repair(cfg, store, now=then - 120)
+        store.set("heartbeat", then)
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=then, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, then)
+        if verified:
+            assert VerificationTracker(cfg, store).reconcile(now=then)[0]["status"] == "verified"
+        store.prune(1, targets=cfg.targets)
+        assert not store.incident(incident["ref"])
+
+    with closing(Store(cfg.data_dir)) as store:
+        tracker = VerificationTracker(cfg, store)
+        assert tracker.reconcile(now=now)[0]["status"] == "monitor_stopped"
+        store.set("heartbeat", now)
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=now, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, now)
+        expected = "verified" if verified else "manual_verification_required"
+        _, saved = verification.load_read_only_timelines(store.db, cfg, [], now, repair_ids=[job["id"]])
+        assert saved[job["id"]]["status"] == expected
+        (record,) = tracker.reconcile(now=now)
+        assert record["status"] == expected
+        assert record["verified_at"] == (then if verified else None)
+        # A live provider signal or a new incident must still win over the old receipt.
+        _observe_deployment(store, cfg, deployment_id="old", commit_sha=SHA_OLD, now=now + 1, rollback=True)
+        assert tracker.reconcile(now=now + 1)[0]["status"] == "rolled_back"
+        _observe_deployment(
+            store, cfg, deployment_id="fix", commit_sha=SHA_MERGED, now=now + 2, deployed_at=then - 30
+        )
+        _observe_probes_and_coverage(store, cfg, now + 2)
+        (restored,) = tracker.reconcile(now=now + 2)
+        assert restored["status"] == "manual_verification_required"
+        assert restored["verified_at"] is None
+
+
 def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp_path, monkeypatch):
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)

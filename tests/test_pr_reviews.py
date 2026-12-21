@@ -826,6 +826,23 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
 
+async def test_inconclusive_citation_correction_still_reviews_later_batches(workspace, commands):
+    large_pr(commands)
+    commands.results[1].update(
+        verdict="changes_requested", findings=[finding("Incorrect total.", path="part0.py", line=51)]
+    )
+    commands.results.insert(2, dict(verdict="blocked", summary="Cannot locate this issue.", findings=[]))
+    commands.results[-1].update(
+        verdict="changes_requested", findings=[finding("Input is not validated.", path="part2.py")]
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 7
+    assert commands.prompts[2].startswith("Citation correction.")
+    assert result["review_progress"]["completed"] == 2
+    assert "part2.py:1 — Input is not validated." in str(result["reviews"])
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+
+
 async def test_inconclusive_batch_still_allows_later_findings_but_no_comment(workspace, commands):
     large_pr(commands)
     commands.results[2].update(verdict="blocked", summary="Cannot assess this fragment.")
@@ -1070,6 +1087,7 @@ async def test_generated_assets_use_zero_inference_bytes_and_credential_checks_s
     assert progress["lock_files"] == 1 and progress["generated_files"] == 2
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
     assert "2 generated assets" in body and "1 lockfile" in body and "repository security scan" in body
+    assert "configured branch or default HEAD" in body and "reviewed PR commit" in body
     assert all("total = price" in p for p in commands.prompts)
     assert all(
         data not in str(commands.prompts) + str(result) + body for data in [marker, *generated.values()]
@@ -1095,7 +1113,7 @@ def test_citation_guide_uses_only_visible_lines_and_omits_an_oversized_index():
 
 
 async def test_citation_correction_cannot_swap_security_controls(workspace, commands):
-    issue = finding("Private draft.", line=51, category="Security")
+    issue = finding("Unfiltered record in the log.", line=51, category="Security")
     response = {"verdict": "changes_requested", "findings": [issue], "summary": "Private observation."}
     commands.results[1] = {**response, "security": {**CHECKS, "privacy": "finding"}}
     commands.results.append(
@@ -1104,7 +1122,9 @@ async def test_citation_correction_cannot_swap_security_controls(workspace, comm
     result = await run_automatic_review(workspace, commands)
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
     assert len(commands.prompts) == 3 and "Private observation" not in commands.prompts[2]
-    assert "Private draft" not in commands.prompts[2] and '["privacy"]' in commands.prompts[2]
+    assert issue["problem"] in commands.prompts[2] and "cart.py:51" not in commands.prompts[2]
+    assert json.dumps(commands.results[1]["security"]) in commands.prompts[2]
+    assert "changed the original findings" in str(result)
 
 
 async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspace, commands):
@@ -1116,7 +1136,7 @@ async def test_invalid_report_reason_excludes_raw_model_keys_and_values(workspac
 
 
 @pytest.mark.parametrize(
-    "outcome", ["valid", "dropped", "wrong-category", "still-invalid", "disabled", "stale"]
+    "outcome", ["valid", "dropped", "wrong-category", "substituted", "still-invalid", "disabled", "stale"]
 )
 async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a_pass(
     workspace, commands, outcome
@@ -1130,6 +1150,8 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     }
     if outcome == "dropped":
         corrected.update(verdict="pass", findings=[])
+    elif outcome == "substituted":
+        corrected["findings"][0]["problem"] = "Unrelated defect."
     elif outcome == "wrong-category":
         corrected["findings"][0]["category"] = "Testing"
     elif outcome == "still-invalid":
@@ -1161,6 +1183,25 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
         assert "cart.py:1" in result["reviews"][1]["findings"][0]
     else:
         assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+
+
+@pytest.mark.parametrize("access", ["finding", "reviewed"])
+async def test_citation_correction_preserves_each_security_check(workspace, commands, access):
+    checks = {**CHECKS, "access": "finding", "privacy": "finding"}
+    issue = finding("Private data exposed.", category="Security", line=51)
+    commands.results[1].update(verdict="changes_requested", security=checks, findings=[issue])
+    commands.results.append(
+        {**commands.results[1], "security": {**checks, "access": access}, "findings": [{**issue, "line": 1}]}
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 3
+    assert json.dumps(checks) in commands.prompts[-1]
+    if access == "finding":
+        assert result["status"] == "changes_requested"
+        assert result["reviews"][1]["security"] == checks
+    else:
+        assert result["status"] == "blocked"
+        assert result["comment_status"] == "skipped"
 
 
 async def test_review_wall_clock_budget_cancels_both_roles_without_repeating_them(
@@ -1198,6 +1239,8 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
         }
         for i, key in enumerate(CHECKS, 1)
     ]
+    reports[0]["security"]["privacy"] = "finding"
+    reports[0]["findings"].append(reports.pop(1)["findings"][0])
     reports.extend(
         {
             "verdict": "changes_requested",
@@ -1208,12 +1251,24 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
     )
     result = _combine(reports, len(reports), len(reports))
     assert len(result["findings"]) == 20
-    assert [s.split(" — ")[1] for s in result["findings"][-3:]] == list(CHECKS)
+    assert {s.split(" — ")[1] for s in result["findings"][-3:]} == set(CHECKS)
     result["role"] = "quality"
     assert set(completed_security([result]).values()) == {"finding"}
     result["findings"] = result["findings"][:-3]
     with pytest.raises(ValueError, match="inconsistent security"):
         completed_security([result])
+
+
+@pytest.mark.parametrize("field", ["problem", "fix", "verify"])
+async def test_citation_retry_never_resends_sensitive_report_text(workspace, commands, field):
+    synthetic = "ghp_" + "x" * 36
+    issue = finding("Incorrect price", line=51)
+    issue[field] = f"Private reviewer text containing {synthetic}."
+    commands.results[1].update(verdict="changes_requested", findings=[issue])
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 2
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    assert synthetic not in str(result) + str(commands.prompts)
 
 
 def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_github():

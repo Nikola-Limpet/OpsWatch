@@ -1520,6 +1520,71 @@ describe('Local code reviews', () => {
     });
   });
 
+  it.each([true, false])('isolates late queue results after PR navigation (success=%s)', async (success) => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    document.head.innerHTML = '<meta name="opswatch-csrf" content="test" />';
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const page = (number?: number) => (
+      <ReviewsPage initialRepository="store" initialNumber={number} />
+    );
+    const { client, rerender } = mount(page(27), data);
+    const navigate = (number?: number) =>
+      rerender(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>{page(number)}</TooltipProvider>
+        </QueryClientProvider>,
+      );
+    const input = screen.getByLabelText('PR number');
+    await user.clear(input);
+    await user.type(input, '28');
+    navigate();
+    navigate(27);
+    expect(input).toHaveValue('27');
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    await user.type(search, 'orders');
+    await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    const pending = () => client.isMutating({ mutationKey: ['pr-review'] });
+    expect(pending()).toBe(1);
+    navigate(29);
+    finish(success ? Response.json(request) : Response.json({ error: 'PR 27 failed' }, { status: 409 }));
+    await waitFor(() => expect(pending()).toBe(0));
+    expect(input).toHaveValue('29');
+    expect(search).toHaveValue('orders');
+    expect(screen.queryByText('PR 27 failed')).toBeNull();
+    expect(screen.queryByText('Review PR-0001 is queued.')).toBeNull();
+  });
+
+  it('keeps finding filters changed while a queue request is pending', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    document.head.innerHTML = '<meta name="opswatch-csrf" content="test" />';
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    mount(<ReviewsPage initialRepository="store" initialNumber={27} />, data);
+    await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    await user.type(search, 'orders');
+    finish(Response.json(request));
+    await screen.findByText('Review PR-0001 is queued.');
+    expect(search).toHaveValue('orders');
+  });
+
   it('rejects invalid request numbers and keeps the form available after a queue failure', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();
@@ -1544,11 +1609,17 @@ describe('Local code reviews', () => {
     }
     expect(fetch).not.toHaveBeenCalled();
     await user.clear(input);
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    const severity = screen.getByRole('combobox', { name: 'Finding severity' });
+    await user.type(search, 'private');
+    await choose(severity, 'High', user);
     await user.type(input, '225');
     await user.click(button);
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Daily PR review limit reached',
     );
+    expect(search).toHaveValue('private');
+    expect(severity).toHaveTextContent('High');
     expect(input).toHaveValue('225');
     expect(button).toBeEnabled();
     expect(fetch).toHaveBeenCalledTimes(1);

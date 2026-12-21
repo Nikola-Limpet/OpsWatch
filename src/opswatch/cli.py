@@ -536,7 +536,9 @@ def main():
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from None
         return
-    if args.command == "scan-db" or (args.command == "scan-repo" and not args.repo):
+    if args.command == "scan-repo" and args.repo is not None and not args.repo.strip():
+        raise SystemExit("Supply a nonempty repository ID for --repo.")
+    if args.command == "scan-db" or (args.command == "scan-repo" and args.repo is None):
         from .security_scan import scan_command
 
         raise SystemExit(asyncio.run(scan_command(args)))

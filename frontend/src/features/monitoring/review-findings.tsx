@@ -82,10 +82,17 @@ function Finding({
     <LocalRating key={finding.assessment.id} {...finding.assessment} />
   ) : null;
   // Older reports have no structure to lay out. Show exactly what was recorded.
+  const attribution =
+    roles.size > 1
+      ? 'Both reviewers'
+      : roles.has('bugs')
+        ? 'Bug review'
+        : 'Code quality';
   if (severity === 'Unrated')
     return (
       <li>
-        {raw}
+        <span>{attribution}</span>
+        <p>{raw}</p>
         {rating}
       </li>
     );
@@ -102,13 +109,7 @@ function Finding({
           {severity} · {category}
         </strong>
         {location ? <code>{location[1]}</code> : null}
-        <span>
-          {roles.size > 1
-            ? 'Both reviewers'
-            : roles.has('bugs')
-              ? 'Bug review'
-              : 'Code quality'}
-        </span>
+        <span>{attribution}</span>
       </div>
       <p className="finding-problem">{parts ? parts[1] : text}</p>
       {parts ? (

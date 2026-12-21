@@ -318,8 +318,12 @@ the reviewers start, including requests that later fail. Each batch uses two Cod
 The default `repair.max_batches_per_review` is 16. Larger requests stop before inference
 with an estimate of the calls needed. The worker allows 30 minutes across the review
 batches (`repair.review_timeout_seconds`). One invalid line citation can trigger one extra
-call for that reviewer after a revision check. Set `repair.retry_review_citation: false` to
-disable it. The default ceiling is 33 calls per PR. Lower saved limits apply to new work
+call for that reviewer after a revision check. The retry includes the screened issue text
+and checklist, excluding the rejected locations and summary. If filtering would change
+any issue field, the worker skips the retry. A correction can change locations only.
+Changing a finding or security check blocks the review and prevents publication.
+Set `repair.retry_review_citation: false` to disable the extra call.
+The default ceiling is 33 calls per PR. Lower saved limits apply to new work
 immediately. Restart the worker after raising a limit. Additional eligible
 PRs wait for a slot and are reconsidered on later scans. Check the worker, backlog and scan
 warnings in **Agent reviews** or run `opswatch auto-reviews status` for the latest scan.

@@ -297,7 +297,7 @@ class PullRequests:
             db.execute(BEGIN_IMMEDIATE)
             if since is not None and read_state(db, AUTO_SINCE) != since:
                 return
-            if mapping is not None and mapping not in self._refresh_mappings():
+            if mapping is not None and mapping not in self.current_mappings():
                 return
             if (
                 review_id is not None
@@ -340,14 +340,14 @@ class PullRequests:
 
         return value or "open"
 
-    def _refresh_mappings(self):
+    def current_mappings(self):
         scope = self.store.get(ACCOUNT)
         repos = account_targets(scope).values() if scope else self.destinations()
         return {(repo.id, repo.github, repo.base) for repo in repos}
 
     async def _refresh_targets(self, open_keys):
         """Process inventory matches immediately and rotate the bounded direct lookup budget."""
-        mapped = list(self._refresh_mappings())
+        mapped = list(self.current_mappings())
         database = self.store.directory / "opswatch.sqlite3"
         return await asyncio.to_thread(
             self._read_targets, database.as_uri() + "?mode=ro", mapped, open_keys, self._state_cursor
@@ -421,7 +421,7 @@ class PullRequests:
             db.execute(BEGIN_IMMEDIATE)
             if read_state(db, AUTO_SINCE) != since:
                 return False
-            current = self._refresh_mappings()
+            current = self.current_mappings()
             for key, mapping in batch:
                 if mapping in current:
                     self._record_locked(*key, None, open_keys[key])

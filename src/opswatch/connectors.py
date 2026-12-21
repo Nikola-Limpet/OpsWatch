@@ -391,10 +391,15 @@ class Collector:
             checkpoint={} if incomplete else {f"log-poll:{target.id}:{key}": collected},
         )
 
-    async def collect(self, target: Target) -> tuple[list[Observation], list[AccessEvent]]:
+    async def collect(
+        self, target: Target, *, poll_started: float | None = None, clock: int | None = None
+    ) -> tuple[list[Observation], list[AccessEvent]]:
         method = getattr(self, target.kind)
         try:
-            observations, events = await method(target)
+            if target.kind == "postgres":
+                observations, events = await self.postgres(target, poll_started=poll_started, clock=clock)
+            else:
+                observations, events = await method(target)
         except Exception as error:
             observations, events = [_collection_failure(target, error)], []
             # Provider access may have changed. Never send private headers or
@@ -782,7 +787,11 @@ class Collector:
         )
         return observations, []
 
-    async def postgres(self, target: Target):
+    async def postgres(self, target: Target, *, poll_started: float | None = None, clock: int | None = None):
+        if clock is None or poll_started is None:
+            now, clock = self.store.begin_query_poll(target.id)
+            if poll_started is None:
+                poll_started = now
         if target.dsn_env:
             dsn = secret(target.dsn_env)
         else:
@@ -851,16 +860,19 @@ class Collector:
                     return observations, []
                 await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
                 reset = (await cursor.fetchone())["stats_reset"]
+                # Read the optional per-entry reset time without naming a column absent on old extensions.
                 await cursor.execute("""SELECT userid::text, dbid::text, queryid::text,
-                    toplevel, query, calls,
+                    toplevel, query, calls, to_jsonb(s)->>'stats_since' AS stats_since,
                     total_exec_time, rows, shared_blks_hit, shared_blks_read
-                    FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database
+                    FROM pg_stat_statements AS s WHERE dbid=(SELECT oid FROM pg_database
                     WHERE datname=current_database()) AND calls > 0
                     AND query NOT ILIKE '%%pg_stat_statements%%'
                     ORDER BY total_exec_time DESC LIMIT 200""")
                 rows = await cursor.fetchall()
                 await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
-                if reset is None or reset != (await cursor.fetchone())["stats_reset"]:
+                # A reset can leave larger counters even when stats_since is unavailable.
+                reset_after_read = (await cursor.fetchone())["stats_reset"]
+                if reset is None or reset != reset_after_read:
                     observations.append(
                         Observation(
                             target.id,
@@ -871,6 +883,21 @@ class Collector:
                         )
                     )
                     return observations, []
+        sampled_at = time.time()
+        if sampled_at < poll_started:
+            # Handle rollback before comparing against the previous sample. The
+            # wall clock might catch up again before the next poll starts.
+            self.store.invalidate_query_clock(target.id, clock, sampled_at)
+            observations.append(
+                Observation(
+                    target.id,
+                    "query-statistics",
+                    "monitoring",
+                    None,
+                    "Clock moved backward during collection. Waiting for a new baseline.",
+                )
+            )
+            return observations, []
         reset = str(reset)
         complete = all(row["queryid"] is not None and row["query"] for row in rows)
         observations.append(
@@ -883,31 +910,87 @@ class Collector:
                 {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
             )
         )
+        # Retry only local arithmetic, never the database query. If another
+        # writer wins again, its baseline remains available to the next poll.
+        for _ in range(2):
+            previous, previous_time, generation, saved_reset = self.store.query_baseline(target.id)
+            if sampled_at < previous_time:
+                # An earlier request can finish sampling later than this one.
+                break
+            deltas = self._query_deltas(
+                target,
+                rows,
+                reset,
+                previous,
+                sampled_at - previous_time,
+                overlap=previous_time >= poll_started,
+                saved_reset=saved_reset,
+            )
+            if deltas is None:
+                break
+            current, samples, low_volume = deltas
+            accepted = self.store.save_query_baseline(
+                target.id,
+                current,
+                sampled_at,
+                poll_started,
+                low_volume,
+                generation=generation,
+                reset=reset,
+                clock=clock,
+            )
+            if accepted is not None:
+                if accepted:
+                    observations.extend(samples)
+                break
+        return observations, []
+
+    @staticmethod
+    def _query_deltas(target, rows, reset, previous, gap, *, overlap, saved_reset):
+        query_samples = []
         low_volume = []
-        current, previous = {}, self.store.get(f"pg:{target.id}", {})
-        sampled_at = time.time()
-        gap = sampled_at - self.store.get(f"pg_sample:{target.id}", 0)
-        if gap < 0 or gap > target.interval_seconds * 2 + 30:
-            previous = {}
+        current = {}
+        expired = gap > target.interval_seconds * 2 + 30
+        # A delayed snapshot can have larger counters from before a reset.
+        # Compare database timestamps, independent of client completion order.
+        if saved_reset is None and previous:
+            saved_reset = next(iter(previous.values()))["reset"]
+        if overlap and epoch(reset) < epoch(saved_reset):
+            return None
         for row in rows:
             if not row["query"] or row["queryid"] is None:
                 continue
             key = f"{row['userid']}:{row['dbid']}:{row['queryid']}:{row.get('toplevel', True)}"
             current[key] = {"calls": row["calls"], "time": row["total_exec_time"], "reset": reset}
             old = previous.get(key)
+            if row.get("stats_since") is not None:
+                current[key]["stats_since"] = str(row["stats_since"])
+            if old and current[key].get("stats_since") != old.get("stats_since"):
+                if overlap and epoch(current[key].get("stats_since")) < epoch(old.get("stats_since")):
+                    return None
+                current[key]["baseline_reset"] = True
+                continue
             if not old or old["reset"] != reset:
                 continue
             calls = row["calls"] - old["calls"]
             elapsed = row["total_exec_time"] - old["time"]
+            # Without per-statement epochs, higher counters could belong to a
+            # delayed pre-reset read. Let a non-overlapping poll measure them.
+            if overlap and row.get("stats_since") is None and (calls or elapsed):
+                return None
             if calls < 0 or elapsed < 0:
+                # Completion order need not match the order of database reads.
+                # Within one epoch a regressing overlap may be an older snapshot.
+                if overlap:
+                    return None
                 # An individual statement can reset without a reset of the whole extension.
                 current[key]["baseline_reset"] = True
                 continue
-            if not calls:
+            if expired or not calls:
                 continue
             enough_calls = calls >= target.min_query_calls
             mean = round(elapsed / calls, 2)
-            samples = observations if enough_calls else low_volume
+            samples = query_samples if enough_calls else low_volume
             samples.append(
                 Observation(
                     target.id,
@@ -934,8 +1017,11 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        self.store.save_query_baseline(target.id, current, sampled_at, low_volume)
-        return observations, []
+        # A statement may have appeared or been evicted. Without a newer
+        # reset, neither snapshot proves which set of statements is current.
+        if overlap and epoch(reset) <= epoch(saved_reset) and previous.keys() != current.keys():
+            return None
+        return current, query_samples, low_volume
 
     async def server(self, target: Target):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", target.ssh_host):

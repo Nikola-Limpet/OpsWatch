@@ -1,3 +1,4 @@
+import { timestamp } from '../components';
 import {
   createMemoryHistory,
   createRootRoute,
@@ -167,4 +168,77 @@ describe('shared wording and ranking', () => {
     );
     expect(nextStepText(null)).toBe('Review the recorded evidence.');
   });
+});
+
+it('keeps URL paths intact when translating bare commands', () => {
+  for (const quote of ['"', "'", '`']) {
+    expect(nextStepText(quote + '/fix' + quote + '.')).toBe(quote + 'a code repair' + quote + '.');
+    expect(nextStepText(quote + '/fix/details' + quote)).toBe(quote + '/fix/details' + quote);
+  }
+  expect(nextStepText('“Run /fix?” (Run /fix?)')).toBe(
+    '“Start a code repair?” (Start a code repair?)',
+  );
+  expect(nextStepText('“/fix?x=1” (/fix/details)')).toBe('“/fix?x=1” (/fix/details)');
+  expect(nextStepText('(“/fix”) (“/fix/details”)')).toBe('(“a code repair”) (“/fix/details”)');
+  const longPath = '('.repeat(10000) + '/fix' + '?'.repeat(10000) + 'x=1';
+  expect(nextStepText(longPath)).toBe(longPath);
+  expect(nextStepText('[/fix] [/fix/details]')).toBe('[a code repair] [/fix/details]');
+  expect(nextStepText('/fix OW-123,/diagnose OW-456;/incident OW-789.')).toBe(
+    'a code repair,an agent investigation;incident evidence.',
+  );
+  expect(nextStepText('/fix OW-123,/diagnose/details')).toBe('/fix OW-123,/diagnose/details');
+  expect(nextStepText('"/fix","/diagnose"')).toBe('"a code repair","an agent investigation"');
+  expect(nextStepText('"/fix/details","/incident?x=1"')).toBe('"/fix/details","/incident?x=1"');
+  expect(nextStepText('/fix,/diagnose')).toBe('a code repair,an agent investigation');
+  expect(nextStepText('/fix/details,/diagnose /fix,/incident?x=1')).toBe(
+    '/fix/details,/diagnose /fix,/incident?x=1',
+  );
+  expect(nextStepText('Run /fix?')).toBe('Start a code repair?');
+  expect(nextStepText('(/fix)')).toBe('(a code repair)');
+  expect(nextStepText('/fix/details /incident?x=1 /diagnose#section /fix')).toBe(
+    '/fix/details /incident?x=1 /diagnose#section a code repair',
+  );
+  expect(nextStepText('See https://example.org/fix or /diagnose')).toBe(
+    'See https://example.org/fix or an agent investigation',
+  );
+});
+
+it('uses the configured year at the New Year boundary', () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-01-01T06:00:00Z'));
+    const before = Date.parse('2026-01-01T04:00:00Z') / 1000;
+    const year = new Intl.DateTimeFormat(undefined, { year: 'numeric', timeZone: 'UTC' });
+    expect(timestamp(before, 'America/New_York')).toContain(year.format(Date.UTC(2025, 6)));
+    expect(timestamp(before, 'UTC')).not.toContain(year.format(Date.UTC(2026, 6)));
+    // Both timestamps share the UTC year but straddle midnight in New York.
+    // The same comparison in the host timezone cannot satisfy both assertions.
+    expect(timestamp(before, 'UTC')).not.toMatch(/202[56]/);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps the latest copy failure when an earlier request resolves late', async () => {
+  const user = userEvent.setup();
+  let finish!: () => void;
+  const first = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  vi.spyOn(navigator.clipboard, 'writeText')
+    .mockReturnValueOnce(first)
+    .mockRejectedValueOnce(new Error('denied'));
+  render(
+    <CopyButton text="abc" label="Copy">
+      Copy
+    </CopyButton>,
+  );
+  const button = screen.getByRole('button', { name: 'Copy' });
+  await user.click(button);
+  await user.click(button);
+  await act(async () => {
+    finish();
+    await first;
+  });
+  expect(screen.getByRole('status')).toHaveTextContent('Clipboard unavailable');
 });

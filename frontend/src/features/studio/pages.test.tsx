@@ -1185,6 +1185,30 @@ describe("persistent Studio interfaces", () => {
       },
     });
   });
+  it("restores open proposals when navigation clears the linked problem", async () => {
+    const id = "00000000-0000-4000-8000-000000000006";
+    const previous = window.location.href;
+    try {
+      window.history.replaceState({}, "", "/workflow?problem=" + id);
+      api.request.mockResolvedValue(overview({ problems: [{
+        id, title: "Finished proposal", summary: "Reviewed", priority: "high",
+        status: "done", scope: session.scope, evidence_refs: [], validation: "Check",
+        source_job_id: messageId, source_report_id: null, created: 1, updated: 1,
+        revision: 1, notes: "",
+      }] }));
+      mount(<WorkflowPage />);
+      expect(await screen.findByRole("heading", { name: "Finished proposal" })).toBeVisible();
+      act(() => {
+        window.history.replaceState({}, "", "/workflow");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(screen.queryByText("Finished proposal")).toBeNull();
+      expect(screen.getByRole("combobox", { name: "Show" })).toHaveTextContent("Open proposals");
+    } finally {
+      window.history.replaceState({}, "", previous);
+    }
+  });
+
   it("saves an explicit problem review with its current revision", async () => {
     const user = userEvent.setup();
     const problemId = "00000000-0000-4000-8000-000000000006";

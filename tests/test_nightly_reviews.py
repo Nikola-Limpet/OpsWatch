@@ -86,7 +86,14 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["changed before send", "repeated receipt", "malformed reply", "lookup timeout", "changed after timeout"],
+    [
+        "changed before send",
+        "repeated receipt",
+        "older receipt",
+        "malformed reply",
+        "lookup timeout",
+        "changed after timeout",
+    ],
 )
 async def test_reuse_checks_fresh_receipts_and_recovers_after_failed_lookup(monkeypatch, tmp_path, scenario):
     schema = tmp_path / "schema.json"
@@ -114,6 +121,9 @@ async def test_reuse_checks_fresh_receipts_and_recovers_after_failed_lookup(monk
             message = {"role": "assistant", "runId": run_id, "text": text}
             return json.dumps({"thread": thread, "messages": [message]})
         calls.append(argv[2])
+        if scenario == "older receipt" and len(calls) == 3:
+            # Replay the first receipt while the desktop still shows the second run.
+            return json.dumps({"status": "completed", "threadId": "bugs", "runId": "1"})
         run_id = "1" if scenario == "repeated receipt" else str(len(calls))
         thread["latestRunId"] = run_id
         return json.dumps({"status": "completed", "threadId": "bugs", "runId": run_id})
@@ -131,6 +141,12 @@ async def test_reuse_checks_fresh_receipts_and_recovers_after_failed_lookup(monk
         with pytest.raises(ValueError, match="receipt"):
             await runner.review(*args)
         assert calls == ["start", "send"]
+    elif scenario == "older receipt":
+        assert await runner.review(*args) == {"run": "2"}
+        with pytest.raises(ValueError, match="receipt"):
+            await runner.review(*args)
+        assert await runner.review(*args) == {"run": "4"}
+        assert calls == ["start", "send", "send", "send"]
     else:
         if scenario == "malformed reply":
             with pytest.raises(ValueError, match="Invalid Nightly report JSON"):

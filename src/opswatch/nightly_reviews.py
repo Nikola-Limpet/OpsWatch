@@ -84,7 +84,8 @@ class NightlyReviews:
         self.project = project
         self.title = title
         self.threads: dict[str, str] = {}
-        self.last_runs: dict[str, str] = {}
+        # One bounded review round. Keep each thread's receipts in arrival order.
+        self.receipts: dict[str, list[str]] = {}
 
     async def _verify(self, command, role, identity, model, *, run_id=None):
         count = "1" if run_id else "0"
@@ -104,8 +105,8 @@ class NightlyReviews:
             raise ValueError("Unexpected Nightly reviewer state")
         if thread.get("activeRunId") is not None:
             raise ValueError("Unfinished Nightly review")
-        expected = run_id or self.last_runs.get(identity)
-        if expected and thread.get("latestRunId") != expected:
+        expected = run_id or self.receipts[identity][-1]
+        if thread.get("latestRunId") != expected:
             raise ValueError("Nightly reviewer run changed")
         if self.links:
             self.links.record(role, thread)
@@ -125,10 +126,8 @@ class NightlyReviews:
             )
 
         previous = self.threads.get(role)
-        previous_run = None
         if previous:
-            state = await self._verify(command, role, previous, model)
-            previous_run = state["thread"].get("latestRunId")
+            await self._verify(command, role, previous, model)
             args = ["send", previous]
         else:
             if "nightly" not in await command("--version"):
@@ -175,13 +174,16 @@ class NightlyReviews:
         if not isinstance(identity, str) or not identity or (previous and previous != identity):
             raise ValueError("Unexpected Nightly review thread")
         run_id = result.get("runId")
-        if not isinstance(run_id, str) or not run_id or run_id == previous_run:
+        if not isinstance(run_id, str) or not run_id:
             raise ValueError("Missing Nightly review receipt")
         # Reserve a new thread before yielding to the other reviewer. A completed
         # receipt also pins the run to recheck before reuse if "show" times out.
-        if not previous and identity in self.last_runs:
+        if not previous and identity in self.receipts:
             raise ValueError("Review roles require separate threads")
-        self.last_runs[identity] = run_id
+        runs = self.receipts.setdefault(identity, [])
+        if run_id in runs:
+            raise ValueError("Replayed Nightly review receipt")
+        runs.append(run_id)
         state = await self._verify(command, role, identity, model, run_id=run_id)
         self.threads[role] = identity
         return _final_report(state, run_id)

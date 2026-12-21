@@ -124,8 +124,19 @@ export function automaticReviewWarnings(
   return warnings;
 }
 
+export function fixInProgress(job: PullRequestReview) {
+  return (
+    !!job.fix?.job &&
+    !['pushed', 'blocked', 'cancelled', 'interrupted'].includes(
+      job.fix.job.status,
+    )
+  );
+}
+
 export function reviewInProgress(job: PullRequestReview) {
-  return workActive(job) || job.comment_status === 'pending';
+  return (
+    workActive(job) || job.comment_status === 'pending' || fixInProgress(job)
+  );
 }
 
 // A force-push can restore a previously reviewed commit. Prefer the server's
@@ -181,7 +192,7 @@ export function reviewWork(data: Snapshot) {
       job,
       current,
       linked,
-      active: pending || (open && workActive(job)),
+      active: pending || fixInProgress(job) || (open && workActive(job)),
       attention: failed || (open && needsReview),
       deliveryOnly: (pending || failed) && (!open || job.status === 'passed'),
     };

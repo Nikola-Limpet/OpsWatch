@@ -24,10 +24,11 @@ import yaml
 
 from .cloud_store import READ_RESULT_RETENTION, valid_review_command
 from .config import Config, load_config, secret
-from .dashboard import public_repair, snapshot
+from .dashboard import public_repair, public_review_fix, snapshot
 from .favicons import Favicons
 from .redact import display_text
-from .repairs import Repairs
+from .repairs import RUNNING, Repairs
+from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
 from .selection import set_selection
 from .storage import Store
@@ -66,10 +67,11 @@ REPAIR_ERRORS = {
 }
 # Only these exact, static messages can cross the boundary. Exceptions can
 # otherwise contain provider responses, environment values or local paths.
-ACTION_ERRORS = frozenset(
+ACTION_ERRORS = FIX_ERRORS | frozenset(
     {
         "Daily PR review limit reached",
         "Choose a repository mapped to an enabled service",
+        "Choose a repository owned by the configured account",
         "The problem revision changed. Reload before saving.",
         "Preferences changed. Reload their current revision before saving.",
         "This session already has queued or running agent work.",
@@ -167,7 +169,9 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},
             "pr_reviews": lambda item: (
-                item.get("status") in {"queued", "reviewing"} or item.get("comment_status") == "pending"
+                item.get("status") in {"queued", "reviewing"}
+                or item.get("comment_status") == "pending"
+                or ((item.get("fix") or {}).get("job") or {}).get("status") in RUNNING | {"queued"}
             ),
             "queries": lambda item: False,
         }
@@ -356,7 +360,11 @@ class CloudBridge:
             self.save_result(result, discard_after)
             try:
                 config = self.current_config()
-                if command["kind"] == "fix":
+                if command["kind"] == "fix" and REVIEW_REF.fullmatch(command["target"]):
+                    result["result"] = public_review_fix(
+                        ReviewFixes(config, self.store).enqueue(command["target"], "cloud-dashboard")
+                    )
+                elif command["kind"] == "fix":
                     result["result"] = public_repair(
                         Repairs(config, self.store).enqueue(command["target"], "cloud-dashboard")
                     )
@@ -408,7 +416,9 @@ class CloudBridge:
         if not isinstance(target, str) or not 1 <= len(target) <= 200 or not isinstance(payload, dict):
             return False
         if kind == "fix":
-            return not payload and bool(re.fullmatch(r"OW-[0-9]{1,17}", target))
+            return not payload and bool(
+                re.fullmatch(r"OW-[0-9]{1,17}", target) or REVIEW_REF.fullmatch(target)
+            )
         if kind == "review":
             return valid_review_command(target, payload)
         if kind == "studio":

@@ -89,9 +89,9 @@ async def test_reviews_are_one_commit_pinned_comment_under_the_authenticated_acc
     body = data["body"]
     assert body.endswith(MARKER)
     assert "Partial review" not in body
-    assert "Bug review · Changes suggested" in body
-    assert "Code quality · No findings" in body
-    assert BUGS["findings"][0] in body
+    assert "| Bug review | ⚠️ Changes suggested |" in body
+    assert "| Code quality | ✅ No findings |" in body
+    assert "`cart.py:7` · *Bug review*<br>uses a default price of 1. Add a missing-price test." in body
     assert QUALITY["summary"] in body
 
 
@@ -100,11 +100,11 @@ async def test_partial_review_discloses_omissions_and_limits_both_verdicts(githu
     reviews = [dict(record, coverage_limited=True) for record in (QUALITY, BUGS)]
     assert await publish(results=reviews) == URL
     body = json.loads(github.await_args.kwargs["stdin"])["body"]
-    assert body.index("> **Partial review**") < body.index("### Bug review")
+    assert body.index("> **Partial review.**") < body.index("Bug review")
     assert "Please inspect those changes manually" in body
-    assert "Bug review · Changes suggested in reviewed code" in body
-    assert "Code quality · No findings in reviewed code" in body
-    assert BUGS["findings"][0] in body
+    assert "| Bug review | ⚠️ Changes suggested in reviewed code |" in body
+    assert "| Code quality | ✅ No findings in reviewed code |" in body
+    assert "`cart.py:7` · *Bug review*<br>uses a default price of 1. Add a missing-price test." in body
     assert body.endswith(MARKER)
 
 
@@ -124,8 +124,8 @@ async def test_sensitive_summaries_and_findings_are_scrubbed_before_truncation(g
     body = json.loads(github.await_args.kwargs["stdin"])["body"]
     assert "Hidden" not in body
     assert secret not in body
-    assert body.count("[redacted]") == 3
-    assert "`cart.py:7 [redacted]`" in body
+    assert body.count(r"\[redacted\]") == 3
+    assert r"`cart.py:7` · *Bug review*<br>\[redacted\]" in body
 
 
 async def test_private_fields_paths_mentions_and_commands_are_not_forwarded(github):
@@ -135,10 +135,11 @@ async def test_private_fields_paths_mentions_and_commands_are_not_forwarded(gith
     result = dict(BUGS, summary=summary, findings=[injected], preferences="private-notes")
     assert await publish(results=[QUALITY, result]) == URL
     body = json.loads(github.await_args.kwargs["stdin"])["body"]
-    for term in ["private", "@someone", "sesame", "home/owner", "ghp_", "```", "/merge", "https://"]:
+    for term in ["private", "@someone", "sesame", "home/owner", "ghp_", "/merge", "https://"]:
         assert term not in body
-    assert "[redacted]" in body
+    assert r"\[redacted\]" in body
     assert "a.py:3" in body
+    assert body.count("```") == 2  # Only the controller's own fence.
 
 
 @pytest.mark.parametrize(
@@ -417,15 +418,260 @@ async def test_combined_comment_fits_after_escaping_all_findings(github):
             role=role,
             coverage_limited=True,
             review_progress=progress,
-            findings=[f"app.py:{n} " + "@🌱" * 280 for n in range(20)],
+            findings=[f"app.py:{n} {role} " + "@🌱" * 280 for n in range(20)],
         )
         for role in ("bugs", "quality")
     ]
     await publish(results=records)
     body = json.loads(github.await_args.kwargs["stdin"])["body"]
     assert len(body.encode()) < 65536
-    assert body.count("app.py:19") == 2
-    assert "@" not in body
-    assert "1 file excluded" in body
-    assert "1 line masked" in body
+    assert "35 more findings" in body
+    assert body.index("app.py:4") < body.index("35 more findings") < body.index("app.py:5")
+    assert body.count("`app.py:19`") == 2 and "@" not in body
+    assert "1 file excluded" in body and "1 line masked" in body
     assert body.endswith(MARKER)
+
+
+async def test_ranked_comment_combines_matching_reports_and_keeps_distinct_defects(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    shared = "src/app.py:8 — Missing guard. Fix: Check input. Verify: Test a missing value."
+    bugs = dict(
+        BUGS,
+        findings=[
+            "[Low][Testing] tests/app.py:3 — Add boundary cases.",
+            "[Medium][Security] " + shared,
+            "legacy note",
+        ],
+    )
+    quality = dict(
+        BUGS,
+        role="quality",
+        findings=[
+            "[High][Correctness] " + shared,
+            "[Medium][Reliability] src/app.py:8 — Retry fails.",
+        ],
+    )
+    await publish(results=[quality, bugs])
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert "4 findings (1 high, 1 medium, 1 low, 1 unrated)" in body
+    assert body.count("<br>Missing guard") == body.count("Both reviewers") == 1
+    assert "1. 🔴 **High · Security** · `src/app.py:8` · *Both reviewers*<br>Missing guard." in body
+    assert (
+        body.index("Missing guard")
+        < body.index("Retry fails")
+        < body.index("Add boundary")
+        < body.index("legacy note")
+    )
+    assert body.endswith(MARKER)
+
+
+async def test_untrusted_markdown_and_duplicate_redactions_stay_inert(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    raw = "a.py:1 — **bold** [link](target) #123 </details> @user\n" + MARKER
+    await publish(results=[dict(BUGS, findings=[raw, "a.py:2 [redacted]", "a.py:2 [redacted]"]), QUALITY])
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    # Text inside the fenced prompt is literal. Everything else must be escaped.
+    before, prompt, after = body.split("```")
+    assert "[at]user" in prompt and "</details>" not in prompt and "<!--" not in prompt
+    body = before + after
+    assert body.count(MARKER) == 1
+    assert body.count("<details>") == body.count("</details>") == 3
+    assert body.count("`a.py:2`") == 2
+    assert r"\*\*bold\*\*" in body and r"\#123" in body
+    assert "[link](" not in body and "@user" not in body
+
+
+async def test_security_coverage_is_visible_once_and_incomplete_checks_stay_local(github):
+    checks = dict(access="reviewed", privacy="reviewed", delivery="unaffected")
+    with pytest.raises(ValueError):
+        await publish(results=[BUGS, dict(QUALITY, security=checks | {"access": "incomplete"})])
+    github.assert_not_awaited()
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    await publish(results=[BUGS, dict(QUALITY, security=checks)])
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert body.count("| Security · Access control | ✅ No findings |") == 1
+    assert "| Security · Build and dependencies | ➖ Not affected |" in body
+
+
+async def test_file_level_locations_and_long_reports_keep_distinct_evidence(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    prefix = "[Low][Testing] Makefile — " + "a" * 710
+    await publish(results=[dict(BUGS, findings=[prefix + "one", prefix + "two"]), QUALITY])
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert body.count("`Makefile` · ") == 2
+    assert "2 findings" in body
+
+
+@pytest.mark.parametrize("count", [0, -1, 4, False, None, "1"])
+async def test_invalid_local_warning_counts_never_reach_github(github, count):
+    progress = dict(batches=1, completed=1, files=3, omitted_files=1, masked_lines=0, flagged_files=count)
+    reviews = [dict(r, coverage_limited=True, review_progress=progress) for r in (BUGS, QUALITY)]
+    with pytest.raises(ValueError):
+        await publish(results=reviews)
+    github.assert_not_awaited()
+
+
+HIGH = "[High][Correctness] a.py:1 — Wrong total. Fix: Round once. Verify: Test cents."
+SECURITY = "[High][Security] a.py:2 — Unscoped query. Fix: Filter by owner. Verify: Test access."
+MEDIUM = "[Medium][Security] a.py:3 — Verbose error. Fix: Hide it. Verify: Test output."
+LOW = "[Low][Testing] a.py:4 — No boundary test. Fix: Add one. Verify: Run it."
+
+
+@pytest.mark.parametrize(
+    ("findings", "limited", "score", "advice"),
+    [
+        ([], False, 5, "Looks ready to merge"),
+        ([], True, 4, "part of the PR was not reviewed"),
+        ([LOW, LOW.replace("a.py:4", "b.py:9")], False, 4, "Minor points"),
+        ([LOW, MEDIUM], True, 3, "Review the findings"),
+        (["a.py:1 legacy finding"], False, 3, "Review the findings"),
+        ([LOW, HIGH], False, 2, "Fix before merging"),
+        ([SECURITY], False, 1, "Do not merge"),
+        ([HIGH, HIGH.replace("a.py:1", "b.py:1")], False, 1, "Do not merge"),
+    ],
+)
+async def test_score_follows_published_rules(github, findings, limited, score, advice):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    verdict = "changes_requested" if findings else "pass"
+    bugs = dict(BUGS, verdict=verdict, findings=findings)
+    await publish(results=[dict(record, coverage_limited=limited) for record in (bugs, QUALITY)])
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    heading = next(line for line in body.splitlines() if line.startswith("### "))
+    assert f"Merge confidence {score}/5" in heading and advice in heading
+    assert "■" * score + "□" * (5 - score) in body
+    assert "not an approval" in body
+    assert ("Prompt for a coding agent" in body) == bool(findings)
+
+
+async def test_possible_credentials_lower_the_score_without_any_finding(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    progress = dict(batches=1, completed=1, files=3, omitted_files=1, masked_lines=0, flagged_files=1)
+    passed = dict(BUGS, verdict="pass", findings=[])
+    await publish(
+        results=[dict(r, coverage_limited=True, review_progress=progress) for r in (passed, QUALITY)]
+    )
+    body = json.loads(github.await_args.kwargs["stdin"])["body"]
+    assert "Merge confidence 1/5 · Do not merge yet" in body
+    assert "Possible credential material" in body
+
+
+async def test_agent_prompt_lists_ranked_findings_as_unverified_notes(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    await publish(results=[dict(BUGS, findings=[LOW, HIGH]), QUALITY])
+    prompt = json.loads(github.await_args.kwargs["stdin"])["body"].split("```")[1]
+    assert "unverified notes" in prompt
+    assert "1. " + HIGH in prompt and "2. " + LOW in prompt
+
+
+def anchored(findings, anchors, **values):
+    return dict(BUGS, findings=findings, anchors=anchors, **values)
+
+
+def payload(call):
+    return json.loads(call.kwargs["stdin"])
+
+
+async def test_findings_appear_on_their_exact_lines_without_repeating_details(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    anchors = {"a.py:1": "LEFT", "a.py:2": "RIGHT", "a.py:4": "RIGHT"}
+    await publish(results=[anchored([SECURITY, HIGH, MEDIUM, LOW], anchors), QUALITY])
+    data = payload(github.await_args)
+    # MEDIUM has no confirmed line. LOW has one, but stays in the summary.
+    assert [(c["path"], c["line"], c["side"]) for c in data["comments"]] == [
+        ("a.py", 2, "RIGHT"),
+        ("a.py", 1, "LEFT"),
+    ]
+    assert data["comments"][0]["body"] == (
+        "🔴 **High · Security** · *Bug review*\n\nUnscoped query.\n\n"
+        "**Fix** · Filter by owner.\n\n**Verify** · Test access."
+    )
+    summary = data["body"].split("<details>")[0]
+    assert "Unscoped query." in summary and "Filter by owner" not in summary
+    assert summary.count("are in the inline comment") == 2
+    assert "**Fix** · Hide it." in summary and "**Fix** · Add one." in summary
+    assert data["event"] == "COMMENT"
+
+
+async def test_rejected_lines_fall_back_to_the_complete_summary(github):
+    rejected = RuntimeError("gh exited 1: gh: Validation Failed (HTTP 422)")
+    respond(github, ACTOR, [], ACTOR, PULL, rejected, ACTOR, PULL, POSTED)
+    assert await publish(results=[anchored([HIGH], {"a.py:1": "RIGHT"}), QUALITY]) == URL
+    data = payload(github.await_args)
+    assert "comments" not in data
+    assert "**Fix** · Round once." in data["body"] and "inline comment" not in data["body"]
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("gh exited 1: (HTTP 502)")])
+async def test_uncertain_inline_delivery_is_never_posted_twice(github, error):
+    respond(github, ACTOR, [], ACTOR, PULL, error)
+    with pytest.raises(RuntimeError, match="request failed"):
+        await publish(results=[anchored([HIGH], {"a.py:1": "RIGHT"}), QUALITY])
+    assert sum("--method" in call.args[0] for call in github.await_args_list) == 1
+
+
+async def test_fallback_rechecks_the_pr_and_a_second_rejection_stops(github):
+    rejected = RuntimeError("gh exited 1: (HTTP 422)")
+    results = [anchored([HIGH], {"a.py:1": "RIGHT"}), QUALITY]
+    respond(github, ACTOR, [], ACTOR, PULL, rejected, ACTOR, PULL | {"state": "closed"})
+    with pytest.raises(StaleReview):
+        await publish(results=results)
+    respond(github, ACTOR, [], ACTOR, PULL, rejected, ACTOR, PULL, rejected)
+    with pytest.raises(RuntimeError, match="rejected"):
+        await publish(results=results)
+
+
+@pytest.mark.parametrize(
+    "anchors", [None, [], "a.py:1", {"a.py:1": "BOTH"}, {"a.py:1": ["LEFT"]}, {"b.py:1": "RIGHT"}]
+)
+async def test_unconfirmed_positions_stay_in_the_summary(github, anchors):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    await publish(results=[anchored([HIGH], anchors), QUALITY])
+    assert "comments" not in payload(github.await_args)
+
+
+async def test_inline_comments_are_capped_and_escaped(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    text = "[High][Correctness] a.py:{} — @user **x** </b> ghp_1234567890abc. Fix: A. Verify: B."
+    progress = dict(batches=2, completed=2, files=3, omitted_files=0, masked_lines=0)
+    shared = dict(coverage_limited=False, review_progress=progress)
+    safe = [text.replace("ghp_1234567890abc", str(n)).format(n) for n in range(1, 16)]
+    bugs = anchored(safe, {f"a.py:{n}": "RIGHT" for n in range(1, 16)}, **shared)
+    await publish(results=[bugs, dict(QUALITY, **shared)])
+    data = payload(github.await_args)
+    assert len(data["comments"]) == 10
+    assert all("@" not in c["body"] and r"\*\*x\*\*" in c["body"] for c in data["comments"])
+    assert data["body"].count("are in the inline comment") == 10
+    assert data["body"].count("**Fix** · A.") == 5
+
+
+async def test_two_reports_of_one_defect_share_a_single_thread(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    other = "[Medium][Correctness] a.py:1 — Cents drift. Fix: Use integers. Verify: Add totals."
+    anchors = {"a.py:1": "RIGHT", "a.py:2": "RIGHT"}
+    bugs = anchored([HIGH], anchors)
+    quality = anchored([other, MEDIUM.replace("a.py:3", "a.py:1")], anchors, role="quality")
+    await publish(results=[bugs, quality])
+    data = payload(github.await_args)
+    # A different category on the same line is a separate concern.
+    assert "2 findings (1 high, 1 medium)" in data["body"]
+    assert "Merge confidence 2/5" in data["body"]
+    assert len(data["comments"]) == 2
+    shared = data["comments"][0]["body"]
+    assert "*Both reviewers*" in shared and "Wrong total." in shared
+    assert shared.index("<summary>Code quality notes</summary>") < shared.index("Cents drift.")
+    assert "Cents drift." in data["body"].split("```")[1]
+
+
+async def test_paired_reports_without_a_line_keep_both_descriptions_in_the_summary(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    other = HIGH.replace("Wrong total", "Cents drift")
+    await publish(results=[dict(BUGS, findings=[HIGH]), dict(BUGS, role="quality", findings=[other])])
+    data = payload(github.await_args)
+    assert "comments" not in data
+    assert "*Code quality also reported* · Cents drift." in data["body"]
+
+
+async def test_one_reviewer_can_report_two_defects_on_a_line(github):
+    respond(github, ACTOR, [], ACTOR, PULL, POSTED)
+    await publish(results=[dict(BUGS, findings=[HIGH, HIGH.replace("Wrong total", "Overflow")]), QUALITY])
+    assert "2 findings (2 high)" in payload(github.await_args)["body"]

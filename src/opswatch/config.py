@@ -11,6 +11,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .redact import register_private_names
+
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -263,6 +265,15 @@ def load_config(path: str | Path) -> Config:
     load_dotenv(path.parent / ".env", override=False)
     stat = path.stat()
     config = Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    register_private_names(
+        [
+            config.heartbeat_url_env,
+            config.telegram.token_env,
+            *(account.token_env for account in config.railway_accounts + config.vercel_accounts),
+            *(name for t in config.targets for name in (t.dsn_env, t.ingest_secret_env, t.blocker.token_env)),
+        ],
+        (target.headers_env for target in config.targets),
+    )
     config._loaded_monitor_settings = config.monitor_settings()
     config._source_path = path
     config._selection_revision = (stat.st_mtime_ns, stat.st_size)

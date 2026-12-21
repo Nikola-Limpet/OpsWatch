@@ -24,7 +24,7 @@ from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
 from .review_fetch import Revision, fetch_diff
 from .reviewers import review_patch, review_preferences, review_status
-from .storage import Store
+from .storage import Store, write_row
 
 SCAN_INTERVAL = 120
 MANUAL_WITHDRAWN = "Manual review interrupted because account coverage was turned off."
@@ -63,7 +63,7 @@ def _public(row):
             "automatic": "auto_since" in row.keys() and row["auto_since"] is not None,
             "updated": row["updated"],
             "head_sha": row["head_sha"],
-            "reviews": reports,
+            "reviews": [{k: v for k, v in report.items() if k != "anchors"} for report in reports],
             "review_progress": progress,
             "coverage_limited": any(r.get("coverage_limited") for r in reports)
             or bool(progress and (progress["masked_lines"] or progress["omitted_files"])),
@@ -196,7 +196,7 @@ class PullRequests:
             if repo in self.config.repair.repositories
         ]
 
-    def _destination(self, repository):
+    def destination(self, repository):
         current = self._settings()
         if scope := self.store.get(ACCOUNT):
             owned = account_targets(scope).get(repository)
@@ -286,7 +286,7 @@ class PullRequests:
         now = time.time()
         with self.db as db:
             db.execute(BEGIN_IMMEDIATE)
-            repo, limit = self._destination(repository)
+            repo, limit = self.destination(repository)
             publish = bool(
                 auto_since is not None
                 and approval
@@ -342,7 +342,7 @@ class PullRequests:
             )
 
     def _check_request(self, job):
-        repo, limit = self._destination(job["repository"])
+        repo, limit = self.destination(job["repository"])
         if repo.github != job["github"] or (repo.base and repo.base != job["base"]):
             raise ValueError("PR destination changed. Request a new review.")
         if job["auto_since"] is not None and job["auto_since"] != self.store.get(AUTO_SINCE):
@@ -420,11 +420,11 @@ class PullRequests:
                 started = True
 
             async def progress(counts, *, check_revision=False):
-                with self.db as db:
-                    active = db.execute(
-                        "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
-                        (json.dumps(counts), time.time(), identity),
-                    ).rowcount
+                active = await write_row(
+                    self.db,
+                    "UPDATE pr_reviews SET review_progress=?,updated=? WHERE id=? AND status='reviewing'",
+                    (json.dumps(counts), time.time(), identity),
+                )
                 if not active:
                     raise ValueError("This review request is no longer active.")
                 if check_revision and await self._revision(job, args, env) != revision:
@@ -453,13 +453,13 @@ class PullRequests:
         except (ValueError, OSError, RuntimeError) as exc:
             status, error = self._failure(job, started, exc)
         finally:
-            with self.db as db:
-                db.execute(
-                    "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
-                    "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
-                    "WHERE id=? AND status='reviewing'",
-                    (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
-                )
+            await write_row(
+                self.db,
+                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
+                "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
+                "WHERE id=? AND status='reviewing'",
+                (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
+            )
 
     def _failure(self, job, started, exc):
         if isinstance(exc, DailyLimitReached):

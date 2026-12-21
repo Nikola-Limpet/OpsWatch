@@ -18,9 +18,10 @@ This is my personal side project. The source is public so others can explore and
 - Sends Telegram alerts with production context and links to the evidence.
 - Uses Hermes or Codex to help investigate incidents. Deterministic monitoring keeps working without an LLM.
 - Runs code repair attempts in isolated Git worktrees, validates changes, and prepares draft pull requests for review.
-- Runs independent bug and code quality reviews before opening a draft PR.
+- Runs independent bug and quality reviews with explicit security checks before opening a draft PR.
 - Reviews open PRs on request in **Agent reviews**, separately from incident work.
-- Can review new PRs and pushes across your GitHub repositories and post both reviewers' findings in one comment.
+- Fixes a reviewed PR on request, then pushes one reviewed commit to the same branch.
+- Can review new PRs and pushes across your GitHub repositories and post both reviewers' findings as one scored review with inline comments.
 - Keeps persistent application-aware agent conversations, saved engineering reports, and a reviewable problem stack.
 - Saves explicit engineering preferences and feedback for later investigator, report, and improvement runs.
 - Provides a local dashboard and an optional private Vercel dashboard through an outbound bridge.
@@ -48,7 +49,7 @@ show the same workflow at different screen sizes. All screenshots use fictional 
 | SQLite store | Keep recorded checks, redacted evidence, delivery state, and repair jobs |
 | Hermes / Codex | Diagnose evidence and investigate code in a bounded workflow |
 | Repair worker | Run repository checks and publish validated changes as draft PRs |
-| Review worker | Check open PRs for bugs and code quality and optionally post automatic results to GitHub |
+| Review worker | Review open PRs and optionally post automatic results to GitHub |
 | Agent Studio worker | Process durable chat, reporting, and improvement jobs with pinned evidence and preferences |
 | React / TanStack | Route the workspace, manage server state, and render monitoring and agent interfaces |
 | FastAPI dashboard | Serve the compiled frontend and protected monitoring, repair, and Studio APIs |
@@ -180,9 +181,11 @@ uv run opswatch repairs
 
 The local worker fixes an incident in an isolated worktree, runs the configured checks and asks
 two independent Codex processes to review the validated diff. One looks for bugs and the other
-checks code quality and test coverage. Both must pass before the worker opens a draft PR.
-A change request allows one correction followed by fresh checks and reviews. A blocked
-attempt retains its worktree and findings.
+checks defensive controls, code quality and test coverage. Both must pass before the
+worker opens a draft PR. A failed check or reviewer feedback can use the same single
+correction pass. The revised patch must pass all checks and both reviews. **Agent work**
+shows what stopped an attempt and how to follow up. A blocked attempt retains its
+worktree and findings.
 
 To stop a queued or running repair locally, run `uv run opswatch cancel-repair RF-0001`
 with the reference from `opswatch repairs`. A queued job stops immediately. For an active
@@ -215,7 +218,15 @@ reference and check count. Review the detailed summary and command list locally 
 ## Pull request reviews
 
 Open **Agent reviews** at `/reviews` to request a review, inspect findings or check GitHub
-delivery. The dedicated worker needs signed-in GitHub and Codex CLIs on this machine. Run
+delivery. On a review that requested changes, **Fix and push to PR** starts a local agent that
+fixes the findings and pushes one commit to the PR branch. See
+[how it works and what it refuses](docs/workflows.md#fix-a-reviewed-pr).
+
+The quality reviewer checks access control, data handling, and build and dependency
+changes in the visible diff. Local filtering flags possible credential material before
+inference.
+
+The dedicated worker needs signed-in GitHub and Codex CLIs on this machine. Run
 `uv run opswatch review-worker` in a terminal or install the Linux user service below.
 If upgrading from a combined worker, [restart the updated repair service first](docs/deployment.md#upgrade-the-local-workers).
 
@@ -227,7 +238,7 @@ systemctl --user enable --now opswatch-reviews
 
 Manual requests never post to GitHub. To review new PRs and new pushes to open PRs across
 your own repositories, replace `YOUR_LOGIN` with the signed-in GitHub username. Include
-`--post-comments` only if you want one GitHub comment with both reviewers' findings.
+`--post-comments` only if you want a GitHub review with both reviewers' findings and inline comments.
 Account mode includes accessible private repositories. OpsWatch filters each file locally
 before either agent sees it. Both agents review all eligible changes in batches of up to
 128 KiB each. The dashboard and GitHub comment show coverage and identify how many files

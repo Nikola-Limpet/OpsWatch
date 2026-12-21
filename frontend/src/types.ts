@@ -74,8 +74,32 @@ export interface CodeReview {
   summary: string;
   findings: string[];
 }
+export interface ReviewFix {
+  id: string;
+  status:
+    | 'queued'
+    | 'preparing'
+    | 'coding'
+    | 'validating'
+    | 'reviewing'
+    | 'publishing'
+    | 'cancel_requested'
+    | 'pushed'
+    | 'blocked'
+    | 'cancelled'
+    | 'interrupted';
+  summary: string;
+  error?: string;
+  failed_check?: string;
+  review_round?: number;
+  check_count?: number;
+  review_note?: string;
+  commit_url?: string;
+  updated: number;
+}
 export interface PullRequestReview {
   id: string;
+  fix?: { available: boolean; checks: number; job: ReviewFix | null };
   automatic?: boolean;
   superseded?: boolean;
   coverage_limited?: boolean;

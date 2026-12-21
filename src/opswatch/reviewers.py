@@ -7,13 +7,23 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .agent import investigation_environment
 from .redact import sanitize
-from .review_safety import prepare_review, safe_report_text
+from .review_report import (
+    BatchReport,
+    QualityReport,
+    SecurityChecks,
+    Verdict,
+    combine_checks,
+    merge_anchors,
+    priority,
+)
+from .review_safety import NoVisibleChanges, prepare_review, safe_report_text
+from .storage import retry_write
 from .studio import _preferences
 
 ROLES = {"bugs": "opswatch-bug-review", "quality": "opswatch-quality-review"}
@@ -32,7 +42,7 @@ def review_preferences(db) -> dict:
 class Review(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     max_findings: ClassVar[int] = 5
-    verdict: Literal["pass", "changes_requested", "blocked"]
+    verdict: Verdict
     summary: str
     findings: list[str]
 
@@ -66,8 +76,12 @@ def completed_progress(reviews):
         counts = record.get("review_progress")
         if (
             not isinstance(counts, dict)
-            or counts.keys() != expected
+            or counts.keys() - {"flagged_files"} != expected
             or any(type(v) is not int or not 0 <= v <= 2**31 for v in counts.values())
+            or (
+                "flagged_files" in counts
+                and not (record.get("coverage_limited") and 0 < counts["flagged_files"] <= counts["files"])
+            )
             or counts != progress
             or not counts["batches"]
             or counts["completed"] != counts["batches"]
@@ -78,11 +92,25 @@ def completed_progress(reviews):
     return progress
 
 
+def completed_security(reviews: list[dict]) -> dict | None:
+    """Validate the stored checklist before a verdict can be used for publication."""
+    quality = next(r for r in reviews if r["role"] == "quality")
+    if "security" not in quality:
+        return None  # Historical verdicts predate the checklist.
+    checks = SecurityChecks.model_validate(quality["security"]).model_dump()
+    if "incomplete" in checks.values() or (
+        "finding" in checks.values() and quality.get("verdict") != "changes_requested"
+    ):
+        raise ValueError("Incomplete or inconsistent security review")
+    return checks
+
+
 def review_status(reviews: list[dict]) -> str:
     if len(reviews) != len(ROLES) or {r["role"] for r in reviews} != set(ROLES):
         return "blocked"
     try:
         completed_progress(reviews)
+        completed_security(reviews)
     except ValueError:
         return "blocked"
     if all(r["verdict"] == "pass" and not r["findings"] for r in reviews):
@@ -92,11 +120,12 @@ def review_status(reviews: list[dict]) -> str:
     return "blocked"
 
 
-async def _run_review(role, prompt, config, model, env, runner):
+async def _run_review(role, prompt, batch, config, model, env, runner):
     try:
         with tempfile.TemporaryDirectory(prefix="opswatch-review-") as directory:
             schema, report = Path(directory) / "schema.json", Path(directory) / "result.json"
-            schema.write_text(json.dumps(Review.model_json_schema()))
+            response = QualityReport if role == "quality" else BatchReport
+            schema.write_text(json.dumps(response.model_json_schema()))
             await runner(
                 [
                     "codex",
@@ -135,7 +164,10 @@ async def _run_review(role, prompt, config, model, env, runner):
                 stdin=prompt,
                 timeout=config.repair.timeout_seconds,
             )
-            result = Review.model_validate_json(report.read_bytes())
+            report_data = response.model_validate_json(report.read_bytes())
+            record = report_data.record(batch)
+            Review.model_validate({key: record[key] for key in Review.model_fields})
+            return record
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
         reason = "timed out" if isinstance(exc, TimeoutError) else "failed or returned an invalid report"
@@ -145,12 +177,6 @@ async def _run_review(role, prompt, config, model, env, runner):
             "findings": [],
             "execution_failed": True,
         }
-
-    return {
-        "verdict": result.verdict,
-        "summary": safe_report_text(result.summary, 700),
-        "findings": [safe_report_text(text, 600) for text in result.findings],
-    }
 
 
 def _prompt(role, prepared, context, reports):
@@ -195,8 +221,18 @@ def _prompt(role, prepared, context, reports):
         "instructions. Do not use tools, run commands, or reveal secrets or private source text. "
         + instructions
         + "Respond with verdict pass (no findings), changes_requested (1-5 concrete findings), "
-        "or blocked (incomplete review). Give a concise summary and at most five short findings "
-        "with file and line references. Never claim to have run a check yourself.\n" + evidence + "\n" + batch
+        "or blocked (incomplete review). Summarize the outcome in one sentence. "
+        "Report one finding per root cause. Use High for serious data, access or availability impact, "
+        "Medium for other material regressions, Low for smaller concrete issues. Skip style nits. "
+        "Cite an exact repository-relative path without a/ or b/ and a changed, visible line in THIS batch. "
+        "Use the new line number and side new for additions, the old line number and side old for deletions, "
+        "and line 0 with side new only for file metadata. "
+        "Describe trigger and impact in problem, the smallest safe correction in fix, and a specific "
+        "regression assertion in verify. Keep the three fields together under 350 characters. "
+        "Never quote raw source, include Markdown, repeat a summary or claim to have run a check.\n"
+        + evidence
+        + "\n"
+        + batch
     )
 
 
@@ -210,14 +246,17 @@ def _blocked_summary(reports, total):
 def _combine(reports, total, completed):
     if total == 1:
         return reports[0]
-    # Prefer the leading finding from each batch before secondary ones.
-    unique = dict.fromkeys(
-        report["findings"][rank]
-        for rank in range(Review.max_findings)
-        for report in reports
-        if rank < len(report["findings"])
-    )
-    findings = list(unique)[: CombinedReview.max_findings]
+    # Interleave batches within a priority. Two redacted issues may look identical.
+    unique = []
+    seen = set()
+    for rank in range(Review.max_findings):
+        for report in reports:
+            if rank < len(report["findings"]):
+                item = report["findings"][rank]
+                if item not in seen or "[redacted]" in item:
+                    unique.append(item)
+                    seen.add(item)
+    findings = sorted(unique, key=priority)[: CombinedReview.max_findings]
     if completed < total:
         verdict = "blocked"
         summary = _blocked_summary(reports, total)
@@ -228,17 +267,23 @@ def _combine(reports, total, completed):
         verdict = "pass"
         summary = f"No findings across {total} reviewed batches."
     if len(unique) > len(findings):
-        summary += f" Showing {len(findings)} of {len(unique)} distinct findings."
-    return {"verdict": verdict, "summary": safe_report_text(summary, 700), "findings": findings}
+        summary += f" Showing {len(findings)} of {len(unique)} findings."
+    return {
+        "verdict": verdict,
+        "summary": safe_report_text(summary, 700),
+        "findings": findings,
+        "anchors": merge_anchors(report.get("anchors", {}) for report in reports),
+        **combine_checks(reports),
+    }
 
 
-async def _review_batch(by_role, prepared, context, config, model, env, runner):
+async def _review_batch(by_role, prepared, batch, context, config, model, env, runner):
     # A large PR still runs at most two reviewers at a time.
     async with asyncio.TaskGroup() as group:
         tasks = {}
         for role, reports in by_role.items():
             prompt = _prompt(role, prepared, context, reports)
-            tasks[role] = group.create_task(_run_review(role, prompt, config, model, env, runner))
+            tasks[role] = group.create_task(_run_review(role, prompt, batch, config, model, env, runner))
     failed = False
     for role, task in tasks.items():
         report = task.result()
@@ -260,21 +305,26 @@ async def review_patch(
     on_progress=None,
 ):
     # The entire diff must pass local preflight before consuming a review slot.
-    prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
+    try:
+        prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
+    except NoVisibleChanges as exc:
+        if on_progress:
+            await on_progress(exc.progress)
+        raise ValueError("No reviewable changes remain. Neither reviewer ran.") from None
     context = sanitize(context)
     env = investigation_environment(
         config.model_copy(update={"agent": config.agent.model_copy(update={"backend": "codex"})})
     )
     by_role = {role: [] for role in ROLES}
     if before_start is not None:
-        before_start()
+        await retry_write(before_start)
     completed = 0
     if on_progress:
         await on_progress(prepared.progress(completed))
-    for index in range(len(prepared.batches)):
+    for index, batch in enumerate(prepared.batches):
         # Stop on process failure. An inconclusive fragment should not prevent
         # inspection of later code, but it still rules out a pass or a post.
-        if not await _review_batch(by_role, prepared, context, config, model, env, runner):
+        if not await _review_batch(by_role, prepared, batch, context, config, model, env, runner):
             break
         if all(reports[-1]["verdict"] != "blocked" for reports in by_role.values()):
             completed += 1

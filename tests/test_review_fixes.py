@@ -213,6 +213,48 @@ async def test_signature_policy_blocks_unverified_branch_before_code_or_push(
         assert verified == ["checkout", "publication"]
 
 
+@pytest.mark.parametrize("nightly", [False, True])
+async def test_strict_follow_up_skips_only_the_unsigned_fix_on_nightly(
+    flow, monkeypatch, signature_response, nightly
+):
+    if nightly:
+        monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "fixture")
+    flow.config.repair.require_signed_commits = True
+    flow.pull["baseRefOid"] = flow.git("rev-parse", "main")
+    flow.edits = [("value = 3\n", {})]
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            return json.dumps(signature_response(flow.pull, 10, "octo", 42))
+        return await flow.run(argv, **kwargs)
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    assert result["status"] == "pushed"
+    assert result["commit_sha"] == flow.tip()
+    queued = flow.store.db.execute("SELECT count(*) FROM pr_reviews WHERE status='queued'").fetchone()[0]
+    if not nightly:
+        assert queued == 1
+        assert "queued" in result["review_note"]
+        return
+    assert queued == 0
+    assert "unsigned" in result["review_note"]
+    assert "read-only Codex" in result["review_note"]
+    requests = flow.jobs.requests
+    head = flow.tip()
+    assert requests.recorded("OWNER/Web", 10, head)
+    assert not requests.recorded("other/web", 10, head)
+    assert not requests.recorded("owner/web", 11, head)
+    assert not requests.recorded("owner/web", 10, "f" * 40)
+    flow.config.repair.require_signed_commits = False
+    assert not requests.recorded("owner/web", 10, head)
+    flow.config.repair.require_signed_commits = True
+    flow.store.set(AUTO_SINCE, 123)
+    assert requests.enqueue("web", 10, auto_since=123, expected_head=head) is None
+    monkeypatch.delenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+    assert requests.enqueue("web", 10, auto_since=123, expected_head=head)["status"] == "queued"
+
+
 async def test_tightened_signature_policy_stops_before_setup_or_coding(flow, monkeypatch):
     async def read(argv, **kwargs):
         result = await flow.run(argv, **kwargs)

@@ -312,8 +312,10 @@ accounts block the operation. A verification record can outlive a revoked key. R
 carefully even with the option enabled.
 
 OpsWatch never requests a private signing key. A locally generated fix commit is
-unsigned, so a subsequent strict Nightly review or another PR fix will block on it.
-Use the read-only Codex review route for unsigned inputs. A repository that requires
+unsigned. Strict Nightly skips the automatic follow-up on that exact commit and
+shows the reason on the pushed fix. Request a read-only Codex review or sign the
+fix locally and push the signed revision. Further PR fixes require every commit
+to pass the signature check. A repository that requires
 signed pushes may reject the generated commit. The worker leaves its worktree for
 local review and signing. The policy does not change incident repairs on a configured
 base branch or read-only Codex PR reviews.

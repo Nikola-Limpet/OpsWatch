@@ -26,7 +26,7 @@ from .codex_runtime import codex_model
 from .config import Config
 from .github_pulls import authored_by, github_account, require_signatures
 from .nightly_links import ThreadLinks
-from .nightly_reviews import NightlyReviews, review_runner
+from .nightly_reviews import NightlyReviews, nightly_review_project, review_runner
 from .process import run
 from .redact import sanitize
 from .repairs import RUNNING, DailyLimitReached, _github_environment, repair_environment
@@ -564,16 +564,26 @@ class PullRequests:
         }
 
     def recorded(self, github, number, head):
-        return (
-            self.db.execute(
-                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
-                "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
-                "AND (status!='interrupted' OR started IS NOT NULL))) "
-                "LIMIT 1",
-                (github, number, head, head),
-            ).fetchone()
-            is not None
-        )
+        if self.db.execute(
+            "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+            "AND (? IS NULL OR (coalesce(expected_head,head_sha)=? "
+            "AND (status!='interrupted' OR started IS NOT NULL))) LIMIT 1",
+            (github, number, head, head),
+        ).fetchone():
+            return True
+        # Discovery can see a pushed fix before its worker records the receipt.
+        # Only suppress that exact unsigned head while strict Nightly is active.
+        if not head or not nightly_review_project():
+            return False
+        if not self.db.execute("PRAGMA table_info(review_fixes)").fetchone():
+            return False
+        own_fix = self.db.execute(
+            "SELECT 1 FROM review_fixes WHERE status IN ('publishing','pushed') AND json_valid(payload) "
+            "AND json_extract(payload,'$.commit_sha')=? AND json_extract(payload,'$.number')=? "
+            "AND json_extract(payload,'$.github')=? COLLATE NOCASE LIMIT 1",
+            (head, number, github),
+        ).fetchone()
+        return bool(own_fix) and self.signatures_required()
 
     def _reserve_existing(self, values, since, head):
         repository, github, base, number = values

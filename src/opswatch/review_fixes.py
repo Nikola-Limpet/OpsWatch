@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 from .account_reviews import ACCOUNT, AUTO_SINCE
 from .github_pulls import authored_by, github_account, require_signatures
+from .nightly_reviews import nightly_review_project
 from .repair_feedback import actionable_findings
 from .repairs import (
     GITHUB_GIT,
@@ -100,6 +101,11 @@ class ReviewFixes(Repairs):
     def __init__(self, config, store):
         super().__init__(config, store)
         self.requests = PullRequests(config, store)
+        self.store.db.execute(
+            "CREATE INDEX IF NOT EXISTS published_review_fix ON review_fixes("
+            "json_extract(payload,'$.commit_sha')) WHERE status IN ('publishing','pushed') "
+            "AND json_valid(payload)"
+        )
 
     def enqueue(self, ref: str, user: str, repository=None):
         if not self.config.repair.enabled:
@@ -362,15 +368,23 @@ class ReviewFixWorker(RepairWorker):
 
     async def _request_review(self, job, pull):
         """Check the whole PR again, unless account coverage already reviews new commits."""
-        automatic = self.store.get(ACCOUNT) and self.store.get(AUTO_SINCE) is not None
-        if automatic and pull.get("isDraft") is False:
-            note = "An automatic review of the new commit follows."
-        else:
-            try:
+        try:
+            if nightly_review_project() and self.jobs.requests.signatures_required():
+                note = (
+                    "This fix commit is unsigned. Strict Nightly review was skipped. "
+                    "Request a read-only Codex review or sign the fix locally and push the signed revision."
+                )
+            elif (
+                self.store.get(ACCOUNT)
+                and self.store.get(AUTO_SINCE) is not None
+                and pull.get("isDraft") is False
+            ):
+                note = "An automatic review of the new commit follows."
+            else:
                 request = await retry_write(self.jobs.requests.enqueue, job["repository"], job["number"])
                 note = f"Review {request['id']} of the new commit is queued."
-            except (ValueError, sqlite3.Error):
-                note = "Request another review to check the new commit."
+        except (ValueError, sqlite3.Error):
+            note = "Request another review to check the new commit."
         # The commit is already public. A failure to save this note must not change the outcome.
         try:
             await retry_write(self.jobs.update, job["id"], "pushed", review_note=note)

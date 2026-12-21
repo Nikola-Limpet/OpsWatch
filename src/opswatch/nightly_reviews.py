@@ -76,8 +76,12 @@ def _final_report(state, run_id):
         raise ValueError("Invalid Nightly report JSON") from None
 
 
+def nightly_review_project() -> str | None:
+    return os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+
+
 def review_runner(default, title: str, links=None):
-    project = os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT")
+    project = nightly_review_project()
     return NightlyReviews(project, title, links) if project else default
 
 

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import closing
 
 import httpx
 import pytest
 
+from opswatch import verification
 from opswatch.agent import Agent
 from opswatch.cloud_bridge import relay_snapshot
 from opswatch.cloud_relay import validate_sync
@@ -17,7 +19,7 @@ from opswatch.dashboard import application, snapshot
 from opswatch.formatting import incident_message
 from opswatch.repairs import Repairs, RepairWorker
 from opswatch.service import Service
-from opswatch.storage import Store
+from opswatch.storage import Store, retry_write
 from opswatch.telegram import Telegram
 from opswatch.types import Observation
 from opswatch.verification import VerificationTracker
@@ -904,6 +906,7 @@ async def test_target_poll_retries_only_verification_and_never_initializes_schem
     # Scope must be applied in SQL, before decoding unrelated JSON.
     with store.db as db:
         db.execute("INSERT INTO checks(target,key,evidence) VALUES('other','http','malformed')")
+        db.execute("INSERT INTO checks(target,key,evidence) VALUES('web','log:retired','malformed')")
         db.execute("INSERT INTO state VALUES('log-poll:other:http-logs','malformed')")
     calls, statements = [], []
 
@@ -2449,8 +2452,9 @@ def test_working_revision_prefers_newer_healthy_b_over_older_verified_a(tmp_path
     store.close()
 
 
-def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path):
-    """After clearing a recurrence pause, subsequent reconciliation reflects unpaused status in summary."""
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path, monkeypatch, concurrent):
+    """An owner acknowledgement survives even a simultaneous refresh of an older record."""
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
     now = time.time()
@@ -2473,9 +2477,32 @@ def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path):
     assert paused["recurrence"]["auto_repair_paused"] is True
     assert "paused while you review" in paused["summary"].lower()
 
-    tracker.clear_recurrence_pause(job["id"])
     store.set("heartbeat", now)
-    unpaused = tracker.reconcile(now=now)[0]
+    # A record with an outdated summary needs a write even if the checks are unchanged.
+    with store.db as db:
+        db.execute("UPDATE repair_verifications SET payload=json_remove(payload,'$.summary')")
+    with closing(Store(cfg.data_dir, timeout=0)) as owner_store:
+        owner = VerificationTracker(cfg, owner_store)
+        original = verification.recorded_repair_environment
+        acknowledged = False
+
+        def acknowledge_after_read(job, prior, target):
+            nonlocal acknowledged
+            if prior and not acknowledged:
+                assert prior["recurrence"]["auto_repair_paused"]
+                owner.clear_recurrence_pause(job["id"])
+                acknowledged = True
+            return original(job, prior, target)
+
+        if concurrent:
+            monkeypatch.setattr(verification, "recorded_repair_environment", acknowledge_after_read)
+        else:
+            owner.clear_recurrence_pause(job["id"])
+        unpaused = (await retry_write(tracker.reconcile, now=now, max_attempts=3))[0]
+        assert acknowledged is concurrent
+    assert not store.db.in_transaction
+    assert tracker.get(job["id"]) == unpaused
+    assert unpaused["recurrence"]["alerted_at"] == paused["recurrence"]["alerted_at"]
     assert unpaused["status"] == "recurred"
     assert unpaused["recurrence"]["auto_repair_paused"] is False
     assert "paused while you review" not in unpaused["summary"].lower()
@@ -2659,12 +2686,12 @@ def test_expired_verifications_stay_retired_after_restart_and_reconciliation(tmp
     store.close()
 
 
-def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path):
+def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path, monkeypatch):
     """Large history (>1000 merges) reconciles in bounded batches and skips unchanged writes."""
     cfg = _config(tmp_path)
     store = Store(cfg.data_dir)
     Repairs(cfg, store)
-    now = time.time()
+    now = int(time.time())
 
     # Seed 1050 historical merged jobs (> SQLite's default 999 parameter limit) across environments.
     rows_inc = []
@@ -2710,14 +2737,43 @@ def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_
         )
 
     tracker = VerificationTracker(cfg, store)
-    first = tracker.reconcile(now=now)
-    assert len(first) == 1050
+    # Simulate a corrected GitHub merge timestamp committed by another worker
+    # just after the first batch. The remaining work must use the new ordering.
+    starts = []
+    with closing(Store(cfg.data_dir, timeout=0)) as worker:
 
-    # Second reconcile evaluates only the latest per condition (5 keys * 2 envs = 10),
-    # and skips rewriting unchanged rows!
+        def between_batches(statement):
+            if statement == "BEGIN":
+                starts.append(statement)
+                if len(starts) == 2:
+                    with worker.db as db:
+                        db.execute(
+                            "UPDATE repair_jobs SET payload=json_set(payload,'$.merged_at',?) WHERE id=501",
+                            (now - 10,),
+                        )
+
+        store.db.set_trace_callback(between_batches)
+        try:
+            first = tracker.reconcile(now=now)
+        finally:
+            store.db.set_trace_callback(None)
+    assert len(first) == 1050
+    assert len(starts) > 1
+    assert tracker.get("RF-0501")["merged_at"] == now - 10
+
+    # Only the latest payload per condition (5 keys * 2 envs) needs to be decoded again.
+    original = verification._decode_repair_row
+    decoded = []
+
+    def count(row):
+        decoded.append(row["id"])
+        return original(row)
+
+    monkeypatch.setattr(verification, "_decode_repair_row", count)
     before_changes = store.db.total_changes
     second = tracker.reconcile(now=now + 5)
-    assert len(second) <= 20
+    assert len(second) == len(decoded) == 10
+    assert 501 in decoded and 1041 not in decoded
     assert store.db.total_changes == before_changes
 
     # _recurrence_paused stays bounded and selects the latest matching environment merge.

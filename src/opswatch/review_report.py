@@ -115,7 +115,8 @@ def citation_guide(batch: str) -> str:
     """A short complete index for one correction. Never include the reviewer's rejected locations."""
     ranges = {}
     for (path, line), sides in visible_lines(batch).items():
-        for side in sorted(sides) if sides else ("OLD_PATH" if line else "METADATA",):
+        fallback = "OLD_PATH" if line else "METADATA"
+        for side in sorted(sides) or (fallback,):
             group = ranges.setdefault(path, {}).setdefault(side, [])
             if group and line == group[-1][1] + 1:
                 group[-1][1] = line

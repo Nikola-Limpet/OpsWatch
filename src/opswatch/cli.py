@@ -142,6 +142,23 @@ _SERVICES = {
 }
 
 
+def _write_daily_timer(unit: Path):
+    timer = unit.with_suffix(".timer")
+    try:
+        with open(timer, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+            stream.write(
+                "[Unit]\nDescription=Daily OpsWatch advisory refresh\n\n"
+                "[Timer]\nOnCalendar=daily\nPersistent=true\nRandomizedDelaySec=30m\n\n"
+                "[Install]\nWantedBy=timers.target\n"
+            )
+    except OSError as exc:
+        unit.unlink()
+        if isinstance(exc, FileExistsError):
+            raise ValueError(f"timer already exists: {timer}") from None
+        raise
+    print(f"Installed {timer}")
+
+
 def _install_service(args):
     name, description, command = _SERVICES[args.command]
     unit = Path.home() / f".config/systemd/user/{name}.service"
@@ -193,20 +210,7 @@ def _install_service(args):
     except FileExistsError:
         raise ValueError(f"service already exists: {unit}") from None
     if command == "scan-db":
-        timer = unit.with_suffix(".timer")
-        try:
-            with open(timer, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-                stream.write(
-                    "[Unit]\nDescription=Daily OpsWatch advisory refresh\n\n"
-                    "[Timer]\nOnCalendar=daily\nPersistent=true\nRandomizedDelaySec=30m\n\n"
-                    "[Install]\nWantedBy=timers.target\n"
-                )
-        except OSError as exc:
-            unit.unlink()
-            if isinstance(exc, FileExistsError):
-                raise ValueError(f"timer already exists: {timer}") from None
-            raise
-        print(f"Installed {timer}")
+        _write_daily_timer(unit)
     print(f"Installed {unit}")
     if command == "run":
         print("Start with: systemctl --user daemon-reload\nsystemctl --user enable --now opswatch")

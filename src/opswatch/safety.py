@@ -164,6 +164,21 @@ def relay_access_problem(status: int | None, location: str) -> str | None:
     return "relay_unverified"
 
 
+def _anonymous_response(requested: str, *, as_json: bool) -> tuple[int | None, str]:
+    try:
+        with httpx.stream(
+            "GET",
+            requested,
+            headers=relay_probe_headers(as_json),
+            follow_redirects=False,
+            trust_env=False,
+            timeout=5,
+        ) as response:
+            return response.status_code, response.headers.get("location", "")
+    except (httpx.HTTPError, httpx.InvalidURL, OSError):
+        return None, ""
+
+
 def _relay_checks(controls: dict):
     try:
         origin = relay_origin(os.environ.get("OPSWATCH_RELAY_URL", ""))
@@ -174,26 +189,12 @@ def _relay_checks(controls: dict):
         # Never use bridge headers, prior cookies, environment proxies, or redirect destinations.
         # Inspect status and redirect shape only. Never retain the destination or read the body.
         requested = origin + path
-        for as_json in (False, True):
-            try:
-                with httpx.stream(
-                    "GET",
-                    requested,
-                    headers=relay_probe_headers(as_json),
-                    follow_redirects=False,
-                    trust_env=False,
-                    timeout=5,
-                ) as response:
-                    status = response.status_code
-                    location = response.headers.get("location", "")
-            except (httpx.HTTPError, httpx.InvalidURL, OSError):
-                status, location = None, ""
-            key = f"relay_{label}"
-            if not as_json and vercel_sso_challenge(requested, status, location):
-                controls[key + "_challenge"] = "HTTP 302"
-                continue
-            controls[key] = f"HTTP {status}" if status is not None else "unreachable"
-            break
+        key = f"relay_{label}"
+        status, location = _anonymous_response(requested, as_json=False)
+        if vercel_sso_challenge(requested, status, location):
+            controls[key + "_challenge"] = "HTTP 302"
+            status, location = _anonymous_response(requested, as_json=True)
+        controls[key] = f"HTTP {status}" if status is not None else "unreachable"
         if problem := relay_access_problem(status, location):
             yield _finding(problem, RELAY_ACCESS_PROBLEMS[problem], label)
 

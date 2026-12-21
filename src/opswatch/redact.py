@@ -127,6 +127,16 @@ def display_text(text: str) -> str:
     return _INVALID_DISPLAY.sub("\ufffd", text)
 
 
+def _private_headers(value: str) -> set[str]:
+    try:
+        headers = json.loads(value)
+    except (ValueError, RecursionError):
+        return set()
+    if not isinstance(headers, dict):
+        return set()
+    return {item for item in headers.values() if isinstance(item, str) and len(item) >= 8}
+
+
 def _private_values():
     """Snapshot only for the duration of one synchronous operation. A later job may rotate credentials."""
     private = set()
@@ -138,14 +148,7 @@ def _private_values():
         ):
             private.add(value)
             if key in _HEADER_NAMES:
-                try:
-                    headers = json.loads(value)
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(headers, dict):
-                    for item in headers.values():
-                        if isinstance(item, str) and len(item) >= 8:
-                            private.add(item)
+                private.update(_private_headers(value))
     # Masking a prefix first can otherwise leave the rest of a longer value exposed.
     return sorted(private, key=len, reverse=True)
 

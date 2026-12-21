@@ -390,6 +390,41 @@ def _project_groups(config, services):
     return groups
 
 
+def _incident_snapshot(db, config, targets, now):
+    incidents = []
+    open_items = [
+        dict(r)
+        for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
+        if r["target"] in targets
+    ]
+    placeholders = ",".join("?" for _ in targets)
+    if targets:
+        rows = db.execute(
+            f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
+            "UNION ALL SELECT * FROM ("
+            f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
+            "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
+            (*targets, *targets),
+        )
+        incidents = [incident_record(r, config) for r in rows]
+    repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
+    if targets:
+        timelines, verifications = load_read_only_timelines(
+            db,
+            config,
+            [*incidents, *repair_incidents],
+            now,
+            repair_ids=[job["id"] for job in repairs],
+        )
+        for item in (*incidents, *repair_incidents):
+            if timeline := timelines.get(item["ref"]):
+                item["timeline"] = timeline
+        for job in repairs:
+            if verification := verifications.get(job["id"]):
+                job["verification"] = verification
+    return open_items, incidents, repairs, repair_incidents
+
+
 def snapshot(config: Config, *, include_nightly: bool = False, include_feedback: bool = False) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
@@ -421,36 +456,7 @@ def snapshot(config: Config, *, include_nightly: bool = False, include_feedback:
             worker_heartbeat = state.get("repair_heartbeat")
             checks = [dict(r) for r in db.execute("SELECT * FROM checks") if r["target"] in targets]
             trends = _query_history(db, targets)
-            open_items = [
-                dict(r)
-                for r in db.execute("SELECT target,severity FROM incidents WHERE status='open'")
-                if r["target"] in targets
-            ]
-            placeholders = ",".join("?" for _ in targets)
-            if targets:
-                rows = db.execute(
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='open' "
-                    "UNION ALL SELECT * FROM ("
-                    f"SELECT * FROM incidents WHERE target IN ({placeholders}) AND status='resolved' "
-                    "ORDER BY updated DESC LIMIT 200) ORDER BY updated DESC",
-                    (*targets, *targets),
-                )
-                incidents = [incident_record(r, config) for r in rows]
-            repairs, repair_incidents = _recent_repairs(db, config, targets, incidents)
-            if targets:
-                timelines, verifications = load_read_only_timelines(
-                    db,
-                    config,
-                    [*incidents, *repair_incidents],
-                    now,
-                    repair_ids=[job["id"] for job in repairs],
-                )
-                for item in (*incidents, *repair_incidents):
-                    if timeline := timelines.get(item["ref"]):
-                        item["timeline"] = timeline
-                for job in repairs:
-                    if verification := verifications.get(job["id"]):
-                        job["verification"] = verification
+            open_items, incidents, repairs, repair_incidents = _incident_snapshot(db, config, targets, now)
             investigations = _recent_investigations(db, targets)
             if include_nightly:
                 attach_threads(db, repairs, review_data["pr_reviews"])

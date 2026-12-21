@@ -148,17 +148,20 @@ def attach_threads(db, repairs, reviews):
             continue
         if not isinstance(links, dict):
             continue
-        valid = {
-            key: links[key]
-            for key in _SLOTS
-            if isinstance(links.get(key), str) and _PATH.fullmatch(links[key])
-        }
-        if valid:
-            jobs[name]["nightly_threads"] = valid
-            history = {}
-            for slot, latest in valid.items():
-                paths = _paths(links, slot)
-                if paths and paths[max(paths)] == latest:
-                    history[slot] = [{"call": n, "path": path} for n, path in paths.items()]
-            if history:
-                jobs[name]["nightly_thread_history"] = history
+        _attach_thread_history(jobs[name], links)
+
+
+def _attach_thread_history(job, links):
+    valid = {
+        key: links[key] for key in _SLOTS if isinstance(links.get(key), str) and _PATH.fullmatch(links[key])
+    }
+    if not valid:
+        return
+    job["nightly_threads"] = valid
+    history = {}
+    for slot, latest in valid.items():
+        paths = _paths(links, slot)
+        if paths and paths[max(paths)] == latest:
+            history[slot] = [{"call": n, "path": path} for n, path in paths.items()]
+    if history:
+        job["nightly_thread_history"] = history

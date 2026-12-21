@@ -104,8 +104,8 @@ class NightlyReviews:
             pass
         raise ValueError("Cannot reach the configured T3 Code Nightly review project.")
 
-    async def _command(self, *args, message=None, timeout=30):
-        return await run(
+    def _command(self, *args, message=None, timeout=30):
+        return run(
             [str(cli_path()), *args],
             env=desktop_env(),
             stdin=message,

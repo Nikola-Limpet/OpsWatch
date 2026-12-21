@@ -536,7 +536,8 @@ async def test_vercel_sso_requires_fresh_confirmed_denial_on_both_paths(workspac
     visits, posts = [], []
 
     def probe(request):
-        assert request.url.host == "relay.invalid" and not request.url.query
+        assert request.url.host == "relay.invalid"
+        assert not request.url.query
         assert {"authorization", "cookie", "x-vercel-protection-bypass"}.isdisjoint(request.headers)
         accept = request.headers["Accept"]
         visits.append((request.url.path, accept))
@@ -598,8 +599,10 @@ async def test_anonymous_checks_never_send_credentials_or_sync_unverified_views(
 
     def probe(request):
         visits.append(request.url.path)
-        assert request.method == "GET" and request.url.host == "relay.invalid"
-        assert not request.url.query and not request.content
+        assert request.method == "GET"
+        assert request.url.host == "relay.invalid"
+        assert not request.url.query
+        assert not request.content
         assert {"authorization", "cookie", "x-vercel-protection-bypass"}.isdisjoint(request.headers)
         if request.url.path == "/":
             return httpx.Response(401, headers={"set-cookie": "auth=private-marker"}, stream=UnreadableBody())
@@ -629,7 +632,8 @@ async def test_anonymous_checks_never_send_credentials_or_sync_unverified_views(
         )
         assert not await worker.sync_once()
         assert worker.icon_task is None
-    assert sorted(visits) == ["/", "/api/snapshot"] and not posts
+    assert sorted(visits) == ["/", "/api/snapshot"]
+    assert not posts
     assert store.get("cloud_bridge_last_error") == {"at": 1000, "code": expected}
     assert not store.db.execute("SELECT 1 FROM cloud_bridge_commands").fetchone()
     assert "private-marker" not in caplog.text
@@ -651,6 +655,45 @@ async def test_anonymous_timeout_does_not_hide_public_route(workspace, monkeypat
     assert not await worker.sync_once()
     assert store.get("cloud_bridge_last_error")["code"] == "relay_access"
     assert store.get("cloud_bridge_exposure") is True
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_sso_followup_obeys_deadline_and_worker_cancellation(workspace, monkeypatch, cancel):
+    from opswatch import cloud_bridge
+
+    _, config, store = workspace
+    pending = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def probe(request):
+        if request.headers["accept"] == "*/*":
+            location = "https://vercel.com/sso-api?" + urlencode({"url": str(request.url), "nonce": "test"})
+            return httpx.Response(302, headers={"location": location}, stream=UnreadableBody())
+        pending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(cloud_bridge, "ACCESS_TIMEOUT", 6 if cancel else 0.1)
+    worker = cloud_bridge.CloudBridge(
+        config,
+        store,
+        url="https://relay.invalid",
+        token="local-test",
+        anonymous_transport=httpx.MockTransport(probe),
+    )
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(worker._anonymous_check("/api/snapshot"))
+        await pending.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await task == "relay_unverified"
+    assert closed.is_set()
+    assert worker.access_checked is None
 
 
 async def test_access_must_still_be_protected_when_command_arrives(workspace):
@@ -717,15 +760,18 @@ async def test_relay_access_expiry_restart_recovery_and_exposure_window(workspac
         assert await worker.sync_once()
         now = 1059
         assert await worker.sync_once()
-        assert len(posts) == 2 and len(visits) == 2
+        assert len(posts) == 2
+        assert len(visits) == 2
         now, anonymous = 1060, 200
         assert not await worker.sync_once()
         assert store.get("cloud_bridge_last_error")["code"] == "relay_access"
-        assert len(posts) == 2 and len(visits) == 4
+        assert len(posts) == 2
+        assert len(visits) == 4
         now, anonymous = 1061, 403
         resumed = start()
         assert await resumed.sync_once()
-        assert len(visits) == 6 and "snapshot" in posts[2]
+        assert len(visits) == 6
+        assert "snapshot" in posts[2]
         assert posts[3]["results"][0]["error"] == "Invalid or expired command."
         assert store.get("cloud_bridge_last_error") is None
         assert not start().valid_command(old)

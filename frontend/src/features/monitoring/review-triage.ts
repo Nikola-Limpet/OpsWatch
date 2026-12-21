@@ -151,7 +151,7 @@ export function filterReview(
   const reviews = job.reviews?.map((review) => {
     // Masked reports can share the same visible text but have different ratings.
     // Keep the assessment paired with its original position in this role.
-    const keep = (_: unknown, index: number) => {
+    const keepIndex = (index: number) => {
       if (!matches.has(review.findings?.[index])) return false;
       if (rating === 'all') return true;
       const entry = review.assessments?.[index];
@@ -159,8 +159,8 @@ export function filterReview(
     };
     return {
       ...review,
-      findings: (review.findings ?? []).filter(keep),
-      assessments: review.assessments?.filter(keep),
+      findings: (review.findings ?? []).filter((_, index) => keepIndex(index)),
+      assessments: review.assessments?.filter((_, index) => keepIndex(index)),
     };
   });
   const securityWarning =

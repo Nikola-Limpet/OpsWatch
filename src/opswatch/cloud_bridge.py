@@ -41,6 +41,7 @@ REQUEST_LIMIT = 4 * 1024 * 1024
 COMMAND_CLOCK_SKEW = 30
 ACCESS_CHECK_SECONDS = 60
 ACCESS_TIMEOUT = 6
+SYNC_PAUSED = "Cloud sync paused. %s"
 REPAIR_ERRORS = {
     "Review the latest repair locally before retrying.": (
         "Review the latest repair in Agent work. A local review is required before retrying."
@@ -407,10 +408,7 @@ class CloudBridge:
         self.save_result(result, discard_after)
         return True, result["error"] is None and discard_after is None
 
-    def valid_command(self, command: dict) -> bool:
-        if set(command) != {"id", "kind", "target", "payload", "expires_at"}:
-            return False
-        expiry = command["expires_at"]
+    def _valid_expiry(self, expiry) -> bool:
         if type(expiry) not in {int, float} or not math.isfinite(expiry):
             return False
         now = self.clock()
@@ -418,7 +416,12 @@ class CloudBridge:
             return False
         # The relay leases commands by expiry, without a trustworthy client timestamp.
         # Reject anything that could have been queued before access was restored.
-        if self.exposure is True or (self.exposure is not None and expiry <= self.exposure):
+        return self.exposure is None or (self.exposure is not True and expiry > self.exposure)
+
+    def valid_command(self, command: dict) -> bool:
+        if set(command) != {"id", "kind", "target", "payload", "expires_at"}:
+            return False
+        if not self._valid_expiry(command["expires_at"]):
             return False
         target, payload, kind = command["target"], command["payload"], command["kind"]
         if not isinstance(target, str) or not 1 <= len(target) <= 200 or not isinstance(payload, dict):
@@ -434,7 +437,7 @@ class CloudBridge:
         if kind == "studio":
             return _valid_studio_command(target, payload)
         return (
-            kind in {"services", "projects"}
+            kind in ("services", "projects")
             and set(payload) == {"enabled"}
             and type(payload["enabled"]) is bool
         )
@@ -468,27 +471,26 @@ class CloudBridge:
         except (Exception, asyncio.CancelledError):
             pass
 
-    async def _anonymous_check(self, path):
+    async def _anonymous_response(self, requested: str, *, as_json: bool) -> tuple[int, str]:
         # Always use separate clients. Neither bridge credentials nor a cookie set by
         # one path may influence the other result. Never follow or read the response.
+        async with (
+            httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, timeout=5, transport=self.anonymous_transport
+            ) as client,
+            client.stream("GET", requested, headers=relay_probe_headers(as_json)) as response,
+        ):
+            return response.status_code, response.headers.get("location", "")
+
+    async def _anonymous_check(self, path):
         requested = self.origin + path
         try:
+            # One deadline covers both requests, including a possible SSO challenge.
             async with asyncio.timeout(ACCESS_TIMEOUT):
-                for as_json in (False, True):
-                    async with (
-                        httpx.AsyncClient(
-                            trust_env=False,
-                            follow_redirects=False,
-                            timeout=5,
-                            transport=self.anonymous_transport,
-                        ) as client,
-                        client.stream("GET", requested, headers=relay_probe_headers(as_json)) as response,
-                    ):
-                        status = response.status_code
-                        location = response.headers.get("location", "")
-                    if not as_json and vercel_sso_challenge(requested, status, location):
-                        continue
-                    return relay_access_problem(status, location)
+                status, location = await self._anonymous_response(requested, as_json=False)
+                if vercel_sso_challenge(requested, status, location):
+                    status, location = await self._anonymous_response(requested, as_json=True)
+                return relay_access_problem(status, location)
         except (httpx.HTTPError, httpx.InvalidURL, OSError):
             return "relay_unverified"
 
@@ -559,7 +561,7 @@ class CloudBridge:
             # edit. Every command reloads the file strictly before execution.
             self.current_config(display_only=True)
             if code := await self._access_error():
-                log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                log.warning(SYNC_PAUSED, RELAY_ACCESS_PROBLEMS[code])
                 return False
             payload = {}
             if self.clock() >= self.next_snapshot:
@@ -595,13 +597,13 @@ class CloudBridge:
                 # A batch of commands may outlive the original access check.
                 if access_error := await self._access_error():
                     code = access_error
-                    log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                    log.warning(SYNC_PAUSED, RELAY_ACCESS_PROBLEMS[code])
                     return False
                 response = await self.exchange(payload)
                 # The denial may have expired while we were waiting for the relay.
                 if response.get("command") and (access_error := await self._access_error()):
                     code = access_error
-                    log.warning("Cloud sync paused. %s", RELAY_ACCESS_PROBLEMS[code])
+                    log.warning(SYNC_PAUSED, RELAY_ACCESS_PROBLEMS[code])
                     return False
                 sent_ids = {result["id"] for result in pending}
                 with self.store.db:

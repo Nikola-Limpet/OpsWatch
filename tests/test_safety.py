@@ -264,7 +264,8 @@ def test_dry_run_and_live_firewall_controls_have_distinct_review_steps(tmp_path,
     assert findings(config) == []
 
 
-async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("strict", [False, True])
+async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, capsys, strict):
     from contextlib import closing
 
     from opswatch.cli import execute, parser
@@ -274,6 +275,7 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
     monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "private-marker")
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     config = Config(data_dir=str(tmp_path))
+    config.repair.require_signed_commits = strict
     with closing(Store(tmp_path)) as store:
         warnings = [f for f in safety_report(config)["findings"] if f["check"].startswith("nightly_")]
         assert {f["check"] for f in warnings} == {"nightly_coding", "nightly_reviews"}
@@ -281,6 +283,7 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
         await execute(parser().parse_args(["doctor"]), config, store)
     text = capsys.readouterr().out
     assert text.count("backend: t3-nightly") == 2
+    assert ("verified personal signatures" if strict else "author only") in text
     assert "~/.t3/bin/t3: missing" in text and "private-marker" not in text
 
 

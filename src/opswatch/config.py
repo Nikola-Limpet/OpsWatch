@@ -92,6 +92,7 @@ class Repair(Model):
     max_batches_per_review: int = Field(16, ge=1, le=64)
     review_timeout_seconds: int = Field(1800, ge=60, le=7200)
     retry_review_citation: bool = True
+    require_signed_commits: bool = Field(False, strict=True)
     repositories: list[RepairRepository] = Field(default_factory=list)
 
 

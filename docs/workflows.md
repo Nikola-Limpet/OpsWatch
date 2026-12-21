@@ -290,6 +290,28 @@ repairs. The repair worker runs one job at a time and takes incident repairs fir
 `opswatch repairs` to list fixes and `opswatch cancel-repair FX-0001` to stop one before it
 is pushed.
 
+### Require signed PR inputs
+
+For repositories with multiple writers, set `require_signed_commits: true` under
+`repair` in your local YAML. The default is `false`. Run `opswatch doctor` to
+check the configured policy. Restart the workers when idle after changing it.
+An active worker also honors a newly tightened policy at its next authorization check.
+
+Nightly PR reviews and **Fix and push to PR** additionally require
+[GitHub signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification)
+for every commit. OpsWatch compares the account ID and login, repository, PR, base,
+head and complete list of commit IDs using [GitHub signature metadata](https://docs.github.com/en/graphql/reference/git).
+Missing or invalid signatures, GitHub-signed web commits and signatures from other
+accounts block the operation. A verification record can outlive a revoked key. Review trusted inputs
+carefully even with the option enabled.
+
+OpsWatch never requests a private signing key. A locally generated fix commit is
+unsigned, so a subsequent strict Nightly review or another PR fix will block on it.
+Use the read-only Codex review route for unsigned inputs. A repository that requires
+signed pushes may reject the generated commit. The worker leaves its worktree for
+local review and signing. The policy does not change incident repairs on a configured
+base branch or read-only Codex PR reviews.
+
 ### Choose automatic review coverage
 
 Discovery starts disabled. Run the command for the coverage you want on the worker machine.

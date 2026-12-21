@@ -4,6 +4,37 @@ import pytest
 
 
 @pytest.fixture
+def signature_response():
+    def build(info, number, login="owner", user_id=123):
+        account = {"login": login, "databaseId": user_id}
+        nodes = [
+            {
+                "commit": {
+                    "oid": c["oid"],
+                    "signature": {
+                        "state": "VALID",
+                        "isValid": True,
+                        "wasSignedByGitHub": False,
+                        "signer": dict(account),
+                    },
+                }
+            }
+            for c in info["commits"]
+        ]
+        pr = {
+            field: info[field]
+            for field in ("baseRefName", "baseRefOid", "headRefOid", "state", "isCrossRepository")
+        }
+        pr.update(
+            number=number,
+            commits={"totalCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes},
+        )
+        return {"data": {"viewer": account, "repository": {"nameWithOwner": "Owner/Web", "pullRequest": pr}}}
+
+    return build
+
+
+@pytest.fixture
 def codex_login(monkeypatch):
     """Keep scripted worker tests independent of the operator's login and installed CLI."""
     monkeypatch.delenv("CODEX_API_KEY", raising=False)

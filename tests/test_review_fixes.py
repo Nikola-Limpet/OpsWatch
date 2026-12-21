@@ -175,6 +175,55 @@ def flow(tmp_path, monkeypatch):
     value.store.close()
 
 
+@pytest.mark.parametrize("failure", ["checkout", "publication", None])
+async def test_signature_policy_blocks_unverified_branch_before_code_or_push(
+    flow, monkeypatch, signature_response, failure
+):
+    flow.config.repair.require_signed_commits = True
+    flow.pull["baseRefOid"] = flow.git("rev-parse", "main")
+    flow.edits = [("value = 3\n", {})]
+    verified = []
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            response = signature_response(flow.pull, 10, "octo", 42)
+            stage = "publication" if verified else "checkout"
+            verified.append(stage)
+            if failure == stage:
+                response["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"][
+                    "signature"
+                ] = None
+            return json.dumps(response)
+        return await flow.run(argv, **kwargs)
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    if failure:
+        assert result["status"] == "blocked" and "signature" in result["error"]
+        assert flow.tip() == flow.head and not flow.pushed()
+        assert bool(flow.prompts) is (failure == "publication")
+    else:
+        assert result["status"] == "pushed" and len(flow.pushed()) == 1
+    if failure == "checkout":
+        assert not any("clone" in call for call in flow.calls)
+    else:
+        assert verified == ["checkout", "publication"]
+
+
+async def test_tightened_signature_policy_stops_before_setup_or_coding(flow, monkeypatch):
+    async def read(argv, **kwargs):
+        result = await flow.run(argv, **kwargs)
+        if "clone" in argv:
+            flow.config.repair.require_signed_commits = True
+        return result
+
+    monkeypatch.setattr(repairs, "run", read)
+    result = await flow.execute()
+    assert result["status"] == "blocked" and "Signature policy changed" in result["error"]
+    assert not flow.prompts and not flow.pushed()
+    assert not any("worktree" in call for call in flow.calls)
+
+
 async def test_fix_pushes_one_reviewed_commit_to_the_pr_branch_and_requests_a_new_review(flow):
     flow.edits = [("value = 3\n", {})]
     result = await flow.execute()

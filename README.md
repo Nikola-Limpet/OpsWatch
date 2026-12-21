@@ -236,6 +236,12 @@ attribution and do not establish the authenticity of an unsigned commit. For
 collaborator PRs, leave the project variable unset to use the read-only Codex
 reviewer. Restart affected workers when idle.
 
+For stronger protection, set `repair.require_signed_commits: true` in the local YAML
+and check the mode with `opswatch doctor`. This requires every commit sent to a Nightly
+PR review or checked out for a PR fix to have a personal signature verified by GitHub
+for the signed-in account. The default is author attribution only.
+See [signature requirements and unsigned follow-ups](docs/workflows.md#require-signed-pr-inputs).
+
 Nightly runs with full desktop access and retains prompts in thread history. The
 diff-only review instructions do not enforce a read-only sandbox. A worker timeout
 or cancellation can leave the desktop turn running. Check its thread before retrying.

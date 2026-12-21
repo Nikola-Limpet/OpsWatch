@@ -24,7 +24,7 @@ from .account_reviews import (
 )
 from .codex_runtime import codex_model
 from .config import Config
-from .github_pulls import authored_by, github_account
+from .github_pulls import authored_by, github_account, require_signatures
 from .nightly_links import ThreadLinks
 from .nightly_reviews import NightlyReviews, review_runner
 from .process import run
@@ -648,6 +648,10 @@ class PullRequests:
             raise ValueError("Automatic reviews were disabled.")
         return limit
 
+    def signatures_required(self):
+        # A worker must honor both the startup policy and a newly tightened saved policy.
+        return self.config.repair.require_signed_commits or self._settings().repair.require_signed_commits
+
     def _review_config(self):
         # A running worker should honor a newly lowered ceiling without raising
         # the ceiling it started with. Higher budgets require a worker restart.
@@ -677,13 +681,13 @@ class PullRequests:
             if not claimed:
                 raise ValueError("This review request is no longer active.")
 
-    async def _revision(self, job, args, env, desktop_login):
+    async def _revision(self, job, args, env, desktop_viewer):
         self._check_request(job)
         fields = (
             "url,state,isDraft,baseRefName,baseRefOid,headRefOid,"
             "changedFiles,additions,deletions,isCrossRepository"
         )
-        if desktop_login:
+        if desktop_viewer:
             fields += ",author,commits"
         info, effective = await self.observe_pull(
             job["github"],
@@ -703,12 +707,12 @@ class PullRequests:
             or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
         ):
             raise ValueError("Expected an open PR targeting the configured base branch")
-        if desktop_login:
+        if desktop_viewer:
             if info.get("isCrossRepository") is not False:
                 raise ValueError(
                     "Nightly reviews require a verified same-repository PR. Forks are unsupported."
                 )
-            if not authored_by(info, desktop_login):
+            if not authored_by(info, desktop_viewer[0]):
                 raise ValueError(
                     "Nightly requires the signed-in account to author the PR and every commit. "
                     "Use the read-only Codex reviewer for other contributors."
@@ -717,6 +721,16 @@ class PullRequests:
             raise _DraftPull("Automatic reviews require a PR ready for review.")
         if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
             raise ValueError("A new push superseded this revision.")
+        if desktop_viewer and self.signatures_required():
+            await require_signatures(
+                job["github"],
+                job["number"],
+                info,
+                desktop_viewer,
+                lambda argv: run(argv, env=env, timeout=30),
+            )
+            job["_signed_revision"] = (info["baseRefOid"], info["headRefOid"])
+            self._check_request(job)
         return Revision(
             info["baseRefOid"],
             info["headRefOid"],
@@ -726,10 +740,10 @@ class PullRequests:
             info["deletions"],
         )
 
-    async def _fetch_patch(self, job, args, env, desktop_login):
-        revision = await self._revision(job, args, env, desktop_login)
+    async def _fetch_patch(self, job, args, env, desktop_viewer):
+        revision = await self._revision(job, args, env, desktop_viewer)
         patch = await fetch_diff(job, args, env, revision, runner=run)
-        if await self._revision(job, args, env, desktop_login) != revision:
+        if await self._revision(job, args, env, desktop_viewer) != revision:
             raise ValueError("PR changed while fetching the diff. Request a new review.")
         return revision, patch
 
@@ -749,7 +763,7 @@ class PullRequests:
                 f"{job['github']} PR #{job['number']} · {job['id']}",
                 ThreadLinks(self.store, job["id"]),
             )
-            desktop_login = None
+            desktop_viewer = None
             if isinstance(runner, NightlyReviews):
                 self._check_request(job)
                 viewer = github_account(
@@ -757,12 +771,18 @@ class PullRequests:
                 )
                 if not viewer:
                     raise ValueError("Could not verify the signed-in GitHub account for Nightly.")
-                desktop_login = viewer[0]
-            revision, patch = await self._fetch_patch(job, args, env, desktop_login)
+                desktop_viewer = viewer
+            revision, patch = await self._fetch_patch(job, args, env, desktop_viewer)
             model = codex_model(self.config, self.store)
 
             def begin_review():
                 nonlocal started
+                if (
+                    desktop_viewer
+                    and self.signatures_required()
+                    and job.get("_signed_revision") != (revision.base, revision.head)
+                ):
+                    raise ValueError("Signature policy changed. Request a new review.")
                 self._start(job, identity, revision)
                 started = True
 
@@ -774,7 +794,7 @@ class PullRequests:
                 )
                 if not active:
                     raise ValueError("This review request is no longer active.")
-                if check_revision and await self._revision(job, args, env, desktop_login) != revision:
+                if check_revision and await self._revision(job, args, env, desktop_viewer) != revision:
                     raise ValueError("PR changed between review batches. Request a new review.")
 
             # Published reviews never include private workspace preferences or incident context.
@@ -790,7 +810,7 @@ class PullRequests:
                 on_progress=progress,
                 metrics=metrics,
             )
-            if await self._revision(job, args, env, desktop_login) != revision:
+            if await self._revision(job, args, env, desktop_viewer) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
             reviews, status = results, review_status(results)
         except asyncio.CancelledError:

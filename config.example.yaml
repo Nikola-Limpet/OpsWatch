@@ -27,6 +27,7 @@ repair:
   max_batches_per_review: 16  # Two reviewer calls per batch.
   review_timeout_seconds: 1800  # Shared by all review batches.
   retry_review_citation: true  # At most one extra call per PR to correct a misplaced citation.
+  require_signed_commits: false  # Require personal GitHub-verified signatures for Nightly PRs and PR fixes.
 agent:
   backend: hermes
   provider: openai-codex

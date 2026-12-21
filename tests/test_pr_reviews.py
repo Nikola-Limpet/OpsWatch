@@ -1390,13 +1390,65 @@ async def test_nightly_requires_verified_viewer_and_rechecks_after_diff(workspac
     desktop.assert_not_awaited()
 
 
+@pytest.mark.parametrize("when", ["before", "after", "during_preflight", "codex"])
+async def test_strict_nightly_requires_signatures_before_review(
+    workspace, commands, monkeypatch, signature_response, when
+):
+    config, store, jobs = workspace
+    if when != "codex":
+        monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
+    commands.metadata["isCrossRepository"] = False
+    config.repair.require_signed_commits = when != "during_preflight"
+    calls = []
+
+    async def read(argv, **kwargs):
+        calls.append(argv[:3])
+        if argv[:3] == ["gh", "api", "graphql"]:
+            response = signature_response(commands.metadata, 17)
+            if when == "before" or ["gh", "pr", "diff"] in calls:
+                response["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["signature"][
+                    "isValid"
+                ] = False
+            return json.dumps(response)
+        return await commands.run(argv, **kwargs)
+
+    async def tighten(*args, **kwargs):
+        config.repair.require_signed_commits = True
+
+    desktop = AsyncMock()
+    if when == "during_preflight":
+        monkeypatch.setattr("opswatch.nightly_reviews.NightlyReviews.check_ready", tighten)
+    monkeypatch.setattr("opswatch.nightly_reviews.run", desktop)
+    monkeypatch.setattr("opswatch.reviews.run", read)
+    job = await run_review(workspace)
+    if when == "codex":
+        assert job["status"] == "passed" and ["gh", "api", "graphql"] not in calls
+    else:
+        assert job["status"] == "blocked" and "signature" in job["error"].lower()
+        assert (["gh", "pr", "diff"] in calls) is (when != "before")
+        assert store.db.execute("SELECT started FROM pr_reviews").fetchone()[0] is None
+    desktop.assert_not_awaited()
+
+
 @pytest.mark.parametrize("author_changed", [False, True])
-async def test_nightly_large_review_isolates_each_batch(workspace, commands, monkeypatch, author_changed):
+async def test_nightly_large_review_isolates_each_batch(
+    workspace, commands, monkeypatch, author_changed, signature_response
+):
     from opswatch.dashboard import snapshot
 
     monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "project")
     large_pr(commands)
     commands.metadata["isCrossRepository"] = False
+    workspace[0].repair.require_signed_commits = True
+    signatures = []
+
+    async def read(argv, **kwargs):
+        if argv[:3] == ["gh", "api", "graphql"]:
+            signatures.append(argv)
+            return json.dumps(signature_response(commands.metadata, 17))
+        return await commands.run(argv, **kwargs)
+
+    monkeypatch.setattr("opswatch.reviews.run", read)
     prompts, reports = [], {}
     origin = "https://app.t3.codes/threads/11111111-1111-1111-1111-111111111111/"
 
@@ -1439,6 +1491,7 @@ async def test_nightly_large_review_isolates_each_batch(workspace, commands, mon
         assert len(prompts) == 2
         return
     assert result["status"] == "passed", result
+    assert len(signatures) == 5  # Before and after diff, between batches, at completion.
     assert len(prompts) == 6 and all(p.count("run_part_") == 1 for p in prompts)
     assert "nightly_thread_history" not in result
     job = snapshot(workspace[0], include_nightly=True)["pr_reviews"][0]

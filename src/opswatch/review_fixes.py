@@ -12,7 +12,7 @@ from functools import partial
 from types import SimpleNamespace
 
 from .account_reviews import ACCOUNT, AUTO_SINCE
-from .github_pulls import authored_by, github_account
+from .github_pulls import authored_by, github_account, require_signatures
 from .repair_feedback import actionable_findings
 from .repairs import (
     GITHUB_GIT,
@@ -188,6 +188,11 @@ class ReviewFixes(Repairs):
             return FIX_OUTDATED
         return None
 
+    def checkpoint(self, job, **kwargs):
+        if job.get("_signed_input") is False and self.requests.signatures_required():
+            raise ValueError("Signature policy changed. Request a new PR fix.")
+        return super().checkpoint(job, **kwargs)
+
 
 class ReviewFixWorker(RepairWorker):
     UNPUBLISHED = "Nothing was pushed."
@@ -220,7 +225,9 @@ class ReviewFixWorker(RepairWorker):
 
     async def _pull(self, job, repo, command, github_env) -> dict:
         """Confirm the PR is open, in this repository, and still at the reviewed commit."""
-        fields = "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,author,commits"
+        fields = (
+            "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,author,commits"
+        )
         info, effective = await self.jobs.requests.observe_pull(
             repo.github,
             job["number"],
@@ -240,8 +247,8 @@ class ReviewFixWorker(RepairWorker):
             raise ValueError(f"The pull request has newer commits. Review it again. {self.UNPUBLISHED}")
         # Setup and checks run the branch's code on this machine. Only run code the
         # signed-in account wrote: another collaborator's PR is fixed locally by hand.
-        login = (await self._account(command, github_env))[0].casefold()
-        if not authored_by(info, login):
+        viewer = await self._account(command, github_env)
+        if not authored_by(info, viewer[0]):
             raise ValueError(
                 f"Only pull requests whose commits are all by the signed-in account can be fixed here. "
                 f"{self.UNPUBLISHED}"
@@ -250,6 +257,17 @@ class ReviewFixWorker(RepairWorker):
             raise ValueError(f"The pull request now targets another branch. {self.UNPUBLISHED}")
         if not info.get("headRefName") or info["headRefName"] == info.get("baseRefName"):
             raise ValueError(f"Could not verify the pull request branch. {self.UNPUBLISHED}")
+        if self.jobs.requests.signatures_required() or job.get("_signed_input"):
+            await require_signatures(
+                repo.github,
+                job["number"],
+                info,
+                viewer,
+                lambda argv: command(argv, 30, environment=github_env),
+            )
+            job["_signed_input"] = True
+        else:
+            job["_signed_input"] = False
         return info
 
     async def _checkout(self, job, repo, command, tree, github_env, remote):

@@ -234,6 +234,53 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_retry_does_not_replace_a_more_recent_sample(db, monkeypatch):
+    target = db.config.targets[0]
+    newer, _, generation = db.store.query_baseline("db")
+    next(iter(newer.values()))["calls"] += 10
+    db.now += 30
+    save = db.store.save_query_baseline
+
+    def finish_later_sample(*args, **kwargs):
+        monkeypatch.setattr(db.store, "save_query_baseline", save)
+        assert save("db", newer, db.now + 1, db.now - 1, generation=generation)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(db.store, "save_query_baseline", finish_later_sample)
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    assert any(item.key == "query-statistics" and item.healthy for item in items)
+    assert not any(item.kind == "query performance" for item in items)
+    assert db.store.get("pg:db") == newer
+    assert db.store.get("pg_sample:db") == db.now + 1
+
+
+async def test_overlapping_successful_polls_measure_remaining_slow_calls_once(db, monkeypatch):
+    target = db.config.targets[0]
+    previous, _, generation = db.store.query_baseline("db")
+    first = next(iter(previous.values()))
+    first["calls"] += 5
+    first["time"] += 50
+    db.calls += 10
+    db.elapsed += 5050
+    db.now += 30
+    save = db.store.save_query_baseline
+
+    def finish_earlier_poll(*args, **kwargs):
+        monkeypatch.setattr(db.store, "save_query_baseline", save)
+        assert save("db", previous, db.now - 1, db.now - 2, generation=generation)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(db.store, "save_query_baseline", finish_earlier_poll)
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    (sample,) = [item for item in items if item.kind == "query performance"]
+    assert sample.healthy is False
+    assert sample.evidence["interval_calls"] == 5
+    assert sample.evidence["interval_total_ms"] == 5000
+    db.now += 10
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    assert not any(item.kind == "query performance" for item in items)
+
+
 @pytest.mark.parametrize("calls", [2, 5])
 async def test_failure_after_baseline_read_discards_deltas_but_keeps_fresh_counters(db, monkeypatch, calls):
     target = db.config.targets[0]
@@ -320,7 +367,7 @@ async def test_failure_between_baseline_save_and_window_update_is_ignored(db):
     target = db.config.targets[0]
     baseline = db.store.get("pg:db")
     assert db.query()["successes"] == 1
-    db.store.save_query_baseline("db", baseline, db.now + 31, db.now + 30)
+    db.store.save_query_baseline("db", baseline, db.now + 31, db.now + 30, generation=db.now)
     db.store.save_query_baseline("db", {}, db.now + 30, db.now + 30)
     assert db.store.get("pg_sample:db") == db.now + 31
     assert db.store.get("pg:db") == baseline

@@ -238,13 +238,17 @@ class Store:
         low_volume: tuple[Observation, ...] | list[Observation] = (),
         *,
         generation: float = 0,
-    ) -> bool:
-        """Save fresh counters and return whether their calculated deltas are valid."""
+    ) -> bool | None:
+        """True accepts deltas, False discards them, None requests recalculation."""
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             previous_start = self.get(f"pg_started:{target}", 0)
             if started <= previous_start or started <= self.get(f"pg_window:{target}", {}).get("through", 0):
                 return False
+            # A concurrent successful poll advanced the counters. Leave them
+            # intact until the collector computes only the remaining interval.
+            if previous_start and generation != previous_start:
+                return None
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES (?,?)", (f"pg_started:{target}", json.dumps(started))
             )
@@ -253,8 +257,8 @@ class Store:
                 [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
             )
 
-            # Another poll replaced or cleared the baseline during collection.
-            # Keep this newer baseline, but discard every delta from the old one.
+            # An interrupted poll cleared the baseline. Keep the fresh counters
+            # without publishing deltas that span the interruption.
             if generation != previous_start:
                 return False
 

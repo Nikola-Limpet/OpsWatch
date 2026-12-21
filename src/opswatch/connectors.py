@@ -891,13 +891,32 @@ class Collector:
                 {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
             )
         )
+        sampled_at = time.time()
+        # Retry only local arithmetic, never the database query. If another
+        # writer wins again, its baseline remains available to the next poll.
+        for _ in range(2):
+            previous, previous_time, generation = self.store.query_baseline(target.id)
+            if sampled_at < previous_time:
+                # An earlier request can finish sampling later than this one.
+                break
+            current, samples, low_volume = self._query_deltas(
+                target, rows, reset, previous, sampled_at - previous_time
+            )
+            accepted = self.store.save_query_baseline(
+                target.id, current, sampled_at, poll_started, low_volume, generation=generation
+            )
+            if accepted is not None:
+                if accepted:
+                    observations.extend(samples)
+                break
+        return observations, []
+
+    @staticmethod
+    def _query_deltas(target, rows, reset, previous, gap):
         query_samples = []
         low_volume = []
         current = {}
-        previous, previous_time, generation = self.store.query_baseline(target.id)
-        sampled_at = time.time()
-        gap = sampled_at - previous_time
-        if gap < 0 or gap > target.interval_seconds * 2 + 30:
+        if gap > target.interval_seconds * 2 + 30:
             previous = {}
         for row in rows:
             if not row["query"] or row["queryid"] is None:
@@ -949,11 +968,7 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        if self.store.save_query_baseline(
-            target.id, current, sampled_at, poll_started, low_volume, generation=generation
-        ):
-            observations.extend(query_samples)
-        return observations, []
+        return current, query_samples, low_volume
 
     async def server(self, target: Target):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", target.ssh_host):

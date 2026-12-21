@@ -776,6 +776,23 @@ async def test_failed_middle_batch_cannot_publish_or_pass(workspace, commands):
         _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
 
 
+async def test_inconclusive_citation_correction_still_reviews_later_batches(workspace, commands):
+    large_pr(commands)
+    commands.results[1].update(
+        verdict="changes_requested", findings=[finding("Incorrect total.", path="part0.py", line=51)]
+    )
+    commands.results.insert(2, dict(verdict="blocked", summary="Cannot locate this issue.", findings=[]))
+    commands.results[-1].update(
+        verdict="changes_requested", findings=[finding("Input is not validated.", path="part2.py")]
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 7
+    assert commands.prompts[2].startswith("Citation correction.")
+    assert result["review_progress"]["completed"] == 2
+    assert "part2.py:1 — Input is not validated." in str(result["reviews"])
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+
+
 async def test_inconclusive_batch_still_allows_later_findings_but_no_comment(workspace, commands):
     large_pr(commands)
     commands.results[2].update(verdict="blocked", summary="Cannot assess this fragment.")

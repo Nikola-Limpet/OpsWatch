@@ -179,7 +179,9 @@ async def _run_review(role, prompt, batch, config, model, env, runner, *, expect
                     timeout=config.repair.timeout_seconds,
                 )
                 report_data = response.model_validate_json(report.read_bytes())
-            if expected is not None and _issue_identity(report_data) != expected:
+            # A reviewer can explicitly decline to locate the original findings.
+            inconclusive = report_data.verdict == "blocked" and not report_data.findings
+            if expected is not None and not inconclusive and _issue_identity(report_data) != expected:
                 return _blocked(
                     role, "changed the original findings during correction", execution_failed=True
                 )

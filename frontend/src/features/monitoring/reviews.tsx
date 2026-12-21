@@ -31,6 +31,9 @@ const filters = [
   { value: 'all', label: 'All reviews' },
   { value: 'active', label: 'Active' },
   { value: 'attention', label: 'Needs attention' },
+  { value: 'limited', label: 'Limited coverage' },
+  { value: 'locks', label: 'Lockfiles omitted' },
+  { value: 'stopped', label: 'Stopped' },
   { value: 'passed', label: 'Passed' },
   { value: 'history', label: 'Earlier reviews' },
 ];
@@ -213,6 +216,13 @@ function PullRequests({
           return active;
         case 'attention':
           return attention;
+        case 'limited':
+          return job.status === 'partial' ||
+            (job.status === 'changes_requested' && job.coverage_limited);
+        case 'locks':
+          return !!job.review_progress?.lock_files;
+        case 'stopped':
+          return job.status === 'blocked' || job.status === 'interrupted';
         case 'passed':
           return job.status === 'passed';
         case 'history':

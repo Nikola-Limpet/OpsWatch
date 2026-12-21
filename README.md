@@ -320,6 +320,12 @@ for each measured request.
   `superseded` and `over_budget`. Older rows can identify some worker messages.
   A started review that was blocked without an error is inconclusive. The
   comparison never reads the reviewer replies to guess a reason.
+- In **Filter agent reviews**, use **Stopped** for blocked or interrupted requests,
+  **Limited coverage** for finished reviews with omissions or masked lines, or
+  **Lockfiles omitted** to find dependency changes that need a scan. **Files
+  omitted** in the comparison counts each file once per finished review that
+  recorded file totals. A file included in several revisions counts each time.
+  Older omissions without a recorded reason are unclassified.
 - **Calls by requested model** groups measured calls and their reported tokens
   in `reviews.by_model`. Private aliases and older calls with no recorded model
   share the unattributed group. A request stopped before the first call adds

@@ -271,6 +271,10 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
         reviews: {
           ...period.reviews,
           stopped_by_reason: { timeout: 1, superseded: 1 },
+          file_coverage: {
+            reviews: 4, files: 17, omitted_files: 3, lock_files: 2,
+            binary_files: 0, generated_files: 0, filtered_files: 0, unclassified_files: 1,
+          },
           by_model: {
             'gpt-6.1-sol': {
               calls: 3, jobs: 1, usage_calls: 3, input_tokens: 450, output_tokens: 30,
@@ -317,6 +321,8 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
   const table = within(await screen.findByRole('table'));
   expect(table.getByText('Timed out · 1')).toBeVisible();
   expect(table.getByText('Revision changed · 1')).toBeVisible();
+  expect(table.getByText('3 of 17 files · 4 measured reviews')).toBeVisible();
+  expect(table.getByText('2 lockfiles · 1 unclassified')).toBeVisible();
   expect(table.getByText('gpt-6.1-sol')).toBeVisible();
   expect(table.getByText('480 reported tokens')).toBeVisible();
   expect(table.getByText('Unattributed')).toBeVisible();

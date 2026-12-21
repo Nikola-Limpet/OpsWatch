@@ -202,19 +202,47 @@ def _optional_numbers(values):
     return numbers
 
 
-def parse_metrics(raw):
+def _local_record(raw):
     if not isinstance(raw, str) or len(raw) > 2048:
         return None
     try:
         values = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return None
+    return values if isinstance(values, dict) else None
+
+
+def parse_metrics(raw):
+    values = _local_record(raw)
     if not _counts(values, _FIELDS):
         return None
     if not values["citation_successes"] <= values["citation_retries"] <= 1 or values["over_budget"] > 1:
         return None
     numbers = {key: values[key] for key in _FIELDS}
     return numbers | _optional_numbers(values) | _labels(values)
+
+
+def count_coverage(totals, raw):
+    """Count files once per finished review. Legacy reports may only indicate a limitation."""
+    progress = _local_record(raw)
+    if not progress or not _counts(progress, progress.keys()):
+        return False
+    limited = bool(progress.get("masked_lines") or progress.get("omitted_files"))
+    files = progress.get("files", 0)
+    omitted = progress.get("omitted_files")
+    if not files or omitted is None or omitted > files:
+        return limited
+    totals["reviews"] += 1
+    totals["files"] += files
+    totals["omitted_files"] += omitted
+    kinds = ("generated_files", "binary_files", "lock_files", "filtered_files")
+    breakdown = {kind: progress.get(kind, 0) for kind in kinds}
+    if sum(breakdown.values()) > omitted:
+        # Inconsistent subtotals cannot explain any exclusions reliably.
+        breakdown = dict.fromkeys(kinds, 0)
+    totals.update(breakdown)
+    totals["unclassified_files"] += omitted - sum(breakdown.values())
+    return limited
 
 
 def attach_metrics(db, jobs):

@@ -116,6 +116,60 @@ def test_outcomes_count_each_stop_once_without_returning_diagnostics(config, tmp
         assert value not in json.dumps(report)
 
 
+def test_file_coverage_counts_consistent_progress_on_finished_reviews(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    details = json.dumps(
+        dict(
+            files=10,
+            omitted_files=6,
+            masked_lines=2,
+            binary_files=2,
+            generated_files=1,
+            lock_files=1,
+            filtered_files=2,
+        )
+    )
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT, created REAL, review_progress TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,review_progress) VALUES (?,?,?)",
+            [
+                ("changes_requested", NOW, details),
+                ("partial", NOW, json.dumps(dict(files=4, omitted_files=2))),
+                ("passed", NOW, json.dumps(dict(files=6, omitted_files=0, masked_lines=1))),
+                ("partial", NOW, json.dumps(dict(files=2, omitted_files=1, binary_files=3))),
+                ("passed", NOW, json.dumps(dict(files=1, omitted_files=0))),
+                ("passed", NOW, json.dumps(dict(files=True, omitted_files=0))),
+                ("partial", NOW, json.dumps(dict(files=2, omitted_files=4))),
+                ("partial", NOW, '{"files":7,"files":7,"omitted_files":2}'),
+                ("partial", NOW, json.dumps(dict(files=16, omitted_files=0, extra="private-marker"))),
+                ("reviewing", NOW, details),
+                ("blocked", NOW, details),
+                ("interrupted", NOW, details),
+                ("passed", NOW - 8 * DAY, json.dumps(dict(files=2, omitted_files=0))),
+            ],
+        )
+    report = outcomes(config)
+    reviews = report["current"]["reviews"]
+    assert reviews["finished"] == 9
+    assert reviews["limited"] == 7
+    assert reviews["file_coverage"] == {
+        "reviews": 5,
+        "files": 23,
+        "omitted_files": 9,
+        "generated_files": 1,
+        "lock_files": 1,
+        "binary_files": 2,
+        "filtered_files": 2,
+        "unclassified_files": 3,
+    }
+    assert report["previous"]["reviews"]["file_coverage"]["files"] == 2
+    assert "9 of 23 omitted across 5 measured reviews" in outcomes_text(report)
+    assert "private-marker" not in json.dumps(report)
+
+
 def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(config, tmp_path, monkeypatch):
     monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
     with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
@@ -182,6 +236,7 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "limited": 2,
         "stopped": 2,
         "stopped_by_reason": {"over_budget": 1, "interrupted": 1},
+        "file_coverage": None,
         "by_model": {
             "unattributed": {
                 "jobs": 2,

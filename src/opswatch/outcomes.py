@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 
-from .review_metrics import STOP_ERRORS, STOP_REASONS, duration_ms, parse_metrics
+from .review_metrics import STOP_ERRORS, STOP_REASONS, count_coverage, duration_ms, parse_metrics
 
 _FINISHED = {"passed", "partial", "changes_requested"}
 _LIMIT = 10000
@@ -66,16 +66,10 @@ def _review_rows(db, start, end):
     receipt = "NULL,NULL,NULL"
     if {"updated", "started", "comment_attempts"} <= columns:
         receipt = "started,updated,comment_attempts"
-    limited = "NULL"
-    if "review_progress" in columns:
-        limited = (
-            "CASE WHEN json_valid(review_progress) THEN "
-            "json_extract(review_progress,'$.omitted_files')>0 OR "
-            "json_extract(review_progress,'$.masked_lines')>0 END"
-        )
+    progress = "substr(review_progress,1,2049)" if "review_progress" in columns else "NULL"
     reason, params = _legacy_stop(columns)
     return db.execute(
-        f"SELECT status,{metrics},{delivery},{limited},created,{receipt},{reason} FROM pr_reviews "
+        f"SELECT status,{metrics},{delivery},{progress},created,{receipt},{reason} FROM pr_reviews "
         "WHERE created>? AND created<=? ORDER BY id DESC LIMIT ?",
         (*params, start, end, _LIMIT + 1),
     )
@@ -131,9 +125,17 @@ def _sample_metrics(samples, status, values):
         samples["to_findings"].append(values["to_findings_ms"])
 
 
+def _sample_delivery(samples, status, delivery, timing, now):
+    if status in _FINISHED and delivery == "posted":
+        receipt = _receipt_ms(*timing, now)
+        if receipt is not None:
+            samples["to_receipt"].append(receipt)
+
+
 def _reviews(db, start, end):
     counts = Counter()
     stopped = Counter()
+    coverage = Counter()
     models = defaultdict(Counter)
     samples = defaultdict(list)
     now = time.time()
@@ -142,16 +144,15 @@ def _reviews(db, start, end):
         if counts["total"] >= _LIMIT:
             truncated = True
             break
-        status, raw, delivery, limited, created, started, updated, attempts, legacy = row
+        status, raw, delivery, progress, created, started, updated, attempts, legacy = row
         counts["total"] += 1
         counts["finished"] += status in _FINISHED
         counts["with_findings"] += status == "changes_requested"
-        counts["limited"] += status in _FINISHED and (status == "partial" or bool(limited))
+        if status in _FINISHED:
+            limited = count_coverage(coverage, progress)
+            counts["limited"] += limited or status == "partial"
         counts["failed_delivery"] += delivery == "failed"
-        if status in _FINISHED and delivery == "posted":
-            receipt = _receipt_ms(created, started, updated, attempts, now)
-            if receipt is not None:
-                samples["to_receipt"].append(receipt)
+        _sample_delivery(samples, status, delivery, (created, started, updated, attempts), now)
         if status in ("queued", "reviewing"):
             continue
         values = parse_metrics(raw)
@@ -195,6 +196,7 @@ def _reviews(db, start, end):
         "stopped": stopped.total(),
         "stopped_by_reason": dict(stopped),
         "by_model": {key: dict(models[key]) for key in sorted(models)},
+        "file_coverage": dict(coverage) or None,
         "timed": len(samples["elapsed"]),
         "timed_queue": len(samples["queue"]),
         "median_queue_wait_ms": queue_mid,
@@ -318,7 +320,25 @@ def _usage_text(reviews):
     )
 
 
+def _file_text(coverage):
+    count = coverage["reviews"]
+    labels = {
+        "generated_files": "generated",
+        "lock_files": "lockfile" if coverage["lock_files"] == 1 else "lockfiles",
+        "binary_files": "binary",
+        "filtered_files": "filtered",
+        "unclassified_files": "unclassified",
+    }
+    detail = "".join(f" · {coverage[k]} {label}" for k, label in labels.items() if coverage[k])
+    return (
+        f"  Files     {coverage['omitted_files']} of {coverage['files']} omitted"
+        f" across {count} measured {'review' if count == 1 else 'reviews'}{detail}"
+    )
+
+
 def _breakdown_text(reviews):
+    if coverage := reviews["file_coverage"]:
+        yield _file_text(coverage)
     reasons = reviews["stopped_by_reason"]
     if reasons:
         detail = " · ".join(f"{STOP_REASONS[key]} {count}" for key, count in reasons.items())

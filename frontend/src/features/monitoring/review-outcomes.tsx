@@ -15,11 +15,21 @@ import { request } from '../../api';
 import type { PullRequestReview } from '../../types';
 
 interface ModelUsage {
-  jobs: number;
   calls: number;
   usage_calls: number;
   input_tokens: number;
   output_tokens: number;
+}
+
+interface FileCoverage {
+  reviews: number;
+  files: number;
+  omitted_files: number;
+  generated_files: number;
+  lock_files: number;
+  binary_files: number;
+  filtered_files: number;
+  unclassified_files: number;
 }
 
 const stopLabels = new Map([
@@ -47,6 +57,7 @@ interface Period {
     finished: number;
     with_findings: number;
     limited: number;
+    file_coverage?: FileCoverage | null;
     stopped: number;
     stopped_by_reason?: Record<string, number>;
     by_model?: Record<string, ModelUsage>;
@@ -155,13 +166,38 @@ export function ReviewTiming({
   );
 }
 
+function quantity(n: number, noun: string) {
+  return `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`;
+}
+
+function fileSummary(coverage?: FileCoverage | null) {
+  if (!coverage) return 'Unmeasured';
+  const reasons = [
+    coverage.generated_files && `${coverage.generated_files} generated`,
+    coverage.lock_files && quantity(coverage.lock_files, 'lockfile'),
+    coverage.binary_files && `${coverage.binary_files} binary`,
+    coverage.filtered_files && `${coverage.filtered_files} filtered`,
+    coverage.unclassified_files && `${coverage.unclassified_files} unclassified`,
+  ].filter(Boolean);
+  return (
+    <>
+      <span className="block">
+        {coverage.omitted_files.toLocaleString()} of {quantity(coverage.files, 'file')}
+        {' · '}{quantity(coverage.reviews, 'measured review')}
+      </span>
+      {reasons.join(' · ')}
+    </>
+  );
+}
+
 function stopSummary(reviews: Period['reviews']) {
   if (!reviews.stopped) return 'None';
   const reasons = Object.entries(reviews.stopped_by_reason ?? {});
   if (!reasons.length) return 'Unmeasured';
+  reasons.sort((a, b) => b[1] - a[1]);
   return (
     <ul className="space-y-1">
-      {reasons.sort((a, b) => b[1] - a[1]).map(([reason, count]) => (
+      {reasons.map(([reason, count]) => (
         <li key={reason}>{stopName(reason)} · {count}</li>
       ))}
     </ul>
@@ -178,10 +214,10 @@ function modelSummary(reviews: Period['reviews']) {
           <span className="block font-medium">
             {model === 'unattributed' ? 'Unattributed' : model}
           </span>
-          {usage.calls} calls · {usage.usage_calls} reporting
+          {quantity(usage.calls, 'call')} · {usage.usage_calls} reporting
           {usage.usage_calls > 0 && (
             <span className="block">
-              {(usage.input_tokens + usage.output_tokens).toLocaleString()} reported tokens
+              {quantity(usage.input_tokens + usage.output_tokens, 'reported token')}
             </span>
           )}
         </li>
@@ -203,6 +239,7 @@ function measurements({
     'Reviews finished': `${r.finished} of ${r.total}`,
     'With findings': r.with_findings,
     'Limited coverage': r.limited,
+    'Files omitted': fileSummary(r.file_coverage),
     'Stopped reviews': r.stopped,
     'Why reviews stopped': stopSummary(r),
     'Failed deliveries': r.failed_delivery,
@@ -318,6 +355,7 @@ function Comparison({
       </Table>
       <p className="mt-3 text-xs text-muted-foreground">
         Jobs and ratings use the request date. Scans use their last update.
+        Omitted files are counted once per finished review with file counts.
         GitHub receipt time includes queueing and delivery retries. Token totals
         cover reporting calls. Per-review figures include only finished reviews
         with a receipt for every call. Precision is the share of rated findings

@@ -1042,6 +1042,32 @@ describe('Local code reviews', () => {
     expect(screen.getByText('Previous review timed out.')).toBeVisible();
   });
 
+  it('separates stopped reviews, completed partial reviews and omitted lockfiles', async () => {
+    const data = snapshotFixture();
+    const entries = ['passed', 'changes_requested', 'partial', 'blocked', 'interrupted', 'reviewing'] as const;
+    data.pr_reviews = entries.map((status, index) => ({
+      ...request,
+      id: `PR-000${index + 1}`,
+      number: index + 1,
+      pr_url: `https://github.com/owner/cart/pull/${index + 1}`,
+      status,
+      review_progress: index === 1 || index === 3
+        ? { batches: 1, completed: 1, files: 4, omitted_files: 1, masked_lines: 0, lock_files: 1 }
+        : null,
+    }));
+    mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    const ids = () => screen.getAllByText(/^PR-000\d$/).map(node => node.textContent).sort();
+    await choose(filter, 'Limited coverage');
+    expect(ids()).toEqual(['PR-0002', 'PR-0003']);
+    await choose(filter, 'Lockfiles omitted');
+    expect(ids()).toEqual(['PR-0002', 'PR-0004']);
+    await choose(filter, 'Stopped');
+    expect(ids()).toEqual(['PR-0004', 'PR-0005']);
+    await choose(filter, 'All reviews');
+    expect(ids()).toHaveLength(entries.length);
+  });
+
   it.each([
     ['partial', true],
     ['partial', undefined],

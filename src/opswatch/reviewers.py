@@ -12,7 +12,7 @@ from typing import ClassVar
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .codex_runtime import check_codex_access, codex_environment
-from .nightly_reviews import NightlyReviews
+from .nightly_reviews import NightlyReviews, ReviewRejected
 from .redact import sanitize
 from .review_report import (
     BatchReport,
@@ -185,6 +185,16 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
             # Only controller-validated labels may accompany a retry. Never echo an invented path.
             record["_citation"] = sorted((f.severity, f.category) for f in report_data.findings)
         return record
+    except ReviewRejected:
+        return {
+            "verdict": "blocked",
+            "summary": (
+                f"The provider rejected the {role} review. No report was accepted or retried. "
+                "Open the Nightly thread for details."
+            ),
+            "findings": [],
+            "execution_failed": True,
+        }
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
         if isinstance(exc, TimeoutError):

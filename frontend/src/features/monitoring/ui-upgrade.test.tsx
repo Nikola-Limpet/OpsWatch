@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -307,6 +307,12 @@ describe('project monitoring safety', () => {
         failOnce = false;
         return Response.json({ error: 'Unavailable' }, { status: 409 });
       }
+      if (
+        path.startsWith('/api/services/') &&
+        !data.projects.some((project) =>
+          project.services.some((service) => path === '/api/services/' + service.id + '/monitoring'),
+        )
+      ) return Response.json({ error: 'Missing' }, { status: 404 });
       for (const project of data.projects) {
         for (const service of project.services) {
           if (
@@ -388,19 +394,26 @@ describe('project monitoring safety', () => {
   it('keeps a missing service pending until the server confirms Undo', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();
-    const calls = stubSaving(data, true);
+    const calls = stubSaving(data);
     mount(<ProjectsPage />, data);
     await user.click(screen.getByRole('button', { name: /Pause all 3 services in Store/ }));
     const undo = () => screen.findByRole('button', { name: /Undo monitoring change for Store/ });
     const button = await undo();
-    const missing = data.projects[0].services.splice(1, 1)[0];
+    const missing = data.projects[0].services.splice(0, 1)[0];
     await user.click(button);
     await screen.findByText(/Could not undo every change/);
     expect(screen.queryByText(/Resumed monitoring again/)).toBeNull();
+    await user.click(await undo());
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls.slice(1).map((call) => call.path)).toEqual([
+      '/api/services/api/monitoring',
+      '/api/services/web/monitoring',
+      '/api/services/api/monitoring',
+    ]);
     data.projects[0].services.push(missing);
     await user.click(await undo());
     await screen.findByText(/Resumed monitoring again/);
-    expect(calls.filter(call => call.path === '/api/services/web/monitoring')).toHaveLength(2);
+    expect(calls.filter(call => call.path === '/api/services/web/monitoring')).toHaveLength(1);
   });
 
   it('does not replay acknowledged writes on an Undo retry', async () => {

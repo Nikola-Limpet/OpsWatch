@@ -1128,13 +1128,16 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
         completed_security([result])
 
 
-async def test_citation_retry_never_resends_sensitive_report_text(workspace, commands):
-    secret = "ghp_" + "synthetic_hidden_value_for_test"
-    commands.results[1].update(verdict="changes_requested", findings=[finding(secret, line=51)])
+@pytest.mark.parametrize("field", ["problem", "fix", "verify"])
+async def test_citation_retry_never_resends_sensitive_report_text(workspace, commands, field):
+    synthetic = "ghp_" + "x" * 36
+    issue = finding("Incorrect price", line=51)
+    issue[field] = f"Private reviewer text containing {synthetic}."
+    commands.results[1].update(verdict="changes_requested", findings=[issue])
     result = await run_automatic_review(workspace, commands)
     assert len(commands.prompts) == 2
     assert result["status"] == "blocked" and result["comment_status"] == "skipped"
-    assert secret not in str(result) + str(commands.prompts)
+    assert synthetic not in str(result) + str(commands.prompts)
 
 
 def test_security_evidence_from_the_same_batch_survives_the_cap_and_reaches_github():

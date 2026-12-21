@@ -200,33 +200,36 @@ export function ProjectsPage() {
   const restore = useMutation({
     mutationFn: async (change: BulkUndo) => {
       const { services, enabled } = change;
-      const remaining = new Set(services);
+      const failed: string[] = [];
       for (const id of services) {
-        // Cached state can predate the bulk change. Only a successful write
-        // confirms restoration. Keep unresolved IDs for the next attempt.
-        await action(
-          '/api/services/' + encodeURIComponent(id) + '/monitoring',
-          { enabled },
-        );
-        remaining.delete(id);
-        setUndo(
-          remaining.size ? { ...change, services: [...remaining] } : null,
-        );
+        // A missing service must not prevent restoring the rest of the project.
+        try {
+          await action(
+            '/api/services/' + encodeURIComponent(id) + '/monitoring',
+            { enabled },
+          );
+        } catch {
+          failed.push(id);
+        }
       }
+      return failed;
     },
-    onSuccess: (_result, { services, enabled, name }) => {
+    onSuccess: (failed, change) => {
+      if (failed.length) {
+        setUndo({ ...change, services: failed });
+        setFeedbackError(true);
+        setFeedback(
+          'Could not undo every change. Check the saved monitoring state, then try Undo again.',
+        );
+        return;
+      }
+      const { services, enabled, name } = change;
       setUndo(null);
       setFeedbackError(false);
       setFeedback(
         `${enabled ? 'Resumed' : 'Paused'} monitoring again for ${services.length} ${services.length === 1 ? 'service' : 'services'} in ${name}.`,
       );
       feedbackRef.current?.focus();
-    },
-    onError: () => {
-      setFeedbackError(true);
-      setFeedback(
-        'Could not undo every change. Check the saved monitoring state, then try Undo again.',
-      );
     },
     onSettled: () => client.invalidateQueries({ queryKey: ['snapshot'] }),
   });

@@ -215,6 +215,7 @@ class ReviewFixWorker(RepairWorker):
 
     async def _pull(self, job, repo, command, github_env) -> dict:
         """Confirm the PR is open, in this repository, and still at the reviewed commit."""
+        observed_ns = time.time_ns()
         fields = "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,author,commits"
         info = json.loads(
             await command(
@@ -225,7 +226,7 @@ class ReviewFixWorker(RepairWorker):
         expected = f"https://github.com/{repo.github}/pull/{job['number']}"
         if not isinstance(info, dict) or str(info.get("url")).casefold() != expected.casefold():
             raise ValueError(f"Could not verify the pull request. {self.UNPUBLISHED}")
-        self.jobs.requests.record_state(repo.github, job["number"], info.get("state"))
+        self.jobs.requests.record_state(repo.github, job["number"], info.get("state"), observed_ns)
         if info.get("state") != "OPEN":
             raise ValueError(f"The pull request is no longer open. {self.UNPUBLISHED}")
         if info.get("isCrossRepository") is not False:

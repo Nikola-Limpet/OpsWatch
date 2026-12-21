@@ -357,6 +357,23 @@ function ReviewDetails({ job }: { readonly job: PullRequestReview }) {
   );
 }
 
+function reviewBadge(
+  job: PullRequestReview,
+  delivery: PullRequestReview['comment_status'],
+  settled: PullRequestReview['pr_state'],
+) {
+  if (delivery)
+    return (
+      <Badge
+        status={delivery === 'failed' ? 'warning' : 'unknown'}
+        label={commentLabels[delivery]}
+      />
+    );
+  if (settled === 'merged') return <Badge status="healthy" label="PR merged" />;
+  if (settled === 'closed') return <Badge status="unknown" label="PR closed" />;
+  return <Badge status={reviewTone(job)} label={labels[job.status]} />;
+}
+
 export function PullRequestReviewRow({
   job,
   current,
@@ -386,18 +403,12 @@ export function PullRequestReviewRow({
       <ReviewFixStatus job={job} />
     </>
   );
-  const deliveryTone = delivery === 'failed' ? 'warning' : 'unknown';
+  const pose = settled === 'merged' ? 'complete' : settled;
   return (
     <article className="agent-row">
       <div className="agent-row-heading">
         <div className="agent-identity">
-          <Mascot
-            pose={workPose(
-              delivery ||
-                (settled === 'merged' ? 'complete' : settled || job.status),
-            )}
-            size={44}
-          />
+          <Mascot pose={workPose(delivery || pose || job.status)} size={44} />
           <div>
             <span className="agent-service">
               {current ? 'Local PR review' : 'Earlier PR review'}
@@ -407,16 +418,7 @@ export function PullRequestReviewRow({
             </h3>
           </div>
         </div>
-        {delivery ? (
-          <Badge status={deliveryTone} label={commentLabels[delivery]} />
-        ) : settled ? (
-          <Badge
-            status={settled === 'merged' ? 'healthy' : 'unknown'}
-            label={settled === 'merged' ? 'PR merged' : 'PR closed'}
-          />
-        ) : (
-          <Badge status={reviewTone(job)} label={labels[job.status]} />
-        )}
+        {reviewBadge(job, delivery, settled)}
       </div>
       <ReviewMetadata job={job} deliveryOnly={deliveryOnly} />
       {settled && !delivery ? (

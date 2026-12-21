@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 
@@ -165,6 +166,7 @@ class PullRequests:
                 "base_sha": "TEXT",
                 "started": "REAL",
                 "pr_state": "TEXT",
+                "pr_observed_ns": "INTEGER",
                 "review_progress": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
@@ -182,51 +184,68 @@ class PullRequests:
                 "CREATE INDEX IF NOT EXISTS pr_reviews_pull ON pr_reviews(github COLLATE NOCASE,number)"
             )
 
-    def record_state(self, github, number, state):
-        """Keep the GitHub lifecycle separate from every revision's original verdict."""
+    def record_state(self, github, number, state, observed_ns, *, since=None):
+        """Order observations by request start, including unchanged state and older revisions."""
         if state not in ("OPEN", "MERGED", "CLOSED"):
             return
         value = None if state == "OPEN" else state.lower()
         with self.db as db:
-            db.execute(
-                "UPDATE pr_reviews SET pr_state=? WHERE github=? COLLATE NOCASE AND number=? "
-                "AND pr_state IS NOT ? AND pr_state IS NOT 'merged'",
-                (value, github, number, value),
-            )
+            db.execute(BEGIN_IMMEDIATE)
+            if since is not None and read_state(db, AUTO_SINCE) != since:
+                return
+            newer = db.execute(
+                "SELECT 1 FROM pr_reviews WHERE github=? COLLATE NOCASE AND number=? "
+                "AND (pr_observed_ns >= ? OR pr_state='merged') LIMIT 1",
+                (github, number, observed_ns),
+            ).fetchone()
+            if not newer:
+                db.execute(
+                    "UPDATE pr_reviews SET pr_state=?,pr_observed_ns=? "
+                    "WHERE github=? COLLATE NOCASE AND number=?",
+                    (value, observed_ns, github, number),
+                )
 
-    async def refresh_states(self, open_keys, since):
+    async def _refresh_one(self, item, key, open_keys, since, observed_ns, env):
+        github, number = key
+        repo, _ = self.destination(item["repository"])
+        if repo.github.casefold() != github:
+            raise ValueError("Repository mapping changed")
+        if key in open_keys:
+            self.record_state(github, number, "OPEN", observed_ns, since=since)
+            return
+        if item["pr_state"] == "closed" and self.store.get(ACCOUNT):
+            return
+        raw = await run(
+            ["gh", "pr", "view", str(number), "--repo", repo.github, "--json", "url,state"],
+            env=env,
+            timeout=10,
+        )
+        info = json.loads(raw)
+        if not isinstance(info, dict) or str(info.get("url")).casefold() != item["pr_url"].casefold():
+            raise ValueError("Unexpected PR identity")
+        if info.get("state") not in ("OPEN", "MERGED", "CLOSED"):
+            raise ValueError("Unexpected PR state")
+        self.record_state(github, number, info["state"], observed_ns, since=since)
+
+    async def refresh_states(self, open_keys, since, observed_ns):
         """Absence from discovery alone cannot distinguish a merge from a draft or access loss."""
         env = _github_environment(repair_environment())
         seen = set()
+        failures = 0
         for item in review_snapshot(self.config, self.db)["pr_reviews"]:
             if self.store.get(AUTO_SINCE) != since:
-                return
+                break
             github = "/".join(item["pr_url"].split("/")[3:5])
-            number = item["number"]
-            key = (github.casefold(), number)
+            key = (github.casefold(), item["number"])
             if key in seen or item["pr_state"] == "merged":
                 continue
             seen.add(key)
             try:
-                repo, _ = self.destination(item["repository"])
-                if repo.github.casefold() != key[0]:
-                    continue
-                if key in open_keys:
-                    self.record_state(github, number, "OPEN")
-                    continue
-                # Account inventory includes all open PRs, even old drafts.
-                if item["pr_state"] == "closed" and self.store.get(ACCOUNT):
-                    continue
-                raw = await run(
-                    ["gh", "pr", "view", str(number), "--repo", github, "--json", "url,state"],
-                    env=env,
-                    timeout=10,
-                )
-                info = json.loads(raw)
-                if isinstance(info, dict) and str(info.get("url")).casefold() == item["pr_url"].casefold():
-                    self.record_state(github, number, info.get("state"))
+                await self._refresh_one(item, key, open_keys, since, observed_ns, env)
             except (ValueError, OSError, RuntimeError):
-                continue
+                failures += 1
+        if failures:
+            logging.getLogger(__name__).warning("Could not refresh PR state for %d pull requests", failures)
 
     def _settings(self):
         current = self.config
@@ -420,10 +439,13 @@ class PullRequests:
     async def _revision(self, job, args, env):
         self._check_request(job)
         fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
+        observed_ns = time.time_ns()
         info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
         if isinstance(info, dict) and str(info.get("url")).casefold() == expected.casefold():
-            self.record_state(job["github"], job["number"], info.get("state"))
+            self.record_state(
+                job["github"], job["number"], info.get("state"), observed_ns, since=job.get("auto_since")
+            )
         if (
             not isinstance(info, dict)
             or info.get("state") != "OPEN"

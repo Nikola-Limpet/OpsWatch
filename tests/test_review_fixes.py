@@ -265,7 +265,8 @@ async def test_unverified_pull_requests_never_reach_the_agent(flow, change, mess
     assert not flow.prompts and not flow.pushed()
     if change.get("state") == "MERGED":
         review = snapshot(flow.config)["pr_reviews"][0]
-        assert review["pr_state"] == "merged" and not review["fix"]["available"]
+        assert review["pr_state"] == "merged"
+        assert not review["fix"]["available"]
         with pytest.raises(ValueError, match="out of date"):
             flow.jobs.enqueue(flow.review_id, "user")
         return
@@ -456,19 +457,58 @@ async def test_refresh_states_verifies_github_and_keeps_review_history(flow, mon
 
     monkeypatch.setattr("opswatch.reviews.run", view)
     flow.pull.update(state="MERGED", url="https://github.com/other/web/pull/10")
-    await requests.refresh_states(set(), 123)
+    await requests.refresh_states(set(), 123, time.time_ns())
     assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] is None
     flow.pull.update(state="CLOSED", url="https://github.com/owner/web/pull/10")
-    await requests.refresh_states(set(), 123)
+    await requests.refresh_states(set(), 123, time.time_ns())
     reviews = snapshot(flow.config)["pr_reviews"]
     assert len(reviews) == 2
     assert snapshot(flow.config)["review_failed_deliveries"] == 0
     assert all(r["pr_state"] == "closed" and not r["fix"]["available"] for r in reviews)
     assert all(r["status"] == "changes_requested" and r["reviews"] for r in reviews)
-    await requests.refresh_states({("owner/web", 10)}, 123)
+    await requests.refresh_states({("owner/web", 10)}, 123, time.time_ns())
     assert snapshot(flow.config)["pr_reviews"][0]["fix"]["available"]
     flow.pull["state"] = "MERGED"
-    await requests.refresh_states(set(), 123)
-    await requests.refresh_states(set(), 123)
+    await requests.refresh_states(set(), 123, time.time_ns())
+    await requests.refresh_states(set(), 123, time.time_ns())
     assert all(r["pr_state"] == "merged" for r in snapshot(flow.config)["pr_reviews"])
     assert len(calls) == 3
+
+
+async def test_old_inventory_cannot_reopen_a_newly_closed_pr(flow):
+    requests = flow.jobs.requests
+    flow.store.set(AUTO_SINCE, 123)
+    requests.record_state("owner/web", 10, "CLOSED", 20)
+    await requests.refresh_states({("owner/web", 10)}, 123, 10)
+    review = snapshot(flow.config)["pr_reviews"][0]
+    assert review["pr_state"] == "closed"
+    assert not review["fix"]["available"]
+
+
+async def test_restarted_scan_discards_inflight_lookup(flow, monkeypatch):
+    flow.store.set(AUTO_SINCE, 123)
+
+    async def view(*args, **kwargs):
+        flow.store.set(AUTO_SINCE, 456)
+        return json.dumps({**flow.pull, "state": "CLOSED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await flow.jobs.requests.refresh_states(set(), 123, 10)
+    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] is None
+
+
+async def test_failed_lookup_is_counted_without_exposing_output(flow, monkeypatch, caplog):
+    flow.store.set(AUTO_SINCE, 123)
+    flow.save_review("web", 11)
+
+    async def view(args, **kwargs):
+        if args[3] == "11":
+            raise RuntimeError("private response")
+        return json.dumps({**flow.pull, "state": "MERGED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await flow.jobs.requests.refresh_states(set(), 123, 10)
+    states = {r["number"]: r["pr_state"] for r in snapshot(flow.config)["pr_reviews"]}
+    assert states == {11: None, 10: "merged"}
+    assert "Could not refresh PR state for 1" in caplog.text
+    assert "private response" not in caplog.text

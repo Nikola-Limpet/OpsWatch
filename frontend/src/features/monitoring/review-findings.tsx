@@ -25,16 +25,14 @@ function parseFinding(text: string) {
   const message = body.slice(location?.[0].length ?? 0);
   const start = tags ? message.indexOf(' Fix: ') : -1;
   const end = message.lastIndexOf(' Verify: ');
+  const fixEnd = end > start ? end : undefined;
   return {
     text,
     severity: tags?.[1] ?? legacy?.[1],
     category: tags?.[2],
     location: location?.[1],
     problem: start < 0 ? message : message.slice(0, start),
-    fix:
-      start < 0
-        ? null
-        : message.slice(start + 6, end > start ? end : undefined),
+    fix: start < 0 ? null : message.slice(start + 6, fixEnd),
     verify: start >= 0 && end > start ? message.slice(end + 9) : null,
   };
 }
@@ -173,7 +171,7 @@ function Findings({
                   ))}
                 </ul>
               ) : (
-                <p role="status">No matching findings.</p>
+                <output>No matching findings.</output>
               ))}
           </div>
         );

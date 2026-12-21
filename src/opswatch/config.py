@@ -11,6 +11,7 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .codex_models import DEFAULT_CODEX_MODEL
 from .redact import register_private_names
 
 
@@ -50,7 +51,7 @@ class Telegram(Model):
 class Agent(Model):
     backend: Literal["hermes", "codex"] = "hermes"
     provider: str = "openai-codex"
-    model: str = "gpt-6.1-sol"
+    model: str = DEFAULT_CODEX_MODEL
     reasoning: str = "medium"
     timeout_seconds: int = Field(180, ge=10, le=900)
     auto_diagnose: bool = False

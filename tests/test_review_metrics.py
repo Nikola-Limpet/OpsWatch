@@ -4,13 +4,26 @@ from types import SimpleNamespace
 import pytest
 
 from opswatch import review_metrics
+from opswatch.codex_models import PUBLIC_CODEX_MODELS
+from opswatch.codex_runtime import codex_model
+from opswatch.config import Config
 from opswatch.review_metrics import ReviewMetrics, parse_metrics
 
 USAGE = {"input_tokens": 15, "cached_input_tokens": 5, "output_tokens": 7}
 RECEIPT = json.dumps({"type": "turn.completed", "usage": USAGE})
 
 
-@pytest.mark.parametrize("invalid", ["private-account", "gpt-6.1-sol\n", 42, [], {"id": "sensitive"}])
+def test_default_review_model_is_public_and_round_trips_through_local_metrics():
+    model = codex_model(Config())
+    assert model in PUBLIC_CODEX_MODELS
+    data = ReviewMetrics(calls=1, model=model)
+    saved = data.record("passed", 0, review_metrics.time.monotonic(), 1)
+    assert parse_metrics(saved)["model"] == model
+
+
+@pytest.mark.parametrize(
+    "invalid", ["private-account", "gpt-6.1-sol-private", "gpt-6.1-sol\n", 42, [], {"id": "sensitive"}]
+)
 def test_model_and_stop_reason_allowlists_apply_on_write_and_read(invalid):
     data = ReviewMetrics(calls=1, model=invalid, stop_reason=invalid)
     saved = data.record("blocked", 0, review_metrics.time.monotonic(), 1)

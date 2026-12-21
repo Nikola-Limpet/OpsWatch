@@ -4,25 +4,12 @@ import json
 import time
 from dataclasses import asdict, dataclass
 
+from .codex_models import PUBLIC_CODEX_MODELS
+
 _FIELDS = ("elapsed_ms", "batches", "calls", "citation_retries", "citation_successes", "over_budget")
 _USAGE = ("input_tokens", "cached_input_tokens", "output_tokens")
 _MAX_MS = 365 * 86400000
 _MAX_COUNT = 2**31 - 1
-# Workers can use private model aliases. Only known public names may be
-# persisted or returned, even when reading previously saved measurements.
-_MODELS = frozenset(
-    {
-        "gpt-6.3-astra",
-        "gpt-6.2-astra",
-        "gpt-6.2-sol",
-        "gpt-6.1-sol",
-        "gpt-6.1-terra",
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-5.6-luna",
-    }
-)
 
 STOP_REASONS = {
     "superseded": "Revision changed",
@@ -69,7 +56,7 @@ def _allowed(value, choices):
 
 def _labels(values):
     labels = {}
-    if values["calls"] and _allowed(values.get("model"), _MODELS):
+    if values["calls"] and _allowed(values.get("model"), PUBLIC_CODEX_MODELS):
         labels["model"] = values["model"]
     if _allowed(values.get("stop_reason"), STOP_REASONS):
         labels["stop_reason"] = values["stop_reason"]

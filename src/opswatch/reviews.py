@@ -46,6 +46,32 @@ class _DraftPull(ValueError):
     """An automatic candidate moved back to draft while it was queued."""
 
 
+def _check_revision(job, info, effective, desktop_viewer):
+    if (
+        info.get("state") != "OPEN"
+        or effective != "open"
+        or not info.get("baseRefName")
+        or (job["base"] and info["baseRefName"] != job["base"])
+        or type(info.get("changedFiles")) is not int
+        or info["changedFiles"] < 1
+        or any(type(info.get(k)) is not int or info[k] < 0 for k in ("additions", "deletions"))
+        or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
+    ):
+        raise ValueError("Expected an open PR targeting the configured base branch")
+    if desktop_viewer:
+        if info.get("isCrossRepository") is not False:
+            raise ValueError("Nightly reviews require a verified same-repository PR. Forks are unsupported.")
+        if not authored_by(info, desktop_viewer[0]):
+            raise ValueError(
+                "Nightly requires the signed-in account to author the PR and every commit. "
+                "Use the read-only Codex reviewer for other contributors."
+            )
+    if job["auto_since"] is not None and info.get("isDraft") is not False:
+        raise _DraftPull("Automatic reviews require a PR ready for review.")
+    if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
+        raise ValueError("A new push superseded this revision.")
+
+
 def _repositories(config):
     if not config.repair.enabled:
         return {}
@@ -696,31 +722,7 @@ class PullRequests:
             since=job.get("auto_since"),
             review_id=int(job["id"][3:]),
         )
-        if (
-            info.get("state") != "OPEN"
-            or effective != "open"
-            or not info.get("baseRefName")
-            or (job["base"] and info["baseRefName"] != job["base"])
-            or type(info.get("changedFiles")) is not int
-            or info["changedFiles"] < 1
-            or any(type(info.get(k)) is not int or info[k] < 0 for k in ("additions", "deletions"))
-            or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
-        ):
-            raise ValueError("Expected an open PR targeting the configured base branch")
-        if desktop_viewer:
-            if info.get("isCrossRepository") is not False:
-                raise ValueError(
-                    "Nightly reviews require a verified same-repository PR. Forks are unsupported."
-                )
-            if not authored_by(info, desktop_viewer[0]):
-                raise ValueError(
-                    "Nightly requires the signed-in account to author the PR and every commit. "
-                    "Use the read-only Codex reviewer for other contributors."
-                )
-        if job["auto_since"] is not None and info.get("isDraft") is not False:
-            raise _DraftPull("Automatic reviews require a PR ready for review.")
-        if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
-            raise ValueError("A new push superseded this revision.")
+        _check_revision(job, info, effective, desktop_viewer)
         if desktop_viewer and self.signatures_required():
             await require_signatures(
                 job["github"],
@@ -747,6 +749,25 @@ class PullRequests:
             raise ValueError("PR changed while fetching the diff. Request a new review.")
         return revision, patch
 
+    async def _review_runner(self, job, env):
+        # Bind the selected runner and viewer once. Recheck authorship on the exact
+        # fetched head before authorizing desktop access and between every batch.
+        runner = review_runner(
+            run,
+            f"{job['github']} PR #{job['number']} · {job['id']}",
+            ThreadLinks(self.store, job["id"]),
+        )
+        desktop_viewer = None
+        if isinstance(runner, NightlyReviews):
+            self._check_request(job)
+            viewer = github_account(
+                json.loads(await run(["gh", "api", "user", "--jq", "{login,id}"], env=env, timeout=30))
+            )
+            if not viewer:
+                raise ValueError("Could not verify the signed-in GitHub account for Nightly.")
+            desktop_viewer = viewer
+        return runner, desktop_viewer
+
     async def execute(self, job):
         args = [str(job["number"]), "--repo", job["github"]]
         env = _github_environment(repair_environment())
@@ -756,22 +777,7 @@ class PullRequests:
         metrics = ReviewMetrics()
         began = time.monotonic()
         try:
-            # Bind the selected runner and viewer once. Recheck authorship on the exact
-            # fetched head before authorizing desktop access and between every batch.
-            runner = review_runner(
-                run,
-                f"{job['github']} PR #{job['number']} · {job['id']}",
-                ThreadLinks(self.store, job["id"]),
-            )
-            desktop_viewer = None
-            if isinstance(runner, NightlyReviews):
-                self._check_request(job)
-                viewer = github_account(
-                    json.loads(await run(["gh", "api", "user", "--jq", "{login,id}"], env=env, timeout=30))
-                )
-                if not viewer:
-                    raise ValueError("Could not verify the signed-in GitHub account for Nightly.")
-                desktop_viewer = viewer
+            runner, desktop_viewer = await self._review_runner(job, env)
             revision, patch = await self._fetch_patch(job, args, env, desktop_viewer)
             model = codex_model(self.config, self.store)
 

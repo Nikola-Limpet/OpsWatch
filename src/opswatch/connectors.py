@@ -870,7 +870,9 @@ class Collector:
                     ORDER BY total_exec_time DESC LIMIT 200""")
                 rows = await cursor.fetchall()
                 await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
-                if reset is None or reset != (await cursor.fetchone())["stats_reset"]:
+                # A reset can leave larger counters even when stats_since is unavailable.
+                reset_after_read = (await cursor.fetchone())["stats_reset"]
+                if reset is None or reset != reset_after_read:
                     observations.append(
                         Observation(
                             target.id,

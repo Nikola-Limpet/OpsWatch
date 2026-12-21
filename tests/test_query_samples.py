@@ -236,6 +236,33 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_interrupt_after_clock_rollback_fences_outstanding_poll(db):
+    db.now += 100
+    started, clock = db.store.begin_query_poll("db")
+    db.now -= 10
+    db.store.interrupt_quiet("db")
+    db.now = started + 1
+    assert not db.store.save_query_baseline("db", {}, db.now, started, clock=clock)
+    assert db.store.get("pg:db") is None
+    assert db.store.get("pg_sample:db") is None
+    await db.poll()
+    assert db.store.get("pg_started:db") == db.now
+
+
+async def test_global_reset_during_read_rejects_larger_counters_without_statement_epochs(db):
+    db.now += 30
+    db.calls += 50
+    db.elapsed += 50000
+    db.change_during_read = True
+    assert db.stats_since is None
+    items, _ = await db.service.collector.collect(db.config.targets[0])
+    (statistics,) = [item for item in items if item.key == "query-statistics"]
+    assert statistics.healthy is None
+    assert "reset during collection" in statistics.title
+    assert not any(item.kind == "query performance" for item in items)
+    assert db.store.get("pg_started:db") < db.now
+
+
 async def test_clock_rollback_restarts_measurement_and_rejects_old_poll_results(db):
     target = db.config.targets[0]
     old_start, old_clock = db.store.begin_query_poll("db")

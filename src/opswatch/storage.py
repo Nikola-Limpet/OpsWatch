@@ -191,6 +191,7 @@ class Store:
             # Discard continuity, but fence out every poll already in flight.
             through = max(
                 time.time(),
+                self.get(f"pg_latest_start:{target}", 0),
                 self.get(f"pg_started:{target}", 0),
                 self.get(f"pg_window:{target}", {}).get("through", 0),
             )

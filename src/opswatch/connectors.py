@@ -899,9 +899,17 @@ class Collector:
             if sampled_at < previous_time:
                 # An earlier request can finish sampling later than this one.
                 break
-            current, samples, low_volume = self._query_deltas(
-                target, rows, reset, previous, sampled_at - previous_time
+            deltas = self._query_deltas(
+                target,
+                rows,
+                reset,
+                previous,
+                sampled_at - previous_time,
+                overlap=previous_time >= poll_started,
             )
+            if deltas is None:
+                break
+            current, samples, low_volume = deltas
             accepted = self.store.save_query_baseline(
                 target.id, current, sampled_at, poll_started, low_volume, generation=generation
             )
@@ -912,12 +920,11 @@ class Collector:
         return observations, []
 
     @staticmethod
-    def _query_deltas(target, rows, reset, previous, gap):
+    def _query_deltas(target, rows, reset, previous, gap, *, overlap):
         query_samples = []
         low_volume = []
         current = {}
-        if gap > target.interval_seconds * 2 + 30:
-            previous = {}
+        expired = gap > target.interval_seconds * 2 + 30
         for row in rows:
             if not row["query"] or row["queryid"] is None:
                 continue
@@ -934,10 +941,14 @@ class Collector:
             calls = row["calls"] - old["calls"]
             elapsed = row["total_exec_time"] - old["time"]
             if calls < 0 or elapsed < 0:
+                # Completion order need not match the order of database reads.
+                # Within one epoch a regressing overlap may be an older snapshot.
+                if overlap:
+                    return None
                 # An individual statement can reset without a reset of the whole extension.
                 current[key]["baseline_reset"] = True
                 continue
-            if not calls:
+            if expired or not calls:
                 continue
             enough_calls = calls >= target.min_query_calls
             mean = round(elapsed / calls, 2)

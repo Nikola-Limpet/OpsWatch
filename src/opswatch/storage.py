@@ -297,12 +297,16 @@ class Store:
             window = self.get(name, {})
             last = window.get("through", 0)
             # The collector may already have saved a newer sample before its window advances.
-            if last >= started or self.get(f"pg_started:{target.id}", 0) > started:
+            saved_start = self.get(f"pg_started:{target.id}", 0)
+            if last >= started or saved_start > started:
                 return
             healthy = all(key in checks and checks[key].healthy is True for key in required)
             epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
             if not epoch:
                 self._interrupt_quiet(target.id, started)
+                return
+            # A healthy connection alone does not prove the sample was accepted.
+            if saved_start != started:
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})

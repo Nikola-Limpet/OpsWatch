@@ -234,7 +234,40 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, monkeypatch):
+    target = db.config.targets[0]
+    newer, _, generation = db.store.query_baseline("db")
+    counter = next(iter(newer.values()))
+    counter["calls"] += 5
+    counter["time"] += 50
+    db.now += 30
+    started = db.now
+    fetch = db.fetchall
+
+    async def stalled_read():
+        rows = await fetch()
+        db.now += 1
+        assert db.store.save_query_baseline("db", newer, db.now, started - 1, generation=generation)
+        db.now += 1
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "fetchall", stalled_read)
+        items, _ = await db.service.collector.collect(target, poll_started=started)
+    assert any(item.key == "query-statistics" and item.healthy for item in items)
+    assert db.store.get("pg:db") == newer
+    db.calls += 10
+    db.elapsed += 5050
+    db.now += 10
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    (sample,) = [item for item in items if item.kind == "query performance"]
+    assert sample.evidence["interval_calls"] == 5
+    assert sample.evidence["interval_total_ms"] == 5000
+
+
 async def test_retry_does_not_replace_a_more_recent_sample(db, monkeypatch):
+    await db.poll(calls=5, mean=10)
+    assert db.query()["successes"] == 1
     target = db.config.targets[0]
     newer, _, generation = db.store.query_baseline("db")
     next(iter(newer.values()))["calls"] += 10
@@ -252,6 +285,12 @@ async def test_retry_does_not_replace_a_more_recent_sample(db, monkeypatch):
     assert not any(item.kind == "query performance" for item in items)
     assert db.store.get("pg:db") == newer
     assert db.store.get("pg_sample:db") == db.now + 1
+    window = db.store.get("pg_window:db")
+    before = db.query()
+    db.store.observe_query_poll(target, items, db.config, db.now)
+    assert db.store.get("pg_window:db") == window
+    assert db.query()["successes"] == before["successes"]
+    assert db.query()["evidence"] == before["evidence"]
 
 
 async def test_overlapping_successful_polls_measure_remaining_slow_calls_once(db, monkeypatch):

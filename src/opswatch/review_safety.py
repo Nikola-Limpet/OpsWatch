@@ -281,7 +281,27 @@ _JS_CLOSED = re.compile(
     rf"|(?:(?:const|let) +)?{_IDENT} *= *{_IDENT}\.{_IDENT}\( *{_JS_LITERAL} *\) *;"
     rf"|const +{_IDENT} *= *\d{{1,5}}(?: *\* *\d{{1,5}}){{1,5}};"
 )
-_NEXT_LITERAL = re.compile(r"""(?:[rubft]{0,2}['"]|\+)""", re.I)
+# Parsing an isolated line cannot prove that a surrounding expression ended.
+# Guard adjacent Python strings, operators, calls, indexing and JS/TS chaining.
+_CONTINUATION = re.compile(
+    r"""[+.(\[|%*/@&^<>!=?:~`\\-]|"""
+    r"(?:and|or|in|is|not|as|satisfies|instanceof)\b",
+    re.I,
+)
+_NEXT_LITERAL = re.compile(r"""[rubft]{0,2}['"]""", re.I)
+_MAPPING_KEY = re.compile(r"""(?:"[\w.-]+"|'[\w.-]+')\s*:""")
+_PYTHON_SOURCE = (".py", ".pyi")
+_JS_SOURCE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def _continues_value(code, *, literal):
+    if _NEXT_LITERAL.match(code):
+        # A quoted mapping key cannot extend a closed call or collection.
+        # A preceding string can itself be part of that key.
+        return literal or not _MAPPING_KEY.match(code)
+    if code.startswith(("if ", "else ", "for ")) and not code.rstrip().endswith(":"):
+        return True
+    return bool(_CONTINUATION.match(code))
 
 
 def _closed_source_line(content, *, python, js):
@@ -353,41 +373,57 @@ class _FileScreen:
     def __init__(self, header, paths, redact_diff):
         self.redact_diff = redact_diff
         self.yaml = bool(_YAML.search(header))
-        self.python = all(path.endswith((".py", ".pyi")) for path in paths)
-        self.js = all(
-            path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
-        )
+        self.python = all(path.endswith(_PYTHON_SOURCE) for path in paths)
+        self.js = all(path.endswith(_JS_SOURCE) for path in paths)
+        self.source = any(path.endswith(_PYTHON_SOURCE + _JS_SOURCE) for path in paths)
         self.context = self.reference = None
         if self.python:
             self.context, self.reference = _PY_ENV_CONTEXT, _REFERENCE
         elif self.js:
             self.context, self.reference = _JS_ENV_CONTEXT, _JS_REFERENCE
         self.hidden = 0
-        self.pending_literal = set()
+        self.pending_expression: dict[str, bool] = {}
         self.previous_reference = False
         self.added = False
         self.visible = set()
 
-    def _continues_literal(self, content):
-        # Python concatenates adjacent literals across comments and blank lines.
-        # Follow both sides independently, including unchanged context after an edit.
+    def _continues_expression(self, content):
+        # Comments and blank lines do not close the expression. Never use an
+        # addition to clear a pending deletion, or vice versa.
         next_code = content[1:].lstrip()
-        if not next_code or next_code.startswith("#"):
+        if (
+            not next_code
+            or (self.python and next_code.startswith("#"))
+            or (self.js and next_code.startswith("//"))
+        ):
             return False
         sides = "+-" if content[0] == " " else content[0]
-        if self.pending_literal.intersection(sides) and _NEXT_LITERAL.match(next_code):
-            return True
-        self.pending_literal.difference_update(sides)
+        for side in sides:
+            literal = self.pending_expression.pop(side, None)
+            if literal is not None and _continues_value(next_code, literal=literal):
+                return True
         return False
 
     def _mask(self, line, content):
+        if self.source and not (self.python or self.js):
+            # A cross-language rename has no single set of comment and continuation rules.
+            return None
         if _ambiguous_value(content, self.yaml) and not _closed_source_line(
             content, python=self.python, js=self.js
         ):
             return None
         self.hidden += 1
-        if self.python and content.rstrip().endswith(("'", '"')):
-            self.pending_literal.update("+-" if content[0] == " " else content[0])
+        code = content.rstrip()
+        # A generic email or URL redaction need not be a source expression.
+        # Track all credential fields, plus hidden literals, calls and indices.
+        literal = code.endswith(("'", '"', "`"))
+        if (
+            self.source
+            and not code.endswith((",", ";"))
+            and (literal or code.endswith((")", "]")) or _sensitive(content))
+        ):
+            for side in "+-" if content[0] == " " else content[0]:
+                self.pending_expression[side] = literal
         return content[0] + _OMITTED + ("\n" if line.endswith("\n") else "")
 
     def _sensitive_value(self, line, clean, content):
@@ -409,7 +445,7 @@ class _FileScreen:
             return line
         content = line.removesuffix("\n")
         change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
-        if self.pending_literal and change and self._continues_literal(content):
+        if self.pending_expression and change and self._continues_expression(content):
             return None
         if change and content.startswith("+"):
             self.added = True

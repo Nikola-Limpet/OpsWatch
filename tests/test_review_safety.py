@@ -3,7 +3,7 @@
 import pytest
 
 from opswatch.redact import redact_text
-from opswatch.review_safety import MAX_PATCH_BYTES, prepare_review, safe_report_text
+from opswatch.review_safety import MAX_PATCH_BYTES, NoVisibleChanges, prepare_review, safe_report_text
 
 SECRET = "sensitive-sample-not-for-inference"
 
@@ -674,6 +674,68 @@ def test_git_truncated_function_context_is_distinct_from_source_code():
 def test_implicit_python_continuation_is_checked_on_each_side(change):
     raw = patch("api.py", change + "\n+keep()")
     assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize(
+    "name,expression,tail",
+    [
+        ("auth.py", 'token=("partial")', '+ "private-tail",'),
+        ("auth.py", 'token=str("partial")', '+ "private-tail",'),
+        ("auth.py", 'tokens=["partial"]', '+ ["private-tail"],'),
+        ("auth.py", 'return (token := "partial")', '+ "private-tail"'),
+        ("auth.ts", 'tokens: ["partial"]', '.concat("private-tail"),'),
+        ("auth.js", 'tokens: ["partial"]', '+ "private-tail",'),
+    ],
+)
+def test_masking_an_expression_with_an_operator_continuation_withholds_the_whole_file(name, expression, tail):
+    raw = patch(name, f"+    {expression}\n+        {tail}\n+keep()")
+    with pytest.raises(NoVisibleChanges):
+        prepare_review(raw, allow_partial=True)
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("auth.py", '-token=load()\n+keep()\n # note\n \n     % "private-tail"'),
+        ("auth.py", '+token=load()\n-unrelated()\n+    | {"value": "private-tail"}'),
+        ("auth.py", ' tokens=["partial"]\n-  ["private-tail"]\n+keep()'),
+        ("auth.tsx", '+tokens: ["partial"]\n+// note\n+  ?.concat("private-tail")'),
+        ("auth.mjs", '-tokens: ["partial"]\n+unrelated()\n /* comment */\n   ("private-tail")'),
+        ("auth.js", '+tokens: ["partial"]\n+/* comment\n+end */\n+ .concat("private-tail")'),
+        ("auth.ts", '+tokens: ["partial"]\n+  ? "private-tail" : null'),
+        ("auth.py", '+token=str("partial")\n+   if ready else "private-tail"'),
+        ("auth.py", '+token=str("partial")\n+   "private-tail"'),
+        ("auth.tsx", '+tokens: ["partial"]\n+  | ["private-tail"]'),
+        ("auth.py", '+token=load()\n+    // len("private-tail")'),
+    ],
+)
+def test_continuation_guards_survive_comments_and_edits_on_the_other_side(name, change):
+    raw = patch(name, change + "\n+safe()")
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize("new,old", [("app.py", "app.txt"), ("app.js", "app.py")])
+def test_renamed_source_cannot_use_an_unrecognized_side_to_clear_a_pending_value(new, old):
+    raw = patch(new, '+token = "partial"\n+  # note\n+  + "private-tail"\n+safe()', old=old)
+    assert prepare_review(raw + VISIBLE, allow_partial=True).batches == (VISIBLE,)
+
+
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("auth.py", '+    token=load(),\n+    ["visible"],'),
+        ("auth.ts", '+    tokens: ["partial"],\n+    [name]: "visible",'),
+        ("auth.ts", '+const token = vault.get("partial");\n+["visible"].map(check);'),
+    ],
+)
+def test_closed_items_preserve_independent_sibling_expressions(name, change):
+    result = prepare_review(patch(name, change), allow_partial=True)
+    assert result.masked_lines == 1
+    assert "visible" in result.batches[0]
+    assert "partial" not in result.batches[0]
 
 
 @pytest.mark.parametrize("key", ["Authorization", "X-Api-Key", "Cookie", "access_token"])

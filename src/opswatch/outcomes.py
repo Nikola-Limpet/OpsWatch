@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from math import ceil
 from pathlib import Path
@@ -65,13 +65,42 @@ def _review_rows(db, start, end):
     )
 
 
+def _receipt_ms(created, started, updated, attempts, now):
+    if type(attempts) is not int or attempts < 1:
+        return None
+    if duration_ms(created, started) is None or duration_ms(started, updated) is None or updated > now:
+        return None
+    return duration_ms(created, updated)
+
+
+def _accumulate_metrics(counts, values):
+    counts["measured"] += 1
+    if "nightly_calls" in values:
+        counts["routed_calls"] += values["calls"]
+    for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
+        counts[key] += values[key]
+    for key in ("nightly_calls", "usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
+        counts[key] += values.get(key, 0)
+    if "prompt_bytes" in values:
+        counts["prompt_bytes"] += values["prompt_bytes"]
+        counts["sized"] += 1
+
+
+def _sample_metrics(samples, status, values):
+    if "queue_wait_ms" in values:
+        samples["queue"].append(values["queue_wait_ms"])
+    if status in _FINISHED:
+        samples["elapsed"].append(values["elapsed_ms"])
+        # A partial set of receipts would systematically understate usage per review.
+        if values["calls"] and values.get("usage_calls") == values["calls"]:
+            samples["tokens"].append(values["input_tokens"] + values["output_tokens"])
+    if status == "changes_requested" and "to_findings_ms" in values:
+        samples["to_findings"].append(values["to_findings_ms"])
+
+
 def _reviews(db, start, end):
     counts = Counter()
-    queue = []
-    elapsed = []
-    to_findings = []
-    to_receipt = []
-    tokens = []
+    samples = defaultdict(list)
     now = time.time()
     truncated = False
     for status, raw, delivery, limited, created, started, updated, attempts in _review_rows(db, start, end):
@@ -84,43 +113,19 @@ def _reviews(db, start, end):
         counts["limited"] += status in _FINISHED and (status == "partial" or bool(limited))
         counts["stopped"] += status in ("blocked", "interrupted")
         counts["failed_delivery"] += delivery == "failed"
-        if (
-            status in _FINISHED
-            and delivery == "posted"
-            and type(attempts) is int
-            and attempts >= 1
-            and duration_ms(created, started) is not None
-            and duration_ms(started, updated) is not None
-            and updated <= now
-            and (receipt := duration_ms(created, updated)) is not None
-        ):
-            to_receipt.append(receipt)
+        if status in _FINISHED and delivery == "posted":
+            receipt = _receipt_ms(created, started, updated, attempts, now)
+            if receipt is not None:
+                samples["to_receipt"].append(receipt)
         if status in ("queued", "reviewing") or not (values := parse_metrics(raw)):
             continue
-        counts["measured"] += 1
-        if "nightly_calls" in values:
-            counts["routed_calls"] += values["calls"]
-        for key in ("calls", "batches", "citation_retries", "citation_successes", "over_budget"):
-            counts[key] += values[key]
-        for key in ("nightly_calls", "usage_calls", "input_tokens", "cached_input_tokens", "output_tokens"):
-            counts[key] += values.get(key, 0)
-        if "queue_wait_ms" in values:
-            queue.append(values["queue_wait_ms"])
-        if status in _FINISHED:
-            elapsed.append(values["elapsed_ms"])
-            # A partial set of receipts would systematically understate usage per review.
-            if values["calls"] and values.get("usage_calls") == values["calls"]:
-                tokens.append(values["input_tokens"] + values["output_tokens"])
-        if "prompt_bytes" in values:
-            counts["prompt_bytes"] += values["prompt_bytes"]
-            counts["sized"] += 1
-        if status == "changes_requested" and "to_findings_ms" in values:
-            to_findings.append(values["to_findings_ms"])
-    mid, p95 = _percentiles(elapsed)
-    queue_mid, queue_p95 = _percentiles(queue)
-    findings_mid, findings_p95 = _percentiles(to_findings)
-    receipt_mid, receipt_p95 = _percentiles(to_receipt)
-    tokens_mid, tokens_p95 = _percentiles(tokens)
+        _accumulate_metrics(counts, values)
+        _sample_metrics(samples, status, values)
+    mid, p95 = _percentiles(samples["elapsed"])
+    queue_mid, queue_p95 = _percentiles(samples["queue"])
+    findings_mid, findings_p95 = _percentiles(samples["to_findings"])
+    receipt_mid, receipt_p95 = _percentiles(samples["to_receipt"])
+    tokens_mid, tokens_p95 = _percentiles(samples["tokens"])
     return {
         **{
             k: counts[k]
@@ -147,19 +152,19 @@ def _reviews(db, start, end):
                 "sized",
             )
         },
-        "timed": len(elapsed),
-        "timed_queue": len(queue),
+        "timed": len(samples["elapsed"]),
+        "timed_queue": len(samples["queue"]),
         "median_queue_wait_ms": queue_mid,
         "p95_queue_wait_ms": queue_p95,
         "median_ms": mid,
         "p95_ms": p95,
-        "timed_findings": len(to_findings),
+        "timed_findings": len(samples["to_findings"]),
         "median_to_findings_ms": findings_mid,
         "p95_to_findings_ms": findings_p95,
-        "timed_receipts": len(to_receipt),
+        "timed_receipts": len(samples["to_receipt"]),
         "median_to_receipt_ms": receipt_mid,
         "p95_to_receipt_ms": receipt_p95,
-        "reviews_with_full_usage": len(tokens),
+        "reviews_with_full_usage": len(samples["tokens"]),
         "median_review_tokens": tokens_mid,
         "p95_review_tokens": tokens_p95,
         "truncated": truncated,
@@ -261,6 +266,15 @@ def outcomes(config, days=7):
         return report(db)
 
 
+def _usage_text(reviews):
+    if not reviews["usage_calls"]:
+        return "unmeasured"
+    return (
+        f"{reviews['input_tokens']:,} input ({reviews['cached_input_tokens']:,} cached)"
+        f" · {reviews['output_tokens']:,} output"
+    )
+
+
 def outcomes_text(report):
     def duration(value):
         return "unmeasured" if value is None else f"{value / 1000:.2f}s"
@@ -275,12 +289,6 @@ def outcomes_text(report):
         scans, fixes, repairs = period["scans"], period["fixes"], period["repairs"]
         verification = period["verification"]
         precision = f"{ratings['precision']:.1%}" if ratings["rated"] else "unmeasured"
-        usage = (
-            f"{reviews['input_tokens']:,} input ({reviews['cached_input_tokens']:,} cached)"
-            f" · {reviews['output_tokens']:,} output"
-            if reviews["usage_calls"]
-            else "unmeasured"
-        )
         lines += [
             f"{label} {report['days']} days",
             f"  Reviews   {reviews['finished']} of {reviews['total']} finished · {reviews['limited']} limited"
@@ -294,7 +302,8 @@ def outcomes_text(report):
             f"  Request to GitHub receipt   median {duration(reviews['median_to_receipt_ms'])}"
             f" · p95 {duration(reviews['p95_to_receipt_ms'])} · {reviews['timed_receipts']} timed posts",
             f"  Prompt input   {reviews['prompt_bytes']:,} bytes across {reviews['sized']} measured jobs",
-            f"  Tokens    {usage} · usage reported for {reviews['usage_calls']}/{reviews['calls']} calls",
+            f"  Tokens    {_usage_text(reviews)}"
+            f" · usage reported for {reviews['usage_calls']}/{reviews['calls']} calls",
             f"  Tokens per review   median {count(reviews['median_review_tokens'])}"
             f" · p95 {count(reviews['p95_review_tokens'])}"
             f" · {reviews['reviews_with_full_usage']} fully measured",

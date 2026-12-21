@@ -604,35 +604,35 @@ export function PullRequestReviewRow({
           </Button>
         ) : null}
         {pr && actionable ? (
-          <FixReviewButton
-            job={job}
-            workerOnline={data.repair_worker?.status === 'running'}
-          />
-        ) : null}
-        {pr && actionable ? <CopyFixBrief pr={pr} job={job} /> : null}
-        {pr && actionable ? (
-          <Button asChild variant="outline">
-            <AppLink
-              keepScroll
-              href={`/reviews?${new URLSearchParams({ repository: job.repository, number: String(job.number) })}`}
-              onClick={(event) => {
-                // A modified click opens a separate tab. Leave this one alone.
-                if (
-                  event.metaKey ||
-                  event.ctrlKey ||
-                  event.shiftKey ||
-                  event.altKey
-                )
-                  return;
-                onSetUp({
-                  repository: job.repository,
-                  number: String(job.number),
-                });
-              }}
-            >
-              Set up another review
-            </AppLink>
-          </Button>
+          <>
+            <FixReviewButton
+              job={job}
+              workerOnline={data.repair_worker?.status === 'running'}
+            />
+            <CopyFixBrief pr={pr} job={job} />
+            <Button asChild variant="outline">
+              <AppLink
+                keepScroll
+                href={`/reviews?${new URLSearchParams({ repository: job.repository, number: String(job.number) })}`}
+                onClick={(event) => {
+                  // A modified click opens a separate tab. Leave this one alone.
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey
+                  )
+                    return;
+                  onSetUp({
+                    repository: job.repository,
+                    number: String(job.number),
+                  });
+                }}
+              >
+                Set up another review
+              </AppLink>
+            </Button>
+          </>
         ) : null}
         <External href={comment} primary={!settled && !(actionable && job.fix?.available)}>
           View GitHub review

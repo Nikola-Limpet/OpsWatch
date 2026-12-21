@@ -133,7 +133,7 @@ describe('Single incident timeline', () => {
     );
   });
 
-  it('shows manual verification notice for quiet log streams and never claims verified', () => {
+  it('shows manual verification notice for quiet log streams and never renders verified confirmation', () => {
     const data = snapshotFixture();
     data.incidents[0].timeline = baseTimeline({
       status: 'manual_verification_required',
@@ -147,6 +147,9 @@ describe('Single incident timeline', () => {
     expect(
       within(section).getByText(/A quiet log stream alone cannot confirm/),
     ).toBeVisible();
+    expect(
+      within(section).queryByText(/confirmed recovery/i),
+    ).not.toBeInTheDocument();
   });
 
   it.each([
@@ -156,7 +159,7 @@ describe('Single incident timeline', () => {
     ['monitor_stopped', 'Monitor stopped'],
     ['probe_failed', 'Probe failed'],
     ['verified', 'Verified recovery'],
-  ])('displays %s verification state accurately', (status, label) => {
+  ])('displays %s verification state with exclusive recovery confirmation', (status, label) => {
     const data = snapshotFixture();
     data.incidents[0].timeline = baseTimeline({
       status,
@@ -169,6 +172,19 @@ describe('Single incident timeline', () => {
     expect(within(section).getByText(label)).toBeVisible();
     if (status === 'unknown')
       expect(within(section).getByText('Provider link unavailable')).toBeVisible();
+    if (status === 'verified') {
+      expect(
+        within(section).getByText(
+          /Deployment revision, fresh probes, and source coverage confirmed recovery/,
+        ),
+      ).toBeVisible();
+    } else {
+      expect(
+        within(section).queryByText(
+          /Deployment revision, fresh probes, and source coverage confirmed recovery/,
+        ),
+      ).not.toBeInTheDocument();
+    }
   });
 
   it('links recurring failures to the earlier attempt, shows last working revision, and lets owner jump to it', async () => {
@@ -221,6 +237,51 @@ describe('Single incident timeline', () => {
     expect(within(section).getByText('dep-fix')).toBeVisible();
     expect(within(section).getByText(/Duplicate automatic repair attempts are paused/)).toBeVisible();
 
+    await user.click(within(section).getByRole('button', { name: 'Open linked incident OW-0001' }));
+    expect(await screen.findByRole('heading', { name: 'Original API 503' })).toBeVisible();
+  });
+
+  it('labels health-only working revisions as observed and falls back to nested prior_incident_ref', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.incidents = [
+      {
+        ...data.incidents[0],
+        ref: 'OW-0002',
+        title: 'API returning 503 again',
+        status: 'open',
+        timeline: baseTimeline({
+          incident_ref: 'OW-0002',
+          prior_incident_ref: null,
+          status: 'recurred',
+          label: 'Failure recurred',
+          recurrence: {
+            incident_ref: 'OW-0002',
+            prior_incident_ref: 'OW-0001',
+            prior_repair_ref: 'RF-0001',
+            detected_at: 1_793_000_300,
+            after_verified_recovery: false,
+            auto_repair_paused: true,
+            last_known_working_revision: {
+              deployment_id: 'dep-0',
+              commit_sha: SHA_WORKING,
+              source: 'healthy_checks',
+              observed_at: 1_793_000_150,
+            },
+          },
+        }),
+      },
+      {
+        ...data.incidents[0],
+        ref: 'OW-0001',
+        title: 'Original API 503',
+        status: 'resolved',
+      },
+    ];
+    mount(<IncidentsPage />, data);
+    const section = screen.getByRole('region', { name: 'Incident timeline' });
+    expect(within(section).getByText(/· observed /)).toBeVisible();
+    expect(within(section).queryByText(/· verified /)).not.toBeInTheDocument();
     await user.click(within(section).getByRole('button', { name: 'Open linked incident OW-0001' }));
     expect(await screen.findByRole('heading', { name: 'Original API 503' })).toBeVisible();
   });

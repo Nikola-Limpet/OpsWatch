@@ -133,7 +133,9 @@ export function IncidentTimelineSection({
       ? timeline.prior_incident_ref
       : recurrence && recurrence.incident_ref !== timeline.incident_ref
         ? recurrence.incident_ref
-        : null;
+        : recurrence && recurrence.prior_incident_ref !== timeline.incident_ref
+          ? recurrence.prior_incident_ref
+          : null;
   const lastWorking =
     recurrence?.last_known_working_revision ?? timeline.last_known_working_revision;
   const tone = verificationTone(timeline.status);
@@ -166,7 +168,7 @@ export function IncidentTimelineSection({
                 Last known working revision:{' '}
                 <RevisionValue revision={lastWorking} />
                 {lastWorking.observed_at
-                  ? ` · verified ${timestamp(lastWorking.observed_at, timezone)}`
+                  ? ` · ${lastWorking.source === 'verified_recovery' ? 'verified' : 'observed'} ${timestamp(lastWorking.observed_at, timezone)}`
                   : null}
               </p>
             ) : null}

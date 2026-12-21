@@ -954,3 +954,324 @@ async def test_cli_incident_and_repairs_expose_timeline_and_sanitize_secrets(tmp
     assert "Awaiting deployment" in repairs_out
     assert "very-secret-token-9999" not in repairs_out
     store.close()
+
+
+def test_disabled_target_incident_receives_no_timeline_or_summary(tmp_path):
+    """Finding #1: disabled targets must be excluded from both timelines and summaries."""
+    from opswatch.verification import load_read_only_timelines
+
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    incident, _ = _create_merged_repair(cfg, store, now=now - 60)
+    VerificationTracker(cfg, store).reconcile(now=now)
+    cfg.targets[0].enabled = False
+    timelines, summaries = load_read_only_timelines(store.db, cfg, [incident], now)
+    assert timelines == {}
+    assert summaries == {}
+    store.close()
+
+
+def test_reviewed_head_deployed_before_merge_never_verifies_merged_repair(tmp_path):
+    """Finding #3: distinct merge SHA is required and pre-merge rollouts stay awaiting deployment."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    _create_merged_repair(
+        cfg,
+        store,
+        now=now - 60,
+        reviewed_commit=SHA_REVIEWED,
+        merge_commit=SHA_MERGED,
+    )
+    # Only the reviewed head was deployed BEFORE merge, even with green probes.
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-branch",
+        commit_sha=SHA_REVIEWED,
+        now=now,
+        deployed_at=now - 120,
+    )
+    _observe_probes_and_coverage(store, cfg, now)
+    (record,) = VerificationTracker(cfg, store).reconcile(now=now)
+    assert record["status"] == "awaiting_deployment"
+    assert record["verified_at"] is None
+    store.close()
+
+
+def test_staging_target_rejects_production_or_preview_deployment_and_working_history(tmp_path):
+    """Findings #5 & #11: non-production targets must reject mismatched provider environments."""
+    cfg = _config(tmp_path, kind="vercel")
+    cfg.targets[0].environment = "staging"
+    store = Store(cfg.data_dir)
+    now = time.time()
+    _create_merged_repair(cfg, store, now=now - 120)
+    # Provider reports a production or preview rollout with the expected SHA.
+    for dep_id, dep_target in [("dep-prod", "production"), ("dep-prev", "preview")]:
+        _observe_deployment(
+            store,
+            cfg,
+            deployment_id=dep_id,
+            commit_sha=SHA_MERGED,
+            now=now,
+            deployed_at=now - 30,
+            deployment_target=dep_target,
+        )
+        _observe_probes_and_coverage(store, cfg, now, include_http_logs=False)
+        (record,) = VerificationTracker(cfg, store).reconcile(now=now)
+        assert record["status"] == "awaiting_deployment"
+        assert record["deployment_status"] == "unrelated_deployment"
+        assert record["verified_at"] is None
+        assert VerificationTracker(cfg, store).working_revisions("web", "staging") == []
+    store.close()
+
+
+def test_explicit_rollback_flag_on_matching_healthy_revision_invalidates_verification(tmp_path):
+    """Findings #6 & #13: explicit rollback evidence overrides SHA/deployment confirmation."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    _create_merged_repair(cfg, store, now=now - 120)
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-fix",
+        commit_sha=SHA_MERGED,
+        now=now - 30,
+        deployed_at=now - 30,
+    )
+    _observe_probes_and_coverage(store, cfg, now - 20)
+    (verified,) = VerificationTracker(cfg, store).reconcile(now=now - 20)
+    assert verified["status"] == "verified"
+
+    # Same healthy revision flagged as rolled back must invalidate recovery.
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-fix",
+        commit_sha=SHA_MERGED,
+        now=now,
+        deployed_at=now - 30,
+        healthy=True,
+        rollback=True,
+    )
+    _observe_probes_and_coverage(store, cfg, now)
+    (rolled,) = VerificationTracker(cfg, store).reconcile(now=now)
+    assert rolled["status"] == "rolled_back"
+    assert rolled["deployment_status"] == "rolled_back"
+    store.close()
+
+
+def test_rollback_and_failed_successor_never_restore_or_claim_verified_health(tmp_path):
+    """Finding #7: rollback stays invalidated across unrelated rollouts; failed rollouts stay unverified."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    # Case A: verified -> failed unrelated rollout B must NOT claim verified/healthy successor.
+    _create_merged_repair(cfg, store, now=now - 200)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 120, deployed_at=now - 120
+    )
+    _observe_probes_and_coverage(store, cfg, now - 100)
+    assert tracker.reconcile(now=now - 100)[0]["status"] == "verified"
+
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-failed-b",
+        commit_sha=SHA_NEXT,
+        now=now - 50,
+        deployed_at=now - 50,
+        healthy=False,
+        state="FAILED",
+    )
+    _observe_probes_and_coverage(store, cfg, now - 50)
+    failed_successor = tracker.reconcile(now=now - 50)[0]
+    assert failed_successor["status"] == "probe_failed"
+    assert failed_successor["deployment_status"] == "deployment_failed"
+
+    # Case B: rollback -> unrelated newer rollout B (even failed or healthy) must stay rolled_back.
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-old",
+        commit_sha=SHA_OLD,
+        now=now - 30,
+        deployed_at=now - 300,
+        rollback=True,
+    )
+    assert tracker.reconcile(now=now - 30)[0]["status"] == "rolled_back"
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-unrelated-c",
+        commit_sha=SHA_UNRELATED,
+        now=now,
+        deployed_at=now - 10,
+        healthy=False,
+        state="FAILED",
+    )
+    _observe_probes_and_coverage(store, cfg, now)
+    after_rb = tracker.reconcile(now=now)[0]
+    assert after_rb["status"] == "rolled_back"
+    store.close()
+
+
+def test_recurrence_preserves_original_failing_revision_after_later_recovery_rollout(tmp_path):
+    """Finding #8: resolving a recurrence on revision B must keep revision A as its failing revision."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    _create_merged_repair(cfg, store, now=now - 300)
+    store.set("heartbeat", now - 200)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 220, deployed_at=now - 220
+    )
+    _observe_probes_and_coverage(store, cfg, now - 200)
+    assert tracker.reconcile(now=now - 200)[0]["status"] == "verified"
+
+    # Recurrence detected on dep-fail-a (incident evidence carries no deployment_id).
+    store.set("heartbeat", now - 100)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fail-a", commit_sha=SHA_NEXT, now=now - 110, deployed_at=now - 110
+    )
+    _observe_probes_and_coverage(store, cfg, now - 100, http_healthy=False, http_status=503)
+    rec1 = tracker.reconcile(now=now - 100)[0]
+    assert rec1["status"] == "recurred"
+    assert rec1["recurrence"]["failing_revision"]["deployment_id"] == "dep-fail-a"
+
+    # Later rollout dep-recover-b resolves the incident; failing_revision must stay dep-fail-a!
+    store.set("heartbeat", now)
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-recover-b",
+        commit_sha=SHA_UNRELATED,
+        now=now - 10,
+        deployed_at=now - 10,
+    )
+    _observe_probes_and_coverage(store, cfg, now, http_healthy=True, http_status=200)
+    rec2 = tracker.reconcile(now=now)[0]
+    assert rec2["status"] == "recurred"
+    assert rec2["recurrence"]["failing_revision"]["deployment_id"] == "dep-fail-a"
+    store.close()
+
+
+def test_cleared_recurrence_pause_allows_automatic_repair_only_on_a_new_release(tmp_path):
+    """Findings #2, #9, #12: paused recurrence blocks; after owner review, a new release can queue."""
+    cfg = _config(tmp_path, auto_fix=True)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    _, job1 = _create_merged_repair(cfg, store, now=now - 1200, kind="application error", key="log:orders")
+    store.set("heartbeat", now - 1000)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 1050, deployed_at=now - 1050
+    )
+    _observe_probes_and_coverage(store, cfg, now - 1000)
+    store.observe(
+        Observation("web", "log:orders", "application error", True, "Quiet", {"quiet_seconds": 900}),
+        cfg,
+        now - 1000,
+    )
+    assert tracker.reconcile(now=now - 1000)[0]["status"] == "manual_verification_required"
+
+    # Recurrence on dep-fix pauses automatic repairs, even after a new release dep-next rolls out.
+    later = time.time() + 1
+    store.set("heartbeat", later - 20)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=later - 20, deployed_at=now - 1050
+    )
+    _observe_probes_and_coverage(store, cfg, later - 20)
+    for offset in (-25, -20):
+        store.observe(
+            Observation(
+                "web",
+                "log:orders",
+                "application error",
+                False,
+                "Unhandled exception",
+                {
+                    "message": "TypeError: Cannot read properties of undefined at src/orders.ts:42",
+                    "deployment_id": "dep-fix",
+                    "timestamp": later + offset,
+                },
+                immediate=True,
+            ),
+            cfg,
+            later + offset,
+        )
+    assert tracker.reconcile(now=later - 20)[0]["status"] == "recurred"
+    jobs = Repairs(cfg, store)
+    assert jobs.enqueue_automatic(later - 20) == []
+
+    # Even when a new release dep-next rolls out, unreviewed recurrence stays paused.
+    store.set("heartbeat", later)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-next", commit_sha=SHA_NEXT, now=later, deployed_at=later - 5
+    )
+    store.observe(
+        Observation(
+            "web",
+            "log:orders",
+            "application error",
+            False,
+            "Unhandled exception",
+            {
+                "message": "TypeError: Cannot read properties of undefined at src/orders.ts:42",
+                "deployment_id": "dep-next",
+                "timestamp": later,
+            },
+            immediate=True,
+        ),
+        cfg,
+        later,
+    )
+    assert jobs.enqueue_automatic(later) == []
+
+    # Once owner clears the recurrence pause after review, the new release dep-next can queue.
+    tracker.clear_recurrence_pause(job1["id"])
+    queued = jobs.enqueue_automatic(later)
+    assert len(queued) == 1
+    assert queued[0]["incident"] == "OW-0002"
+    store.close()
+
+
+def test_single_incident_read_stays_bounded_with_unrelated_jobs_and_resolved_history(tmp_path):
+    """Finding #16: single-incident timeline read scopes queries instead of scanning all history."""
+    from opswatch.verification import load_read_only_timelines
+
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    incident, _ = _create_merged_repair(cfg, store, now=now - 120)
+    # Seed many resolved historical incidents on the same key and unrelated merged jobs.
+    with store.db:
+        store.db.executemany(
+            "INSERT INTO incidents (target,key,kind,severity,title,evidence,status,opened,updated) "
+            "VALUES ('web','http','availability','warning','Old','{}','resolved',?,?)",
+            [(now - 100 + i, now - 100 + i) for i in range(1, 51)],
+        )
+        store.db.executemany(
+            "INSERT INTO repair_jobs (incident,repository,status,created,updated,payload) "
+            "VALUES (?,'web','merged',?,?,?)",
+            [
+                (
+                    f"OW-{500 + i:04d}",
+                    now - 50,
+                    now - 50,
+                    json.dumps({"evidence": {"target": "other-service", "key": f"log:{i}"}}),
+                )
+                for i in range(30)
+            ],
+        )
+    timelines, summaries = load_read_only_timelines(store.db, cfg, [incident], now, include_summaries=False)
+    assert incident["ref"] in timelines
+    assert summaries == {}
+    store.close()

@@ -488,7 +488,9 @@ def application(config: Config) -> FastAPI:
                     row = db.execute("SELECT * FROM incidents WHERE id=?", (int(ref[3:]),)).fetchone()
                     if row and any(t.id == row["target"] and t.enabled for t in config.targets):
                         record = incident_record(row, config)
-                        timelines, _ = load_read_only_timelines(db, config, [record], time.time())
+                        timelines, _ = load_read_only_timelines(
+                            db, config, [record], time.time(), include_summaries=False
+                        )
                         if timeline := timelines.get(record["ref"]):
                             record["timeline"] = timeline
                         return JSONResponse(record)

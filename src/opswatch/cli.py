@@ -337,7 +337,9 @@ async def execute(args, config: Config, store: Store):
 
             from .verification import load_read_only_timelines
 
-            timelines, _ = load_read_only_timelines(store.db, config, [item], time.time())
+            timelines, _ = load_read_only_timelines(
+                store.db, config, [item], time.time(), include_summaries=False
+            )
             if timeline := timelines.get(item["ref"]):
                 item = {**item, "timeline": timeline}
             print(plain(incident_message(item, config)))

@@ -510,21 +510,42 @@ class Repairs:
         }
 
     def _recurrence_paused(self, item) -> bool:
-        """Pause duplicate automatic repairs after a merged repair recurs until the owner reviews."""
-        if self.store.db.execute(
-            "SELECT 1 FROM repair_jobs WHERE status='merged' AND incident!=? "
+        """Pause duplicate automatic repairs after a merged repair until the owner reviews."""
+        target = next((t for t in self.config.targets if t.id == item["target"]), None)
+        if not target:
+            return False
+        latest_merged = self.store.db.execute(
+            "SELECT id, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
             "AND json_extract(payload,'$.evidence.target')=? "
-            "AND json_extract(payload,'$.evidence.key')=? LIMIT 1",
+            "AND json_extract(payload,'$.evidence.key')=? ORDER BY id DESC LIMIT 1",
             (item["ref"], item["target"], item["key"]),
-        ).fetchone():
-            return True
+        ).fetchone()
+        if not latest_merged:
+            return False
+        env = target.environment_name or (
+            target.environment if len(target.environment) < 30 else "production"
+        )
+        merged_payload = json.loads(latest_merged["payload"])
+        merged_env = (merged_payload.get("context") or {}).get("target", {}).get("environment")
+        if merged_env and merged_env != env:
+            return False
         if not self.store.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_verifications'"
         ).fetchone():
-            return False
+            return True
         from .verification import VerificationTracker
 
-        return VerificationTracker(self.config, self.store).auto_repair_paused(item) is not None
+        tracker = VerificationTracker(self.config, self.store)
+        latest_ref = f"RF-{latest_merged['id']:04d}"
+        record = tracker.get(latest_ref)
+        if record is None:
+            # Pause until the merged repair has been reconciled and reviewed.
+            return True
+        if record.get("environment") and record["environment"] != env:
+            return False
+        if record.get("status") == "recurred":
+            return bool((record.get("recurrence") or {}).get("auto_repair_paused", True))
+        return tracker.auto_repair_paused(item, environment=env) is not None
 
     def _already_attempted(self, item, repository):
         """A newly opened incident can still be the same error on the same deployment."""
@@ -545,7 +566,7 @@ class Repairs:
             (repository, item["ref"], item["target"], item["key"]),
         ):
             previous = json.loads(row["payload"])
-            if row["status"] in RUNNING | {"queued", "pr_open", "interrupted", "merged"}:
+            if row["status"] in RUNNING | {"queued", "pr_open", "interrupted"}:
                 return True
             prior_release = serving(previous.get("context", {}))
             if not release or not prior_release or release == prior_release:

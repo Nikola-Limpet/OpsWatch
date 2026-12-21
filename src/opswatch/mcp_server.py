@@ -50,7 +50,9 @@ def serve(config: Config):
             return {"error": "Incident ID not found"}
         from .verification import load_read_only_timelines
 
-        timelines, _ = load_read_only_timelines(store.db, config, [item], time.time())
+        timelines, _ = load_read_only_timelines(
+            store.db, config, [item], time.time(), include_summaries=False
+        )
         if timeline := timelines.get(item["ref"]):
             item["timeline"] = timeline
         return item

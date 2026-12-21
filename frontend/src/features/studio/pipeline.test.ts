@@ -346,6 +346,35 @@ describe("workflow pipeline", () => {
       ["OW-2", "confirm", "Failure recurred"],
     ]);
   });
+
+  it("treats null verification on a resolved merged repair as unknown in confirm until verified", () => {
+    const resolved = [incident(1, { status: "resolved" })];
+    const unverified = run({
+      incidents: resolved,
+      repairs: [repair(1, "merged", { verification: null })],
+    });
+    expect(unverified.settled).toBe(0);
+    expect(unverified.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Deployment link unknown"],
+    ]);
+
+    const verified = run({
+      incidents: resolved,
+      repairs: [
+        repair(1, "merged", {
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+      ],
+    });
+    expect(verified.settled).toBe(1);
+    expect(verified.tasks).toEqual([]);
+  });
 });
 
 

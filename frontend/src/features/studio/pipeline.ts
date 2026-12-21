@@ -232,23 +232,31 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
         href: trustedPullRequest(job) ?? "/agents",
         action: "Review PR",
       });
-    if (job.status === "merged" && current && job.verification) {
-      if (job.verification.status === "verified") {
+    if (job.status === "merged" && current && job.verification !== undefined) {
+      const verification = job.verification ?? {
+        status: "unknown",
+        label: "Deployment link unknown",
+        summary:
+          "Verification evidence is missing. Confirm the deployed revision and fresh production checks.",
+        environment: "production",
+        manual_verification_required: true,
+      };
+      if (verification.status === "verified") {
         if (!openRefs.has(job.incident)) settled += 1;
       } else if (!openRefs.has(job.incident)) {
-        const targetRef = job.verification.recurred_incident || job.incident;
+        const targetRef = verification.recurred_incident || job.incident;
         if (!openRefs.has(targetRef)) {
           confirmHandled.add(job.incident);
           tasks.push({
             id: job.id,
             stage: "confirm",
             title: job.title || job.incident,
-            state: job.verification.label,
+            state: verification.label,
             detail:
-              job.verification.summary ||
+              verification.summary ||
               "Verify the deployed revision and fresh production checks.",
             critical: ["probe_failed", "rolled_back", "recurred"].includes(
-              job.verification.status,
+              verification.status,
             ),
             updated: job.updated,
             service: job.service,

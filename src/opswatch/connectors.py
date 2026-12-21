@@ -119,6 +119,95 @@ def epoch(value) -> float:
     return 0
 
 
+_COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_GITHUB_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_GIT_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,119}\Z")
+
+
+def _commit_sha(*values) -> str | None:
+    for value in values:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if _COMMIT_SHA.fullmatch(cleaned):
+                return cleaned
+    return None
+
+
+def _github_repo(*values) -> str | None:
+    for value in values:
+        if isinstance(value, str):
+            cleaned = value.strip().removesuffix(".git")
+            if _GITHUB_REPO.fullmatch(cleaned):
+                return cleaned
+    return None
+
+
+def _git_branch(*values) -> str | None:
+    for value in values:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if _GIT_BRANCH.fullmatch(cleaned) and ".." not in cleaned:
+                return cleaned
+    return None
+
+
+def _deployment_revision_fields(provider: str, latest: dict) -> dict:
+    """Extract only validated revision identifiers from provider deployment metadata."""
+    if not isinstance(latest, dict):
+        return {}
+    meta = latest.get("meta") if isinstance(latest.get("meta"), dict) else {}
+    fields = {}
+    if provider == "railway":
+        sha = _commit_sha(
+            meta.get("commitHash"),
+            meta.get("commitSha"),
+            latest.get("commitHash"),
+            latest.get("commitSha"),
+        )
+        repo = _github_repo(meta.get("repo"), meta.get("repository"), latest.get("repo"))
+        branch = _git_branch(meta.get("branch"), latest.get("branch"))
+        deployed_at = epoch(latest.get("updatedAt") or latest.get("createdAt"))
+        rollback_to = meta.get("rollbackToDeploymentId") or latest.get("rollbackToDeploymentId")
+        rollback = bool(
+            meta.get("rollback") or rollback_to or str(latest.get("status") or "").upper() == "ROLLED_BACK"
+        )
+    else:
+        sha = _commit_sha(
+            meta.get("githubCommitSha"),
+            meta.get("gitCommitSha"),
+            meta.get("commitSha"),
+            latest.get("commitSha"),
+        )
+        org = meta.get("githubCommitOrg") or meta.get("githubOrg")
+        name = meta.get("githubCommitRepo") or meta.get("githubRepo")
+        combined = (
+            f"{org}/{name}" if isinstance(org, str) and isinstance(name, str) and org and name else None
+        )
+        repo = _github_repo(combined, meta.get("repo"), meta.get("repository"))
+        branch = _git_branch(meta.get("githubCommitRef"), meta.get("gitCommitRef"), meta.get("branch"))
+        deployed_at = epoch(latest.get("ready") or latest.get("createdAt") or latest.get("created"))
+        rollback_to = meta.get("rollbackToDeploymentId") or latest.get("rollbackToDeploymentId")
+        rollback = bool(
+            meta.get("rollback") or latest.get("isRollback") or latest.get("rollback") or rollback_to
+        )
+        deploy_target = latest.get("target")
+        if isinstance(deploy_target, str) and deploy_target in {"production", "preview", "staging"}:
+            fields["deployment_target"] = deploy_target
+    if sha:
+        fields["commit_sha"] = sha
+    if repo:
+        fields["repository"] = repo
+    if branch:
+        fields["branch"] = branch
+    if deployed_at > 0:
+        fields["deployed_at"] = deployed_at
+    if rollback:
+        fields["rollback"] = True
+    if isinstance(rollback_to, str) and 1 <= len(rollback_to.strip()) <= 120:
+        fields["rollback_to"] = redact_text(rollback_to.strip(), 120)
+    return fields
+
+
 def _flatten_logs(records: list[dict]):
     for record in records:
         children = record.get("logs")
@@ -452,6 +541,7 @@ class Collector:
         latest = rows[0] if rows else {}
         status = latest.get("status", "NO_DEPLOYMENTS")
         failed = status in {"FAILED", "CRASHED", "REMOVED"}
+        revision = _deployment_revision_fields("railway", latest)
         observations = [
             Observation(
                 target.id,
@@ -466,6 +556,7 @@ class Collector:
                     "project": target.project,
                     "environment": target.environment,
                     "service": target.service,
+                    **revision,
                 },
                 "critical" if status == "CRASHED" else "warning",
                 immediate=failed,
@@ -541,6 +632,7 @@ class Collector:
         rows = result.get("deployments", [])
         latest = rows[0] if rows else {}
         state = latest.get("state", "NO_DEPLOYMENTS")
+        revision = _deployment_revision_fields("vercel", latest)
         observations = [
             Observation(
                 target.id,
@@ -554,6 +646,8 @@ class Collector:
                     "deployment_id": latest.get("uid") or latest.get("id"),
                     "project": target.project,
                     "account": target.account,
+                    "environment": target.environment,
+                    **revision,
                 },
                 "warning",
                 immediate=state == "ERROR",

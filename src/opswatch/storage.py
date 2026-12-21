@@ -221,13 +221,18 @@ class Store:
             clock_key = f"pg_clock:{target}"
             latest_start = f"pg_latest_start:{target}"
             clock = self.get(clock_key, 0)
-            if now < max(
-                self.get(latest_start, 0),
+            previous_start = self.get(latest_start, 0)
+            rollback = now < max(
+                previous_start,
                 self.get(f"pg_started:{target}", 0),
                 self.get(f"pg_sample:{target}", 0),
                 self.get(f"pg_window:{target}", {}).get("through", 0),
-            ):
+            )
+            if rollback:
                 self._interrupt_quiet(target, 0)
+            # (start time, clock) identifies a registration even on coarse clocks.
+            # A tie supersedes the outstanding request without resetting recovery.
+            if rollback or now == previous_start:
                 clock += 1
                 db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (clock_key, json.dumps(clock)))
             # Record starts separately from accepted samples so a rollback
@@ -287,6 +292,7 @@ class Store:
                     (f"pg:{target}", json.dumps(counters)),
                     (f"pg_sample:{target}", json.dumps(sampled_at)),
                     (f"pg_reset:{target}", json.dumps(reset)),
+                    (f"pg_saved_clock:{target}", json.dumps(clock)),
                 ],
             )
 
@@ -343,7 +349,7 @@ class Store:
                 self._interrupt_quiet(target.id, started)
                 return
             # A healthy connection alone does not prove the sample was accepted.
-            if saved_start != started:
+            if saved_start != started or clock != self.get(f"pg_saved_clock:{target.id}", 0):
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})

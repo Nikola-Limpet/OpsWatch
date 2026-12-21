@@ -93,10 +93,18 @@ def next_step_text(value: str | None) -> str:
         "fix": "Start a code repair",
         "incident": "Review incident evidence",
     }
+
+    def translate(match):
+        opening, verb, first, rest, closing = match.groups()
+        label = (actions if verb else nouns)[first.lower()]
+        trailing = re.sub(r"/([a-z]+)", lambda item: nouns[item[1].lower()], rest, flags=re.I)
+        return opening + label + trailing + closing
+
     return re.sub(
         r"""(?<!\S)([(\["'\x60“‘]*+)(?:(Use|Run|Send)\s++)?/(diagnose|fix|incident)"""
+        r"""((?:[,;]/(?:diagnose|fix|incident))*+)"""
         r"""(?:\s++OW-[0-9]++)?([.,;:!?)\]"'\x60”’]*+)(?!\S)""",
-        lambda match: match[1] + (actions if match[2] else nouns)[match[3].lower()] + match[4],
+        translate,
         value or "Review the recorded evidence.",
         flags=re.I,
     ).strip()

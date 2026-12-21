@@ -236,6 +236,25 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_same_time_late_failure_cannot_erase_newer_success(db):
+    await db.poll(calls=5, mean=10)
+    target = db.config.targets[0]
+    db.now += 30
+    started, first = db.store.begin_query_poll("db")
+    same_start, second = db.store.begin_query_poll("db")
+    assert started == same_start
+    baseline, _, generation, reset = db.store.query_baseline("db")
+    assert db.store.save_query_baseline(
+        "db", baseline, db.now, same_start, generation=generation, reset=reset, clock=second
+    )
+    window = db.store.get("pg_window:db")
+    db.store.observe_query_poll(target, [], db.config, started, clock=first)
+    assert db.store.get("pg:db") == baseline
+    assert db.store.get("pg_window:db") == window
+    assert db.query()["successes"] == 1
+    assert first != second
+
+
 async def test_interrupt_after_clock_rollback_fences_outstanding_poll(db):
     db.now += 100
     started, clock = db.store.begin_query_poll("db")

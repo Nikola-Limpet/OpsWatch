@@ -128,7 +128,10 @@ def _sandbox(source, updated):
         "--clearenv",
         "--setenv",
         "HOME",
-        "/tmp",
+        "/work",
+        "--setenv",
+        "TMPDIR",
+        "/work",
         "--setenv",
         "GOMEMLIMIT",
         "768MiB",
@@ -144,11 +147,11 @@ def _sandbox(source, updated):
         "--size",
         str(256 * 1024**2),
         "--tmpfs",
-        "/tmp",
+        "/work",
         "--dev",
         "/dev",
         "--chdir",
-        "/tmp",
+        "/work",
     ]
     if updated is not None:
         command.extend(["--ro-bind", str(_cache() / "db"), "/cache/db"])

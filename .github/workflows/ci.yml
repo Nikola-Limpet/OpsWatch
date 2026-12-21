@@ -54,6 +54,8 @@ jobs:
   security:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      PYTHONPATH: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,17 +65,35 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap
-          uv sync --frozen --group dev
-          curl --fail --location --retry 3 --output "$RUNNER_TEMP/trivy.tar.gz" \
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo rm -f /etc/apparmor.d/disable/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          elif [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          if ! bwrap --unshare-all --ro-bind / / /usr/bin/true 2>/dev/null; then
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap --unshare-all --ro-bind / / /usr/bin/true
+          uv sync --frozen --no-build --no-install-project --group dev
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --output "$RUNNER_TEMP/trivy.tar.gz" \
             https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C .venv/bin trivy
-          .venv/bin/opswatch scan-db
+          .venv/bin/python -m opswatch scan-db
       - name: Check the offline scanner against fixtures and the committed tree
         run: |
           OPSWATCH_TEST_TRIVY=1 .venv/bin/pytest -q tests/test_security_scan.py
           result=0
-          .venv/bin/opswatch scan-repo . --json > "$RUNNER_TEMP/scan.json" || result=$?
+          .venv/bin/python -m opswatch scan-repo . --json > "$RUNNER_TEMP/scan.json" || result=$?
           jq '{status, error, files, omitted_files, packages, unresolved, by_kind, by_severity, warnings}' "$RUNNER_TEMP/scan.json"
           if [ "$result" != 0 ]; then
             echo 'Run opswatch scan-repo . locally to inspect findings and coverage.'

@@ -179,6 +179,7 @@ it('keeps URL paths intact when translating bare commands', () => {
     '“Start a code repair?” (Start a code repair?)',
   );
   expect(nextStepText('“/fix?x=1” (/fix/details)')).toBe('“/fix?x=1” (/fix/details)');
+  expect(nextStepText('(“/fix”) (“/fix/details”)')).toBe('(“a code repair”) (“/fix/details”)');
   expect(nextStepText('Run /fix?')).toBe('Start a code repair?');
   expect(nextStepText('(/fix)')).toBe('(a code repair)');
   expect(nextStepText('/fix/details /incident?x=1 /diagnose#section /fix')).toBe(

@@ -1090,6 +1090,25 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
         assert result["status"] == "blocked" and result["comment_status"] == "skipped"
 
 
+@pytest.mark.parametrize("access", ["finding", "reviewed"])
+async def test_citation_correction_preserves_each_security_check(workspace, commands, access):
+    checks = {**CHECKS, "access": "finding", "privacy": "finding"}
+    issue = finding("Private data exposed.", category="Security", line=51)
+    commands.results[1].update(verdict="changes_requested", security=checks, findings=[issue])
+    commands.results.append(
+        {**commands.results[1], "security": {**checks, "access": access}, "findings": [{**issue, "line": 1}]}
+    )
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 3
+    assert json.dumps(checks) in commands.prompts[-1]
+    if access == "finding":
+        assert result["status"] == "changes_requested"
+        assert result["reviews"][1]["security"] == checks
+    else:
+        assert result["status"] == "blocked"
+        assert result["comment_status"] == "skipped"
+
+
 async def test_review_wall_clock_budget_cancels_both_roles_without_repeating_them(
     workspace, commands, monkeypatch
 ):

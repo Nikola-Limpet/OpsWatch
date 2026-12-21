@@ -319,6 +319,7 @@ async function checkPage(browser, viewport, theme, state, [path, heading, empty,
 
 const browser = await launch();
 try {
+  console.log('Chromium', browser.version());
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     for (const theme of ['light', 'dark']) {
       for (const state of ['populated', 'empty', 'offline']) {

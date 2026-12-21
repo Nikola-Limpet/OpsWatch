@@ -755,3 +755,40 @@ def test_own_ci_has_no_workflow_findings():
 
     root = Path(__file__).resolve().parents[1]
     assert list(workflow_findings(root, [".github/workflows/ci.yml"], str)) == []
+
+
+@pytest.mark.parametrize("case", ["push", "identical", "diverged", "dirty", "missing"])
+def test_ci_proves_the_revision_without_replacing_a_diverged_merge_tree(tmp_path, case):
+    script = Path(__file__).resolve().parents[1] / "scripts/ci-revision.sh"
+    repo = tmp_path / "repo"
+    candidate = make_repository(repo, {"check": "candidate"})
+    if case == "diverged":
+        (repo / "check").write_text("new base")
+    if case != "push":
+        git(repo, "commit", "--allow-empty", "-qam", "integration")
+    event = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    if case == "dirty":
+        (repo / "scratch").write_text("untracked")
+    result = subprocess.run(
+        ["bash", str(script)],
+        cwd=repo,
+        env={
+            "PATH": os.defpath,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_SHA": event,
+            "CANDIDATE_SHA": "f" * 40 if case == "missing" else candidate,
+        },
+        text=True,
+        capture_output=True,
+    )
+    assert git(repo, "rev-parse", "HEAD^{tree}") == tree
+    if case in {"dirty", "missing"}:
+        assert result.returncode != 0 and git(repo, "rev-parse", "HEAD") == event
+    else:
+        expected = event if case == "diverged" else candidate
+        assert result.returncode == 0 and git(repo, "rev-parse", "HEAD") == expected
+        assert result.stdout.startswith(f"sha={expected} dirty=false tree={tree}")
+        assert f"event={event} candidate={candidate}" in result.stdout

@@ -23,6 +23,7 @@ import yaml
 from .agent import Agent
 from .codex_runtime import check_codex_access, codex_environment, codex_model
 from .config import Config
+from .connectors import epoch
 from .formatting import repair_markup, text_message
 from .nightly import coding_turn, thread_title, use_nightly
 from .nightly_links import ThreadLinks
@@ -438,6 +439,8 @@ class Repairs:
                 return None
             if self._already_attempted(item, repo.id):
                 return None
+            if self._recurrence_paused(item):
+                return None
             cooldown = max(
                 config.repair.auto_fix_cooldown_seconds, self.config.repair.auto_fix_cooldown_seconds
             )
@@ -479,15 +482,145 @@ class Repairs:
                     **dict(row),
                     "evidence": {
                         k: evidence[k]
-                        for k in ("deployment_id", "id", "state", "http_status", "latency_ms", "mitigation")
+                        for k in (
+                            "deployment_id",
+                            "id",
+                            "state",
+                            "status",
+                            "commit_sha",
+                            "repository",
+                            "branch",
+                            "deployed_at",
+                            "http_status",
+                            "latency_ms",
+                            "mitigation",
+                        )
                         if k in evidence
                     },
                 }
             )
+        from .verification import target_environment, target_environment_id
+
         return {
-            "target": {"id": target.id, "name": target.name, "kind": target.kind, "url": origin},
+            "target": {
+                "id": target.id,
+                "name": target.name,
+                "kind": target.kind,
+                "environment": target_environment(target),
+                "environment_id": target_environment_id(target),
+                "url": origin,
+            },
             "checks": checks,
         }
+
+    def _recurrence_paused(self, item) -> bool:
+        """Pause duplicate automatic repairs after a merged repair until the owner reviews."""
+        target = next((t for t in self.config.targets if t.id == item["target"]), None)
+        if not target:
+            return False
+        from .verification import (
+            VerificationTracker,
+            _is_post_deploy_failure,
+            _merge_rank,
+            _positive_time,
+            _pre_deploy_from_job,
+            _repair_num_from_ref,
+            recorded_repair_environment,
+            target_environment_id,
+        )
+
+        env_id = target_environment_id(target)
+        has_verifications = bool(
+            self.store.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_verifications'"
+            ).fetchone()
+        )
+        tracker = VerificationTracker(self.config, self.store) if has_verifications else None
+
+        # Bounded recent merges ordered by effective merge time, plus the indexed verification winner.
+        candidate_rows = {
+            row["id"]: row
+            for row in self.store.db.execute(
+                "SELECT id, updated, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
+                "AND json_extract(payload,'$.evidence.target')=? "
+                "AND json_extract(payload,'$.evidence.key')=? "
+                "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, id DESC LIMIT 20",
+                (item["ref"], item["target"], item["key"]),
+            )
+        }
+        indexed_verifications: dict[str, dict] = {}
+        if has_verifications:
+            ver_row = self.store.db.execute(
+                "SELECT repair_id, payload FROM repair_verifications "
+                "WHERE target=? AND environment=? AND condition_key=? AND incident_ref!=? "
+                "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, "
+                "CAST(SUBSTR(repair_id, 4) AS INTEGER) DESC LIMIT 1",
+                (item["target"], env_id, item["key"], item["ref"]),
+            ).fetchone()
+            if ver_row:
+                indexed_verifications[ver_row["repair_id"]] = json.loads(ver_row["payload"])
+                rep_num = _repair_num_from_ref(ver_row["repair_id"])
+                if rep_num is not None and rep_num not in candidate_rows:
+                    row = self.store.db.execute(
+                        "SELECT id, updated, payload FROM repair_jobs "
+                        "WHERE id=? AND status='merged' AND incident!=?",
+                        (rep_num, item["ref"]),
+                    ).fetchone()
+                    if row:
+                        candidate_rows[row["id"]] = row
+
+        if not candidate_rows:
+            return False
+
+        # Batch-load verification records for the bounded candidate set in one query.
+        if has_verifications:
+            missing_refs = [
+                f"RF-{rid:04d}" for rid in candidate_rows if f"RF-{rid:04d}" not in indexed_verifications
+            ]
+            if missing_refs:
+                placeholders = ",".join("?" for _ in missing_refs)
+                for row in self.store.db.execute(
+                    f"SELECT repair_id, payload FROM repair_verifications "
+                    f"WHERE repair_id IN ({placeholders})",
+                    tuple(missing_refs),
+                ):
+                    indexed_verifications[row["repair_id"]] = json.loads(row["payload"])
+
+        latest_merged = None
+        latest_payload = None
+        latest_record = None
+        latest_rank = None
+        for row in candidate_rows.values():
+            payload = json.loads(row["payload"])
+            payload.setdefault("updated", row["updated"])
+            ref = f"RF-{row['id']:04d}"
+            record = indexed_verifications.get(ref)
+            merged_env_id, _ = recorded_repair_environment(payload, record)
+            if merged_env_id is None or merged_env_id != env_id:
+                continue
+            rank = _merge_rank(payload, fallback_id=row["id"])
+            if latest_rank is None or rank > latest_rank:
+                latest_rank = rank
+                latest_merged = row
+                latest_payload = payload
+                latest_record = record
+        if latest_merged is None:
+            return False
+        if tracker is None or latest_record is None:
+            merged_at = (
+                _positive_time(latest_payload.get("merged_at"))
+                or _positive_time(latest_payload.get("updated"))
+                or 0
+            )
+            if (item.get("opened") or 0) < merged_at or not _is_post_deploy_failure(
+                item, None, merged_at, pre_deploy=_pre_deploy_from_job(latest_payload)
+            ):
+                return False
+            # Pause until the merged repair has been reconciled and reviewed.
+            return True
+        if latest_record.get("status") == "recurred":
+            return bool((latest_record.get("recurrence") or {}).get("auto_repair_paused", True))
+        return tracker.auto_repair_paused(item, environment=env_id) is not None
 
     def _already_attempted(self, item, repository):
         """A newly opened incident can still be the same error on the same deployment."""
@@ -499,7 +632,10 @@ class Repairs:
                     return evidence.get("deployment_id") or evidence.get("id")
             return None
 
+        from .verification import recorded_repair_environment, target_environment_id
+
         target = next(t for t in self.config.targets if t.id == item["target"])
+        env_id = target_environment_id(target)
         release = serving(self._repair_context(target))
         for row in self.store.db.execute(
             "SELECT payload,status FROM repair_jobs WHERE repository=? AND status!='cancelled' "
@@ -510,6 +646,11 @@ class Repairs:
             previous = json.loads(row["payload"])
             if row["status"] in RUNNING | {"queued", "pr_open", "interrupted"}:
                 return True
+            prev_target = (previous.get("context") or {}).get("target") or {}
+            if prev_target.get("environment_id") or prev_target.get("environment"):
+                prev_env_id, _ = recorded_repair_environment(previous)
+                if prev_env_id != env_id:
+                    continue
             prior_release = serving(previous.get("context", {}))
             if not release or not prior_release or release == prior_release:
                 return True
@@ -945,6 +1086,11 @@ def repair_message(job: dict) -> str:
         lines.append(f"Round {review['round']} · {review['role']} · {review['verdict'].replace('_', ' ')}")
     if job.get("failed_check"):
         lines.append(f"Failed check · {check_label(job['failed_check'])}")
+    if isinstance(job.get("verification"), dict) and job["verification"].get("label"):
+        ver = job["verification"]
+        lines.append(
+            f"Verification · {ver['label']}" + (f" — {ver['summary']}" if ver.get("summary") else "")
+        )
     for key in ("summary", "error", "pr_url", "worktree"):
         if job.get(key):
             lines.append(redact_text(str(job[key]), 1600))
@@ -1001,17 +1147,25 @@ class RepairWorker:
             return
         self._pr_cursor = row["id"]
         job = self.jobs.decode(row)
-        status = await self._remote_pr_status(job)
+        status, details = await self._remote_pr_details(job)
         if status and status != job["status"]:
             # Revalidate after the network wait. Never hold a database lock over GitHub I/O.
+            updated = False
             with self.jobs._locked_job(job["id"]) as current:
                 if current == job and self._verified_pr_repo(current):
-                    self.jobs._update(current, status)
+                    self.jobs._update(current, status, **details)
+                    updated = True
+            if updated and status == "merged":
+                from .verification import VerificationTracker
 
-    async def _remote_pr_status(self, job):
+                VerificationTracker(self.config, self.store).reconcile(
+                    target_id=(job.get("evidence") or {}).get("target")
+                )
+
+    async def _remote_pr_details(self, job) -> tuple[str | None, dict]:
         repo = self._verified_pr_repo(job)
         if not repo:
-            return
+            return None, {}
         try:
             info = json.loads(
                 await run(
@@ -1023,7 +1177,7 @@ class RepairWorker:
                         "--repo",
                         repo.github,
                         "--json",
-                        "url,state,mergedAt,isCrossRepository,headRefName,baseRefName",
+                        "url,state,mergedAt,mergeCommit,headRefOid,isCrossRepository,headRefName,baseRefName",
                     ],
                     env=_github_environment(repair_environment()),
                     timeout=8,
@@ -1034,7 +1188,7 @@ class RepairWorker:
             logging.getLogger(__name__).warning(
                 "PR lookup failed for %s (%s)", job["id"], type(error).__name__
             )
-            return
+            return None, {}
         if (
             not isinstance(info, dict)
             or str(info.get("url")).lower() != job["pr_url"].lower()
@@ -1043,15 +1197,32 @@ class RepairWorker:
             or info.get("baseRefName") != repo.base
             or "mergedAt" not in info
         ):
-            return
+            return None, {}
         status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}.get(str(info.get("state")))
         if not status:
-            return
+            return None, {}
+        details: dict = {}
         if status == "merged":
             if not isinstance(info["mergedAt"], str) or not info["mergedAt"]:
-                return
+                return None, {}
+            merged_at = epoch(info["mergedAt"])
+            if merged_at > 0:
+                details["merged_at"] = merged_at
+            raw_merge = info.get("mergeCommit")
+            oid = raw_merge.get("oid") if isinstance(raw_merge, dict) else raw_merge
+            if isinstance(oid, str) and re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", oid.strip()):
+                details["merge_commit_sha"] = oid.strip().lower()
+            head_oid = info.get("headRefOid")
+            if isinstance(head_oid, str) and re.fullmatch(
+                r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head_oid.strip()
+            ):
+                details["merged_head_sha"] = head_oid.strip().lower()
         elif info["mergedAt"] is not None:
-            return
+            return None, {}
+        return status, details
+
+    async def _remote_pr_status(self, job):
+        status, _ = await self._remote_pr_details(job)
         return status
 
     async def _verify_closed(self, job, *, reviewing=False):
@@ -1551,6 +1722,9 @@ class RepairWorker:
                     with _repair_poll():
                         self.store.set("repair_heartbeat", time.time())
                         if time.time() >= next_automatic:
+                            from .verification import VerificationTracker
+
+                            VerificationTracker(self.config, self.store).reconcile()
                             self.jobs.enqueue_automatic()
                             next_automatic = time.time() + 30
                         if task and task.done():

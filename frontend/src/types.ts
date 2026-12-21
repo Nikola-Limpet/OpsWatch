@@ -39,6 +39,72 @@ export interface Project {
   enabled_count: number;
   services: Service[];
 }
+export interface DeploymentRevision {
+  deployment_id?: string | null;
+  commit_sha?: string | null;
+  repository?: string | null;
+  branch?: string | null;
+  state?: string | null;
+  deployed_at?: number | null;
+  matched_at?: number | null;
+  observed_at?: number | null;
+  source?: string | null;
+  repair_ref?: string | null;
+  incident_ref?: string | null;
+  rollback?: boolean;
+}
+export interface TimelineStep {
+  key: 'incident' | 'patch' | 'pr' | 'deployment' | 'verification' | 'recurrence';
+  title: string;
+  status: string;
+  label: string;
+  detail: string;
+  at?: number | null;
+  identifiers?: Record<string, string | number | boolean | null>;
+}
+export interface RecurrenceInfo {
+  incident_ref: string;
+  prior_incident_ref: string;
+  prior_repair_ref: string;
+  detected_at: number;
+  after_verified_recovery: boolean;
+  auto_repair_paused: boolean;
+  alerted_at?: number | null;
+  failing_revision?: DeploymentRevision | null;
+  last_known_working_revision?: DeploymentRevision | null;
+}
+export interface IncidentTimeline {
+  target: string;
+  environment: string;
+  incident_ref: string;
+  repair_ref?: string | null;
+  prior_incident_ref?: string | null;
+  reviewed_commit?: string | null;
+  merge_commit?: string | null;
+  provider_revision?: DeploymentRevision | null;
+  status: string;
+  label: string;
+  summary: string;
+  manual_verification_required: boolean;
+  verified_at?: number | null;
+  last_known_working_revision?: DeploymentRevision | null;
+  recurrence?: RecurrenceInfo | null;
+  steps: TimelineStep[];
+}
+export interface RepairVerificationSummary {
+  status: string;
+  label: string;
+  summary: string;
+  environment: string;
+  deployment_status?: string | null;
+  manual_verification_required: boolean;
+  verified_at?: number | null;
+  provider_revision?: DeploymentRevision | null;
+  last_known_working_revision?: DeploymentRevision | null;
+  recurred_incident?: string | null;
+  after_verified_recovery?: boolean;
+  auto_repair_paused?: boolean;
+}
 export interface Incident {
   id?: number;
   ref: string;
@@ -56,6 +122,7 @@ export interface Incident {
   action?: string;
   repair?: { available: boolean; reason?: string };
   links?: { text: string; url: string }[];
+  timeline?: IncidentTimeline | null;
 }
 export interface Investigation {
   id: string;
@@ -192,12 +259,15 @@ export interface Repair {
   failed_check?: string | null;
   check_count?: number;
   commit_sha?: string | null;
+  merge_commit_sha?: string | null;
+  merged_at?: number | null;
   reviews?: CodeReview[];
   review_round?: number;
   legacy_destination?: boolean;
   reviewable?: boolean;
   superseded_by?: string | null;
   pr_url?: string | null;
+  verification?: RepairVerificationSummary | null;
   updated: number;
   target?: string;
   service?: string;

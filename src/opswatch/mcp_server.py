@@ -45,7 +45,17 @@ def serve(config: Config):
     @mcp.tool()
     def get_evidence(incident_id: str) -> dict:
         """Read evidence for OW-0001-style IDs. Suggest fixes without claiming any change was applied."""
-        return store.incident(incident_id) or {"error": "Incident ID not found"}
+        item = store.incident(incident_id)
+        if not item:
+            return {"error": "Incident ID not found"}
+        from .verification import load_read_only_timelines
+
+        timelines, _ = load_read_only_timelines(
+            store.db, config, [item], time.time(), include_summaries=False
+        )
+        if timeline := timelines.get(item["ref"]):
+            item["timeline"] = timeline
+        return item
 
     @mcp.tool()
     def get_queries() -> list[dict]:

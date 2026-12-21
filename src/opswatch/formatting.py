@@ -163,11 +163,77 @@ def incident_markup(item: dict, config: Config) -> dict | None:
     return {"inline_keyboard": rows} if rows else None
 
 
+def _revision_summary(revision: dict | None) -> str:
+    if not isinstance(revision, dict):
+        return ""
+    dep_id = revision.get("deployment_id")
+    sha = str(revision.get("commit_sha") or "")[:8]
+    if dep_id and sha:
+        return f"{dep_id} ({sha})"
+    return str(dep_id or sha)
+
+
+def _item_recurrence(item: dict) -> dict | None:
+    recurrence = item.get("recurrence")
+    if isinstance(recurrence, dict):
+        return recurrence
+    timeline = item.get("timeline")
+    if isinstance(timeline, dict) and isinstance(timeline.get("recurrence"), dict):
+        return timeline["recurrence"]
+    return None
+
+
+def _recurrence_block(item: dict) -> str:
+    recurrence = _item_recurrence(item)
+    if not isinstance(recurrence, dict):
+        return ""
+    lines = []
+    prior_repair = recurrence.get("prior_repair_ref")
+    prior_incident = recurrence.get("prior_incident_ref")
+    if prior_repair or prior_incident:
+        linked = " · ".join(p for p in (prior_repair, prior_incident) if p)
+        if recurrence.get("after_verified_recovery"):
+            lines.append(f"Returned after verified recovery ({linked})")
+        else:
+            lines.append(f"Linked earlier attempt: {linked}")
+    if failing := _revision_summary(recurrence.get("failing_revision")):
+        lines.append(f"Current revision: {failing}")
+    if working := _revision_summary(recurrence.get("last_known_working_revision")):
+        lines.append(f"Last known working revision: {working}")
+    if recurrence.get("auto_repair_paused"):
+        lines.append("Automatic repairs paused while you review.")
+    if not lines:
+        return ""
+    return f"<b>Recurrence</b>\n{html.escape(short(chr(10).join(lines), 450))}\n\n"
+
+
+def _timeline_block(item: dict) -> str:
+    timeline = item.get("timeline")
+    if not isinstance(timeline, dict) or not timeline.get("steps"):
+        return ""
+    lines = [f"Status: {timeline.get('label') or timeline.get('status', 'Unverified')}"]
+    for step in timeline.get("steps", []):
+        if isinstance(step, dict) and step.get("title") and step.get("label"):
+            lines.append(f"- {step['title']}: {step['label']}")
+    if working := _revision_summary(timeline.get("last_known_working_revision")):
+        lines.append(f"Last known working revision: {working}")
+    return f"<b>Timeline</b>\n{html.escape(short(chr(10).join(lines), 500))}\n\n"
+
+
 def incident_message(item: dict, config: Config) -> str:
     resolved = item.get("event") == "resolved" or item["status"] == "resolved"
+    recurred = item.get("event") == "recurred" or _item_recurrence(item) is not None
     quiet = resolved and quiet_resolution(item)
     quiet_query = quiet and item["kind"] == "query performance"
-    badge = "QUIET" if quiet else "RECOVERED" if resolved else item["severity"].upper()
+    badge = (
+        "RECURRED"
+        if recurred and not resolved
+        else "QUIET"
+        if quiet
+        else "RECOVERED"
+        if resolved
+        else item["severity"].upper()
+    )
     icon = "⚪" if quiet else "🟢" if resolved else "🔴" if item["severity"] == "critical" else "🟡"
     names = {t.id: t.name for t in config.targets}
     name = names.get(item["target"], item["target"])
@@ -204,11 +270,15 @@ def incident_message(item: dict, config: Config) -> str:
     action_text = (
         "" if action == "No action taken" else f"<b>Action</b>\n{html.escape(short(action, 220))}\n\n"
     )
+    recurrence_text = _recurrence_block(item)
+    timeline_text = _timeline_block(item)
     return (
         f"{icon} <b>{badge} · {html.escape(short(name, 100))}</b>\n"
         f"<b>{html.escape(short(title, 180))}</b>\n"
         f"{html.escape(context)}{html.escape(stamp(item['updated'], config.timezone))}\n\n"
         f"<b>Evidence</b>\n<pre>{html.escape(evidence)}</pre>\n"
+        f"{recurrence_text}"
+        f"{timeline_text}"
         f"{action_text}"
         f"<b>Next</b>\n{html.escape(short(next_step_text(item['next_step']), 450))}\n\n"
         f"<code>{item['ref']}</code>{html.escape(repeat)}"

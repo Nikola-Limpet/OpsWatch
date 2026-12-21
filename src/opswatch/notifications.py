@@ -49,6 +49,13 @@ class Notifications:
         now = time.time() if now is None else now
         if coverage_limit(item):
             return False
+        if item.get("event") == "recurred":
+            return not (
+                check_pending
+                and self.store.db.execute(
+                    "SELECT 1 FROM outbox WHERE json_extract(payload,'$.id')=? LIMIT 1", (item["id"],)
+                ).fetchone()
+            )
         previous = self.store.get("notification:" + item["ref"], {})
         recovered = item.get("event") == "resolved" or item.get("status") == "resolved"
         if recovered:

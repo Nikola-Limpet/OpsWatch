@@ -96,7 +96,18 @@ describe("workflow pipeline", () => {
   it("counts finished work on quiet incidents without asking for a decision", () => {
     const result = run({
       incidents: [incident(1, { status: "resolved" })],
-      repairs: [repair(1, "merged"), repair(2, "blocked")],
+      repairs: [
+        repair(1, "merged", {
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+        repair(2, "blocked"),
+      ],
     });
     expect(result).toMatchObject({ tasks: [], settled: 1, stopped: 1 });
   });
@@ -240,7 +251,18 @@ describe("workflow pipeline", () => {
     expect(completed.tasks).toHaveLength(1);
     expect(completed.tasks[0]).toMatchObject({ state: "Pull request ready", href: pr });
     const settled = run({
-      repairs: [repair(1, "merged", { pr_url: pr })],
+      repairs: [
+        repair(1, "merged", {
+          pr_url: pr,
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+      ],
       pr_reviews: [review(1)],
     });
     expect(settled).toMatchObject({ tasks: [], settled: 1 });
@@ -280,6 +302,109 @@ describe("workflow pipeline", () => {
     expect(tasks.map((task) => task.ref ?? task.id)).toEqual([
       "OW-5", "OW-4", "OW-3", "OW-2", "OW-1", "p",
     ]);
+  });
+
+  it("keeps unverified merged fixes in confirm and counts only verified fixes as settled", () => {
+    const awaiting = repair(1, "merged", {
+      verification: {
+        status: "awaiting_deployment",
+        label: "Awaiting deployment",
+        summary: "Still on pre-merge revision.",
+        environment: "production",
+        manual_verification_required: false,
+      },
+    });
+    const manual = repair(2, "merged", {
+      verification: {
+        status: "manual_verification_required",
+        label: "Needs manual verification",
+        summary: "Quiet logs alone cannot confirm the fix.",
+        environment: "production",
+        manual_verification_required: true,
+      },
+    });
+    const verified = repair(3, "merged", {
+      verification: {
+        status: "verified",
+        label: "Verified recovery",
+        summary: "Fresh probes and coverage passed.",
+        environment: "production",
+        manual_verification_required: false,
+      },
+    });
+    const result = run({
+      incidents: [
+        incident(1, { status: "resolved" }),
+        incident(2, { status: "resolved" }),
+        incident(3, { status: "resolved" }),
+      ],
+      repairs: [awaiting, manual, verified],
+    });
+    expect(result.settled).toBe(1);
+    expect(result.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Awaiting deployment"],
+      ["OW-2", "confirm", "Needs manual verification"],
+    ]);
+  });
+
+  it("places an open recurring incident in confirm for owner review", () => {
+    const recurring = incident(2, {
+      status: "open",
+      severity: "critical",
+      timeline: {
+        target: "web",
+        environment: "production",
+        incident_ref: "OW-2",
+        repair_ref: "RF-0001",
+        prior_incident_ref: "OW-1",
+        status: "recurred",
+        label: "Failure recurred",
+        summary: "Recurred after verified recovery. Automatic repairs paused.",
+        manual_verification_required: false,
+        steps: [],
+      },
+    });
+    expect(placed({ incidents: [recurring] })).toEqual([
+      ["OW-2", "confirm", "Failure recurred"],
+    ]);
+  });
+
+  it("treats omitted and null verification on a resolved merged repair as unknown in confirm until verified", () => {
+    const resolved = [incident(1, { status: "resolved" })];
+    const omitted = run({
+      incidents: resolved,
+      repairs: [repair(1, "merged")],
+    });
+    expect(omitted.settled).toBe(0);
+    expect(omitted.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Deployment link unknown"],
+    ]);
+
+    const unverified = run({
+      incidents: resolved,
+      repairs: [repair(1, "merged", { verification: null })],
+    });
+    expect(unverified.settled).toBe(0);
+    expect(unverified.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Deployment link unknown"],
+    ]);
+
+    const verified = run({
+      incidents: resolved,
+      repairs: [
+        repair(1, "merged", {
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+      ],
+    });
+    expect(verified.settled).toBe(1);
+    expect(verified.tasks).toEqual([]);
   });
 });
 

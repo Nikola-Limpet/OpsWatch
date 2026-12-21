@@ -216,7 +216,7 @@ export function reviewWork(data: Snapshot) {
     return {
       job,
       current,
-      settled,
+      settled: workActive(job) ? null : settled,
       linked,
       active: pending || fixInProgress(job) || (current && workActive(job)),
       attention: failed || (open && needsReview),

@@ -594,3 +594,32 @@ async def test_account_refresh_detects_merge_between_open_inventories(flow, monk
     reviews = snapshot(flow.config)["pr_reviews"]
     assert len(reviews) == 2
     assert all(review["pr_state"] == "merged" for review in reviews)
+
+
+@pytest.mark.parametrize("account", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_watcher_refreshes_after_empty_inventory_unless_interrupted(
+    flow, monkeypatch, account, interrupted
+):
+    from unittest.mock import AsyncMock
+
+    from opswatch import auto_reviews
+
+    flow.store.set(AUTO_SINCE, 123)
+    if account:
+        flow.store.set(ACCOUNT, {"account": "owner", "post_comments": True, "repositories": ["owner/web"]})
+
+    async def discover(*args):
+        if interrupted:
+            flow.store.set(AUTO_SINCE, 456)
+        return ("owner", {"owner/web": []}) if account else []
+
+    view = AsyncMock(return_value=json.dumps({**flow.pull, "state": "MERGED"}))
+    monkeypatch.setattr("opswatch.account_reviews.inventory", discover)
+    monkeypatch.setattr(auto_reviews, "open_pulls", discover)
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    monkeypatch.setattr(auto_reviews.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await auto_reviews._watch(flow.jobs.requests)
+    assert view.await_count == (0 if interrupted else 1)
+    assert snapshot(flow.config)["pr_reviews"][0]["pr_state"] == (None if interrupted else "merged")

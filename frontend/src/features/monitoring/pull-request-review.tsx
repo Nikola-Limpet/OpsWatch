@@ -534,7 +534,7 @@ function reviewBadge(
 export function PullRequestReviewRow({
   job,
   current,
-  settled: recordedState,
+  settled,
   history,
   deliveryOnly,
   data,
@@ -555,9 +555,7 @@ export function PullRequestReviewRow({
   )?.github;
   const { pr, comment } = reviewLinks(job, github);
   const delivery = deliveryOnly ? job.comment_status : null;
-  const running = workActive(job);
-  const settled = running ? null : recordedState;
-  const actionable = current && !delivery && !running && !settled;
+  const actionable = current && !delivery && !workActive(job) && !settled;
   const details = (
     <>
       {!delivery ? <ReviewDetails job={job} /> : null}

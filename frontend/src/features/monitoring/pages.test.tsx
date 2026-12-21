@@ -1034,15 +1034,21 @@ describe('Local code reviews', () => {
     await choose(filter, 'Active');
     expect(within(screen.getByRole('article')).getByText('Queued')).toBeVisible();
     expect(screen.queryByText('PR closed')).toBeNull();
+    await choose(filter, 'Earlier reviews');
+    expect(screen.queryByRole('article')).toBeNull();
+    await choose(filter, 'Active');
     client.setQueryData(['snapshot'], {
       ...data, pr_reviews: [{ ...job, status: 'reviewing' }],
     });
     expect(await screen.findByText('Reviewing code')).toBeVisible();
+    await choose(filter, 'Earlier reviews');
+    expect(screen.queryByRole('article')).toBeNull();
+    await choose(filter, 'Active');
     client.setQueryData(['snapshot'], {
       ...data, pr_reviews: [{ ...job, status: 'blocked' }],
     });
     await waitFor(() => expect(screen.queryByRole('article')).toBeNull());
-    await choose(filter, 'All reviews');
+    await choose(filter, 'Earlier reviews');
     expect(screen.getByText('PR closed')).toBeVisible();
   });
 

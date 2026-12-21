@@ -224,7 +224,6 @@ class PullRequests:
     def _refresh_targets(self, open_keys):
         """Process inventory matches immediately and rotate the bounded direct lookup budget."""
         candidates = {}
-        account = self.store.get(ACCOUNT)
         for item in review_snapshot(self.config, self.db)["pr_reviews"]:
             github = "/".join(item["pr_url"].split("/")[3:5])
             key = (github.casefold(), item["number"])
@@ -234,7 +233,8 @@ class PullRequests:
         for key, item in candidates.items():
             if key in open_keys:
                 yield key, item
-            elif not account or item["pr_state"] != "closed":
+            else:
+                # A closed PR can reopen and merge between two open inventories.
                 direct[key] = item
         cursor = self._state_cursor
         for key in sorted(direct, key=lambda k: (cursor is not None and k <= cursor, k))[

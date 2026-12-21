@@ -1025,6 +1025,27 @@ describe('Local code reviews', () => {
     expect(screen.getByText(distinct)).toBe(price);
   });
 
+  it('shows live recheck progress before restoring the closed badge', async () => {
+    const data = snapshotFixture();
+    const job = { ...request, pr_state: 'closed' as const };
+    data.pr_reviews = [{ ...job, status: 'queued' }];
+    const { client } = mount(<ReviewsPage />, data);
+    const filter = screen.getByLabelText('Filter agent reviews');
+    await choose(filter, 'Active');
+    expect(within(screen.getByRole('article')).getByText('Queued')).toBeVisible();
+    expect(screen.queryByText('PR closed')).toBeNull();
+    client.setQueryData(['snapshot'], {
+      ...data, pr_reviews: [{ ...job, status: 'reviewing' }],
+    });
+    expect(await screen.findByText('Reviewing code')).toBeVisible();
+    client.setQueryData(['snapshot'], {
+      ...data, pr_reviews: [{ ...job, status: 'blocked' }],
+    });
+    await waitFor(() => expect(screen.queryByRole('article')).toBeNull());
+    await choose(filter, 'All reviews');
+    expect(screen.getByText('PR closed')).toBeVisible();
+  });
+
   it.each(['merged', 'closed'])(
     'keeps %s PR findings in history only',
     async (status) => {

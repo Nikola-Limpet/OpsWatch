@@ -577,3 +577,20 @@ async def test_closed_pr_lookups_rotate_within_scan_budget(flow, monkeypatch):
     assert len(checked) == 4
     await requests.refresh_states(set(), 123, 20)
     assert sorted(checked) == list(range(10, 18))
+
+
+async def test_account_refresh_detects_merge_between_open_inventories(flow, monkeypatch):
+    flow.store.set(ACCOUNT, {"account": "owner", "post_comments": True, "repositories": ["owner/web"]})
+    flow.store.set(AUTO_SINCE, 123)
+    requests = flow.jobs.requests
+    flow.save_review("web")
+    requests.record_state("owner/web", 10, "CLOSED", 1)
+
+    async def view(*args, **kwargs):
+        return json.dumps({**flow.pull, "state": "MERGED"})
+
+    monkeypatch.setattr("opswatch.reviews.run", view)
+    await requests.refresh_states(set(), 123, 2)
+    reviews = snapshot(flow.config)["pr_reviews"]
+    assert len(reviews) == 2
+    assert all(review["pr_state"] == "merged" for review in reviews)

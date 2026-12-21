@@ -187,7 +187,7 @@ it('searches structured findings while keeping older reports readable', async ()
           '[High][Reliability] api.ts:9 — Handle timeout. Fix: Retry once. Verify: Simulate a timeout.',
           'Medium — src/app.py:12–17 — Recheck on submit.',
           'Older plain report.',
-          'Other finding.',
+          '[Medium][Testing] src/test.py:4 — Add coverage.',
           'Last finding.',
         ],
       },
@@ -200,12 +200,15 @@ it('searches structured findings while keeping older reports readable', async ()
     screen.getByRole('combobox', { name: 'Finding severity' }),
     'Medium',
   );
+  expect(screen.getByText('src/app.py:12–17')).toBeVisible();
+  expect(screen.getByText('src/test.py:4')).toBeVisible();
+  expect(screen.queryByText('Handle timeout.')).toBeNull();
   await userEvent.type(
     screen.getByRole('searchbox', { name: 'Search findings' }),
     'app.py',
   );
   expect(screen.getByText('src/app.py:12–17')).toBeVisible();
-  expect(screen.queryByText('Handle timeout.')).toBeNull();
+  expect(screen.queryByText('src/test.py:4')).toBeNull();
 });
 
 it('polls queued and running reviews while rechecking a previously closed PR', () => {

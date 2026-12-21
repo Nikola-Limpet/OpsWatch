@@ -96,7 +96,18 @@ describe("workflow pipeline", () => {
   it("counts finished work on quiet incidents without asking for a decision", () => {
     const result = run({
       incidents: [incident(1, { status: "resolved" })],
-      repairs: [repair(1, "merged"), repair(2, "blocked")],
+      repairs: [
+        repair(1, "merged", {
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+        repair(2, "blocked"),
+      ],
     });
     expect(result).toMatchObject({ tasks: [], settled: 1, stopped: 1 });
   });
@@ -240,7 +251,18 @@ describe("workflow pipeline", () => {
     expect(completed.tasks).toHaveLength(1);
     expect(completed.tasks[0]).toMatchObject({ state: "Pull request ready", href: pr });
     const settled = run({
-      repairs: [repair(1, "merged", { pr_url: pr })],
+      repairs: [
+        repair(1, "merged", {
+          pr_url: pr,
+          verification: {
+            status: "verified",
+            label: "Verified recovery",
+            summary: "Fresh checks passed.",
+            environment: "production",
+            manual_verification_required: false,
+          },
+        }),
+      ],
       pr_reviews: [review(1)],
     });
     expect(settled).toMatchObject({ tasks: [], settled: 1 });
@@ -347,8 +369,17 @@ describe("workflow pipeline", () => {
     ]);
   });
 
-  it("treats null verification on a resolved merged repair as unknown in confirm until verified", () => {
+  it("treats omitted and null verification on a resolved merged repair as unknown in confirm until verified", () => {
     const resolved = [incident(1, { status: "resolved" })];
+    const omitted = run({
+      incidents: resolved,
+      repairs: [repair(1, "merged")],
+    });
+    expect(omitted.settled).toBe(0);
+    expect(omitted.tasks.map((task) => [task.ref, task.stage, task.state])).toEqual([
+      ["OW-1", "confirm", "Deployment link unknown"],
+    ]);
+
     const unverified = run({
       incidents: resolved,
       repairs: [repair(1, "merged", { verification: null })],

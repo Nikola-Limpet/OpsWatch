@@ -232,7 +232,7 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
         href: trustedPullRequest(job) ?? "/agents",
         action: "Review PR",
       });
-    if (job.status === "merged" && current && job.verification !== undefined) {
+    if (job.status === "merged" && current) {
       const verification = job.verification ?? {
         status: "unknown",
         label: "Deployment link unknown",
@@ -269,7 +269,8 @@ export function pipeline(data: Snapshot, problems: Problem[]): Pipeline {
       continue;
     }
     if (!openRefs.has(job.incident)) {
-      if (job.status === "merged") settled += 1;
+      if (job.status === "merged" && job.verification?.status === "verified")
+        settled += 1;
       if (blocked) stopped += 1;
     }
   }

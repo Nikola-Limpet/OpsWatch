@@ -495,15 +495,15 @@ class Repairs:
                     },
                 }
             )
-        environment = target.environment_name or (
-            target.environment if len(target.environment) < 30 else "production"
-        )
+        from .verification import target_environment, target_environment_id
+
         return {
             "target": {
                 "id": target.id,
                 "name": target.name,
                 "kind": target.kind,
-                "environment": environment,
+                "environment": target_environment(target),
+                "environment_id": target_environment_id(target),
                 "url": origin,
             },
             "checks": checks,
@@ -514,38 +514,59 @@ class Repairs:
         target = next((t for t in self.config.targets if t.id == item["target"]), None)
         if not target:
             return False
-        latest_merged = self.store.db.execute(
-            "SELECT id, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
-            "AND json_extract(payload,'$.evidence.target')=? "
-            "AND json_extract(payload,'$.evidence.key')=? ORDER BY id DESC LIMIT 1",
-            (item["ref"], item["target"], item["key"]),
-        ).fetchone()
-        if not latest_merged:
-            return False
-        env = target.environment_name or (
-            target.environment if len(target.environment) < 30 else "production"
+        from .verification import (
+            VerificationTracker,
+            _is_post_deploy_failure,
+            _positive_time,
+            _pre_deploy_from_job,
+            recorded_repair_environment,
+            target_environment_id,
         )
-        merged_payload = json.loads(latest_merged["payload"])
-        merged_env = (merged_payload.get("context") or {}).get("target", {}).get("environment")
-        if merged_env and merged_env != env:
-            return False
-        if not self.store.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_verifications'"
-        ).fetchone():
-            return True
-        from .verification import VerificationTracker
 
-        tracker = VerificationTracker(self.config, self.store)
-        latest_ref = f"RF-{latest_merged['id']:04d}"
-        record = tracker.get(latest_ref)
-        if record is None:
+        env_id = target_environment_id(target)
+        has_verifications = bool(
+            self.store.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_verifications'"
+            ).fetchone()
+        )
+        tracker = VerificationTracker(self.config, self.store) if has_verifications else None
+        latest_merged = None
+        latest_payload = None
+        latest_record = None
+        for row in self.store.db.execute(
+            "SELECT id, updated, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
+            "AND json_extract(payload,'$.evidence.target')=? "
+            "AND json_extract(payload,'$.evidence.key')=? ORDER BY id DESC",
+            (item["ref"], item["target"], item["key"]),
+        ):
+            payload = json.loads(row["payload"])
+            payload.setdefault("updated", row["updated"])
+            ref = f"RF-{row['id']:04d}"
+            record = tracker.get(ref) if tracker is not None else None
+            merged_env_id, _ = recorded_repair_environment(payload, record)
+            if merged_env_id != env_id:
+                continue
+            latest_merged = row
+            latest_payload = payload
+            latest_record = record
+            break
+        if latest_merged is None:
+            return False
+        if tracker is None or latest_record is None:
+            merged_at = (
+                _positive_time(latest_payload.get("merged_at"))
+                or _positive_time(latest_payload.get("updated"))
+                or 0
+            )
+            if (item.get("opened") or 0) < merged_at or not _is_post_deploy_failure(
+                item, None, merged_at, pre_deploy=_pre_deploy_from_job(latest_payload)
+            ):
+                return False
             # Pause until the merged repair has been reconciled and reviewed.
             return True
-        if record.get("environment") and record["environment"] != env:
-            return False
-        if record.get("status") == "recurred":
-            return bool((record.get("recurrence") or {}).get("auto_repair_paused", True))
-        return tracker.auto_repair_paused(item, environment=env) is not None
+        if latest_record.get("status") == "recurred":
+            return bool((latest_record.get("recurrence") or {}).get("auto_repair_paused", True))
+        return tracker.auto_repair_paused(item, environment=env_id) is not None
 
     def _already_attempted(self, item, repository):
         """A newly opened incident can still be the same error on the same deployment."""
@@ -557,7 +578,10 @@ class Repairs:
                     return evidence.get("deployment_id") or evidence.get("id")
             return None
 
+        from .verification import recorded_repair_environment, target_environment_id
+
         target = next(t for t in self.config.targets if t.id == item["target"])
+        env_id = target_environment_id(target)
         release = serving(self._repair_context(target))
         for row in self.store.db.execute(
             "SELECT payload,status FROM repair_jobs WHERE repository=? AND status!='cancelled' "
@@ -568,6 +592,11 @@ class Repairs:
             previous = json.loads(row["payload"])
             if row["status"] in RUNNING | {"queued", "pr_open", "interrupted"}:
                 return True
+            prev_target = (previous.get("context") or {}).get("target") or {}
+            if prev_target.get("environment_id") or prev_target.get("environment"):
+                prev_env_id, _ = recorded_repair_environment(previous)
+                if prev_env_id != env_id:
+                    continue
             prior_release = serving(previous.get("context", {}))
             if not release or not prior_release or release == prior_release:
                 return True

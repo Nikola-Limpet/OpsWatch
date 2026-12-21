@@ -277,7 +277,13 @@ async def execute(args, config: Config, store: Store):
             from .verification import load_read_only_timelines
 
             jobs = Repairs(config, store).list()
-            _, verifications = load_read_only_timelines(store.db, config, [], time.time())
+            _, verifications = load_read_only_timelines(
+                store.db,
+                config,
+                [],
+                time.time(),
+                repair_ids=[job["id"] for job in jobs],
+            )
             for job in jobs:
                 if verification := verifications.get(job["id"]):
                     job["verification"] = verification

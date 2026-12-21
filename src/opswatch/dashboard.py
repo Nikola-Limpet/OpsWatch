@@ -256,7 +256,11 @@ def snapshot(config: Config) -> dict:
                         )
                     ]
                 timelines, verifications = load_read_only_timelines(
-                    db, config, [*incidents, *repair_incidents], now
+                    db,
+                    config,
+                    [*incidents, *repair_incidents],
+                    now,
+                    repair_ids=[job["id"] for job in repairs],
                 )
                 for item in (*incidents, *repair_incidents):
                     if timeline := timelines.get(item["ref"]):

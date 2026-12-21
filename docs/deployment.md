@@ -56,12 +56,13 @@ For a private dashboard, include production domains in
 Standard Protection excludes production domains. A CSRF token protects a browser action
 only after the viewer has been authenticated.
 
-After configuring `OPSWATCH_RELAY_URL` on the worker, run
+Before starting the bridge or changing its destination, configure `OPSWATCH_RELAY_URL` and run
 `uv run opswatch safety --check-relay`. This optional check sends separate anonymous
 GET requests to `/` and `/api/snapshot`. It sends no bridge credentials, reads no response
 body and follows no redirects. Both requests must return 401 or 403 for the check to
 report denial. Investigate success responses before sharing the dashboard. Redirects,
-timeouts and other responses leave access unverified. This checks those two URLs from
+timeouts and other responses leave access unverified. A possible SSO sign-in redirect
+is reported separately and still needs operator verification before syncing. This checks those two URLs from
 the worker only. Verify the authentication settings on each deployment and alias.
 
 ## Initialize the relay

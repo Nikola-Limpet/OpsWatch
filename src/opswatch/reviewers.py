@@ -12,8 +12,9 @@ from typing import ClassVar
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .codex_runtime import check_codex_access, codex_environment
-from .nightly_reviews import NightlyReviews
+from .nightly_reviews import DESKTOP_WARNING, NightlyReviews
 from .redact import sanitize
+from .review_metrics import ReviewMetrics
 from .review_report import (
     BatchReport,
     InvalidCitation,
@@ -187,12 +188,13 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
         return record
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.
+        if isinstance(runner, NightlyReviews):
+            reason = "timed out" if isinstance(exc, TimeoutError) else "could not complete the Nightly review"
+            return _blocked(role, f"{reason}. {DESKTOP_WARNING.rstrip('.')}", execution_failed=True)
         if isinstance(exc, TimeoutError):
             return _blocked(role, "timed out", execution_failed=True)
         if isinstance(exc, ValueError):
             return _blocked(role, "returned an invalid structured report", execution_failed=True)
-        if isinstance(runner, NightlyReviews):
-            return _blocked(role, "could not run. Check T3 Code Nightly", execution_failed=True)
         return _blocked(role, "could not run. Check the Codex CLI and sign-in", execution_failed=True)
 
 
@@ -343,7 +345,7 @@ def _combine(reports, total, completed):
     }
 
 
-async def _prepare_batches(config, patch, allow_partial, on_progress):
+async def _prepare_batches(config, patch, allow_partial, on_progress, metrics):
     # The entire diff must pass local preflight before consuming a review slot.
     try:
         prepared = await asyncio.to_thread(prepare_review, patch, allow_partial=allow_partial)
@@ -359,6 +361,7 @@ async def _prepare_batches(config, patch, allow_partial, on_progress):
     batches = len(prepared.batches)
     limit = config.repair.max_batches_per_review
     if allow_partial and batches > limit:
+        metrics.over_budget = 1
         if on_progress:
             await on_progress(prepared.progress(0))
         raise ValueError(
@@ -380,14 +383,18 @@ async def review_patch(
     before_start=None,
     allow_partial=False,
     on_progress=None,
+    metrics=None,
 ):
-    prepared = await _prepare_batches(config, patch, allow_partial, on_progress)
+    metrics = metrics or ReviewMetrics()
+    prepared = await _prepare_batches(config, patch, allow_partial, on_progress, metrics)
     context = sanitize(context)
     env = codex_environment(config)
     by_role = {role: [] for role in ROLES}
+    if isinstance(runner, NightlyReviews):
+        await runner.check_ready()
+    elif before_start is not None:
+        await check_codex_access(env)
     if before_start is not None:
-        if not isinstance(runner, NightlyReviews):
-            await check_codex_access(env)
         await retry_write(before_start)
     timeout = config.repair.review_timeout_seconds if allow_partial else None
     try:
@@ -402,11 +409,11 @@ async def review_patch(
                 runner,
                 on_progress,
                 allow_partial and config.repair.retry_review_citation,
+                metrics,
             )
     except TimeoutError:
-        raise ValueError(
-            f"Review exceeded the {timeout}-second time limit. Split the PR and try again."
-        ) from None
+        advice = DESKTOP_WARNING if isinstance(runner, NightlyReviews) else "Split the PR and try again."
+        raise ValueError(f"Review exceeded the {timeout}-second time limit. {advice}") from None
 
     return [
         {
@@ -420,16 +427,20 @@ async def review_patch(
     ]
 
 
-async def _review_batches(prepared, context, by_role, config, model, env, runner, on_progress, retry):
+async def _review_batches(
+    prepared, context, by_role, config, model, env, runner, on_progress, retry, metrics
+):
     completed = corrections = 0
     if on_progress:
         await on_progress(prepared.progress(completed))
     for index, batch in enumerate(prepared.batches):
+        metrics.batches += 1
         # A large PR still runs at most two reviewers at a time.
         async with asyncio.TaskGroup() as group:
             tasks = {}
             for role, reports in by_role.items():
                 prompt = _prompt(role, prepared, context, reports)
+                metrics.calls += 1
                 tasks[role] = group.create_task(_run_review(role, prompt, batch, config, model, env, runner))
         invalid = {}
         failed = False
@@ -459,6 +470,8 @@ async def _review_batches(prepared, context, by_role, config, model, env, runner
                 "If the location cannot be established, return blocked. Never drop a finding to pass.\n"
                 + _prompt(role, prepared, context, by_role[role][:-1])
             )
+            metrics.calls += 1
+            metrics.citation_retries += 1
             corrected = await _run_review(role, prompt, batch, config, model, env, runner)
             corrected.pop("_citation", None)
             retry_failed = corrected.pop("execution_failed", False)
@@ -468,6 +481,7 @@ async def _review_batches(prepared, context, by_role, config, model, env, runner
             ):
                 corrected = _blocked(role, "did not retain the cited findings during correction")
                 retry_failed = True
+            metrics.citation_successes += int(corrected["verdict"] == "changes_requested")
             by_role[role][-1] = corrected
             failed = retry_failed
         # Stop on process failure or unresolved invalid output. An inconclusive

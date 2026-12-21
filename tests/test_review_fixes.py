@@ -450,3 +450,12 @@ def test_interrupted_fix_is_recorded_and_can_be_requested_again(flow):
     assert flow.jobs.enqueue(flow.review_id, "owner")["id"] == "FX-0002"
     assert PullRequests(flow.config, flow.store).claim() is None
     assert time.time() - flow.jobs.get("FX-0002")["created"] < 60
+
+
+async def test_transient_lock_on_push_receipt_keeps_one_commit_and_one_followup(flow, transient_writer):
+    flow.edits = [("value = 3\n", {})]
+    flow.before_push = lambda: transient_writer(flow.store)
+    result = await flow.execute()
+    assert result["status"] == "pushed", result
+    assert len(flow.pushed()) == len(flow.prompts) == len(flow.reviewed) == 1
+    assert flow.store.db.execute("SELECT count(*) FROM pr_reviews WHERE status='queued'").fetchone()[0] == 1

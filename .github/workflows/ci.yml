@@ -39,6 +39,13 @@ jobs:
       - run: npm run typecheck --prefix frontend
       - run: npm test --prefix frontend
       - run: npm run build --prefix frontend
+      - name: Smoke test the production dashboard in Chrome
+        run: npm run smoke --prefix frontend
+      - name: Exercise the staged relay with only the pinned runtime
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/relay"
+          uv pip install --python "$RUNNER_TEMP/relay/bin/python" --no-deps --no-build -r requirements.txt
+          "$RUNNER_TEMP/relay/bin/python" -I scripts/check-relay.py
       - name: Verify committed dashboard assets
         run: |
           changes=$(git status --porcelain --untracked-files=all -- src/opswatch/dashboard_assets/web)

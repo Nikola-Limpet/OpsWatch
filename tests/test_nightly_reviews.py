@@ -28,6 +28,9 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         assert "GH_TOKEN" not in env
         if argv[1] == "--version":
             return "v1-nightly"
+        if argv[2] == "list":
+            assert argv[3:] == ["--project", "review-project", "--json"]
+            return "[]"
         if failure == "offline":
             raise RuntimeError("private")
         if argv[2] == "show":
@@ -48,13 +51,13 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         if argv[2] == "start":
             title = argv[argv.index("--title") + 1]
             starts.append(title)
-            identity = "bugs" if title.startswith("Bug review") else "quality"
+            identity = ("bugs" if title.startswith("Bug review") else "quality") + str(len(starts))
         else:
             assert argv[2] == "send"
             identity = argv[3]
             sends.append(identity)
         output = {"verdict": "pass", "summary": "OK", "findings": []}
-        if identity == "quality" and failure != "malformed report":
+        if identity.startswith("quality") and failure != "malformed report":
             output["security"] = dict.fromkeys(["access", "privacy", "delivery"], "unaffected")
         return json.dumps({"threadId": identity, "status": "completed", "output": output})
 
@@ -64,6 +67,6 @@ async def test_desktop_roles_and_failure_handling(monkeypatch, failure):
         assert review_status(results) == ("blocked" if failure else "passed")
         assert "private" not in str(results)
     if not failure:
-        assert len(set(starts)) == len(starts) == 2
+        assert len(set(starts)) == len(starts) == 4
         assert all("owner/cart PR #4" in title for title in starts)
-        assert sorted(sends) == ["bugs", "quality"]
+        assert not sends

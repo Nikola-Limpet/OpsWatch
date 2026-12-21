@@ -24,6 +24,7 @@ from .repairs import (
     repair_environment,
 )
 from .reviews import PullRequests, review_snapshot
+from .storage import retry_write
 
 REVIEW_REF = re.compile(r"PR-[0-9]{4,17}", re.ASCII)
 FIX_LIMIT = "Daily PR fix limit reached"
@@ -286,7 +287,7 @@ class ReviewFixWorker(RepairWorker):
         # A push here can deploy. Only a feature branch may receive an agent's commit.
         if not default or head in configured | {default}:
             raise ValueError(f"The pull request branch is a main branch. {self.UNPUBLISHED}")
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return None
         await command(
             [*GITHUB_GIT, "clone", "--bare", "--single-branch", "--branch", head, remote, str(gitdir)],
@@ -297,11 +298,13 @@ class ReviewFixWorker(RepairWorker):
         tip = (await command([*git, "rev-parse", f"refs/heads/{head}"])).strip()
         if tip != job["head_sha"]:
             raise ValueError(f"The pull request has newer commits. Review it again. {self.UNPUBLISHED}")
-        if not self.jobs.checkpoint(job):
+        if not await retry_write(self.jobs.checkpoint, job):
             return None
         await command([*git, "worktree", "add", "-b", job["branch"], str(tree), tip])
         job["head_ref"] = head
-        self.jobs.update(job["id"], "preparing", worktree=str(tree), base_sha=tip, head_ref=head)
+        await retry_write(
+            self.jobs.update, job["id"], "preparing", worktree=str(tree), base_sha=tip, head_ref=head
+        )
         return tip
 
     async def _account(self, command, github_env) -> tuple[str, int]:
@@ -346,7 +349,7 @@ class ReviewFixWorker(RepairWorker):
             "commit_sha": commit,
             "reviewed_tree": staged,
         }
-        if not self.jobs.checkpoint(job, publish=publication):
+        if not await retry_write(self.jobs.checkpoint, job, publish=publication):
             return
         branch = f"refs/heads/{job['head_ref']}"
         # The commit's only parent is the reviewed head. The lease rejects the push if the
@@ -360,24 +363,24 @@ class ReviewFixWorker(RepairWorker):
             # If this read fails too, the job stays interrupted during publication.
             listed = await command([*GITHUB_GIT, "ls-remote", remote, branch], environment=github_env)
             if listed.split("\t")[0] != commit:
-                self.jobs.update(job["id"], "blocked", error=FIX_REJECTED)
+                await retry_write(self.jobs.update, job["id"], "blocked", error=FIX_REJECTED)
                 return
-        self.jobs.update(job["id"], "pushed", pr_url=pull["url"])
-        self._request_review(job, pull)
+        await retry_write(self.jobs.update, job["id"], "pushed", pr_url=pull["url"])
+        await self._request_review(job, pull)
 
-    def _request_review(self, job, pull):
+    async def _request_review(self, job, pull):
         """Check the whole PR again, unless account coverage already reviews new commits."""
         automatic = self.store.get(ACCOUNT) and self.store.get(AUTO_SINCE) is not None
         if automatic and pull.get("isDraft") is False:
             note = "An automatic review of the new commit follows."
         else:
             try:
-                request = self.jobs.requests.enqueue(job["repository"], job["number"])
+                request = await retry_write(self.jobs.requests.enqueue, job["repository"], job["number"])
                 note = f"Review {request['id']} of the new commit is queued."
             except (ValueError, sqlite3.Error):
                 note = "Request another review to check the new commit."
         # The commit is already public. A failure to save this note must not change the outcome.
         try:
-            self.jobs.update(job["id"], "pushed", review_note=note)
+            await retry_write(self.jobs.update, job["id"], "pushed", review_note=note)
         except sqlite3.Error:
             pass

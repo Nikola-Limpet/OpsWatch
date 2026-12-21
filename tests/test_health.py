@@ -339,3 +339,48 @@ def test_health_checks_advisory_age_only_after_scan_use_and_watches_pending_deli
     monkeypatch.setattr("opswatch.security_scan.database_updated", lambda: time.time() - 49 * 3600)
     assert health_report(config)["problems"][-1] == {"check": "scan-db", "status": "stale"}
     assert list(store.db.iterdump()) == before
+
+
+def test_bridge_missing_stale_and_failing_checks_are_local_and_sanitized(workspace, monkeypatch):
+    config, store = workspace
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", "https://private.invalid")
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "missing"}]
+    monkeypatch.delenv("OPSWATCH_RELAY_URL")
+    store.set("cloud_bridge_heartbeat", time.time() - 300)
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "stale"}]
+    store.set("cloud_bridge_heartbeat", time.time())
+    store.set("cloud_bridge_last_error", {"code": "private-marker"})
+    assert health_report(config)["problems"] == [{"check": "cloud_bridge", "status": "sync_failed"}]
+
+
+def test_health_counts_failed_delivery_and_current_discovery_only(workspace):
+    config, store = workspace
+    store.set("auto_review_since", 42)
+    store.set("review_heartbeat", time.time())
+    store.set("auto_review_scan", {"since": 42, "failed": 3})
+    with store.db as db:
+        db.execute("CREATE TABLE pr_reviews(status TEXT,comment_status TEXT)")
+        db.execute("INSERT INTO pr_reviews VALUES ('passed','failed')")
+    assert health_report(config)["problems"] == [
+        {"check": "review_delivery", "status": "failed", "count": 1},
+        {"check": "auto_reviews", "status": "failed", "count": 3},
+    ]
+    store.set("auto_review_since", 43)
+    assert len(health_report(config)["problems"]) == 1
+
+
+@pytest.mark.parametrize("age, running", [(45, False), (10, True), (-10, False)])
+def test_studio_readiness_matches_dashboard_with_queued_work(workspace, age, running):
+    from opswatch.studio import Studio
+
+    config, store = workspace
+    Studio(config, store)
+    store.set("studio_heartbeat", time.time() - age)
+    with store.db as db:
+        db.execute(
+            "INSERT INTO studio_jobs(id,status,created,updated,document,private) "
+            "VALUES ('one','queued',1,1,'{}','{}')"
+        )
+    assert (snapshot(config)["studio_worker"]["status"] == "running") is running
+    assert (studio_snapshot(config)["worker"]["status"] == "running") is running
+    assert (health_report(config)["status"] == "ok") is running

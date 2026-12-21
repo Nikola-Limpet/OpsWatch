@@ -9,9 +9,9 @@ from io import StringIO
 from pathlib import Path
 from typing import NamedTuple
 
+from .redact import _DATABASE_URL, _JWT, SECRET_KEY, redact_diff, redact_text
 from .redact import KEY_BOUNDARY as _KEY_BOUNDARY
 from .redact import PROVIDER_TOKEN as _TOKEN
-from .redact import SECRET_KEY, redact_diff, redact_text
 from .review_batches import HUNK, MAX_DIFF_BYTES, MAX_PATCH_BYTES, diff_lines, pack_files
 
 _PROVIDER_TOKEN = re.compile(_TOKEN.pattern.encode())
@@ -35,7 +35,7 @@ def credential_lines(path: Path):
                 yield line
 
 
-_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?[ \t]*[=:][ \t]*""")
+_FIELD = re.compile(r"""(?<![\w.-])([\w.-]+)["']?\??[ \t]*[=:][ \t]*""")
 # Only a self-contained, single-line value may be hidden one line at a time.
 _SCALAR = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*'|[\w./+~-]+)[,;]?[ \t]*""")
 _PATH = re.compile(
@@ -132,24 +132,43 @@ def _generated_kind(block):
 
 _YAML = re.compile(r"\.ya?ml(?:[.\s]|$)", re.I)
 _IDENT = r"[A-Za-z_]\w*"
-_TYPE = r"(?:str|bytes|int|bool|float|None)(?: *\| *None)?"
+_PY_NAME = r"(?:str|bytes|int|bool|float|list|dict|tuple|(?:[a-z_]\w*\.)*[A-Z]\w*)"
+_PY_TYPE = rf"{_PY_NAME}(?:\[{_PY_NAME}(?: *, *{_PY_NAME})*\])?"
+_TYPE = rf"{_PY_TYPE}(?: *\| *{_PY_TYPE})*"
 _PARAM = rf"{_IDENT}(?: *: *{_TYPE})?"
 _REFERENCE = re.compile(
     rf"(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *\)(?: *-> *{_TYPE})? *:"
-    rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?"
+    rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?,?"
+    rf"|(?:async +)?def +{_IDENT}\( *{_PARAM}(?: *, *{_PARAM})* *,"
     rf"|(?:if|elif) +{_IDENT} *[!=]= *{_IDENT} *:"
     rf"""|{_IDENT} *= *{_IDENT}\.headers\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)"""
     rf"""|cookie *= *f(['"])sid=\{{{_IDENT}\}}\2"""
 )
 
 
-def _python_reference(line):
+_JS_NAME = r"(?:string|number|boolean|unknown|void|null|undefined|[A-Z]\w*)"
+_JS_TYPE = rf"{_JS_NAME}(?:<{_JS_NAME}>)?(?:\[\])?(?: *\| *{_JS_NAME})*"
+_JS_FIELD = rf"{_IDENT}\?? *: *{_JS_TYPE}"
+_JS_PARAMS = rf"{_JS_FIELD}(?: *, *{_JS_FIELD})*"
+_JS_REFERENCE = re.compile(
+    rf"(?:export +)?(?:async +)?function +{_IDENT}\( *{_JS_PARAMS} *\)(?: *: *{_JS_TYPE})? *[{{;]"
+    rf"|(?:export +)?(?:const|let) +{_IDENT} *= *(?:async +)?\( *{_JS_PARAMS} *\) *=> *\{{"
+    rf"|(?:export +)?(?:interface +{_IDENT}|type +{_IDENT} *=) *\{{ *"
+    rf"{_JS_FIELD}(?: *[;,] *{_JS_FIELD})* *[;,]? *\}};?"
+    rf"|(?:readonly +)?{_JS_FIELD}[;,]?"
+    rf"|(?:(?:const|let|var) +)?{_IDENT}(?: *: *{_JS_TYPE})? *= *(?:{_IDENT}\.)?headers"
+    r"""(?:\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)|"""
+    r"""\[(['"])(?i:authorization|cookie|x-api-key)\2\]|\.authorization);?"""
+)
+
+
+def _code_reference(line, pattern):
     # Exact shapes only. Never exempt a freely chosen literal, comment, default argument,
     # expression continuation or anything matched by a separate credential detector.
     code = line[1:].strip() if line.startswith(("+", "-", " ")) else line.partition("@@ ")[2]
     if line.startswith("@@"):
         code = code.partition("@@ ")[2].strip()
-    return len(code) <= 512 and _REFERENCE.fullmatch(code) and redact_diff(line, fields=False) == line
+    return len(code) <= 512 and pattern.fullmatch(code) and redact_diff(line, fields=False) == line
 
 
 class ReviewInput(NamedTuple):
@@ -266,6 +285,7 @@ def _safe_file(block):
         path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
     )
     python_file = all(path.endswith((".py", ".pyi")) for path in paths)
+    reference = _REFERENCE if python_file else _JS_REFERENCE if js_file else None
     hidden = 0
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
@@ -276,7 +296,7 @@ def _safe_file(block):
         change = content.startswith((" ", "+", "-")) and not content.startswith(("--- ", "+++ "))
         if change and content.startswith("+"):
             added = True
-        if (line != clean or _sensitive(content)) and not (python_file and _python_reference(line)):
+        if (line != clean or _sensitive(content)) and not (reference and _code_reference(line, reference)):
             if not change or _ambiguous_value(content, yaml_file):
                 return "", 0
             lines.write(content[0] + _OMITTED + ("\n" if line.endswith("\n") else ""))
@@ -292,6 +312,16 @@ def _safe_file(block):
     if not added and not visible_deletion and not _METADATA_CHANGE.search(block):
         return "", 0
     return lines.getvalue(), hidden
+
+
+def _credential_indicator(line):
+    if _TOKEN.search(line) or _KEY_BOUNDARY.search(line) or _JWT.search(line):
+        return True
+    for match in _DATABASE_URL.finditer(line):
+        authority = match[0].partition("://")[2].partition("/")[0]
+        if "@" in authority or re.search(r"(?i)[?&](?:password|passwd|token)=", match[0]):
+            return True
+    return False
 
 
 def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
@@ -319,7 +349,7 @@ def prepare_review(patch: str, *, allow_partial: bool) -> ReviewInput:
         if not safe or hidden:
             # Only count strong indicators in additions. Never expose the file, line or value.
             flagged_files += any(
-                line.startswith("+") and (_TOKEN.search(line) or _KEY_BOUNDARY.search(line))
+                line.startswith("+") and _credential_indicator(line)
                 for line in diff_lines(block)
                 if not line.startswith("+++ ")
             )

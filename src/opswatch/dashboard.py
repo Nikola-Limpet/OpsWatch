@@ -25,7 +25,15 @@ from .cloud_store import RelayError
 from .config import Config
 from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
-from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent, recent_sample
+from .health import (
+    REPAIR_TIMEOUT,
+    STUDIO_TIMEOUT,
+    applicable,
+    monitor_status,
+    periodic,
+    recent,
+    recent_sample,
+)
 from .nightly_links import attach_threads
 from .redact import sanitize
 from .repair_feedback import check_label
@@ -452,7 +460,7 @@ def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
         "repair_worker": _worker_status(worker_heartbeat, now),
         "review_worker": _worker_status(state.get("review_heartbeat"), now),
         # The same limit as studio_snapshot, so two pages never disagree.
-        "studio_worker": _worker_status(state.get("studio_heartbeat"), now, 30),
+        "studio_worker": _worker_status(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT),
         "summary": summary,
         "services": services,
         "projects": _project_groups(config, services),

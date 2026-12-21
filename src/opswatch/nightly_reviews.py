@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-from pathlib import Path
 
+from .nightly import check_cli, cli_path, desktop_env
 from .nightly_links import watch_start
 from .process import run
+
+DESKTOP_WARNING = "A desktop turn may still be running. Check Nightly before retrying."
 
 
 def review_runner(default, title: str, links=None):
@@ -20,7 +23,32 @@ class NightlyReviews:
         self.links = links
         self.project = project
         self.title = title
-        self.threads: dict[str, str] = {}
+        self.threads: set[str] = set()
+        self.ready = False
+        self.calls = {"bugs": 0, "quality": 0}
+
+    async def check_ready(self):
+        self.ready = False
+        await check_cli(run)
+        try:
+            rows = json.loads(await self._command("thread", "list", "--project", self.project, "--json"))
+            if isinstance(rows, list) and all(
+                isinstance(row, dict) and row.get("projectId") == self.project for row in rows
+            ):
+                self.ready = True
+                return
+        except (ValueError, OSError, RuntimeError):
+            pass
+        raise ValueError("Cannot reach the configured T3 Code Nightly review project.")
+
+    async def _command(self, *args, message=None, timeout=30):
+        return await run(
+            [str(cli_path()), *args],
+            env=desktop_env(),
+            stdin=message,
+            timeout=timeout,
+            failure_summary=lambda _: "Nightly review failed",
+        )
 
     async def _verify(self, command, role, identity, model):
         state = json.loads(await command("thread", "show", identity, "--messages", "0", "--json"))
@@ -38,41 +66,35 @@ class NightlyReviews:
         ):
             raise ValueError("Unexpected Nightly reviewer state")
         if self.links:
-            self.links.record(role, thread)
+            await self.links.record(role, thread)
 
     async def review(self, role, prompt, schema, model, config):
-        cli = str(Path.home() / ".t3/bin/t3")
-        env = {key: os.environ[key] for key in ("HOME", "PATH", "USER", "LANG") if key in os.environ}
+        async with asyncio.timeout(config.repair.timeout_seconds):
+            if not self.ready:
+                await self.check_ready()
+            return await self._turn(role, prompt, schema, model, config)
 
+    async def _turn(self, role, prompt, schema, model, config):
         async def command(*args, message=None):
-            return await run(
-                [cli, *args],
-                env=env,
-                stdin=message,
-                timeout=config.repair.timeout_seconds if message else 30,
-                failure_summary=lambda _: "Nightly review failed",
+            return await self._command(
+                *args, message=message, timeout=config.repair.timeout_seconds if message else 30
             )
 
-        previous = self.threads.get(role)
-        if previous:
-            await self._verify(command, role, previous, model)
-            args = ["send", previous]
-        else:
-            if "nightly" not in await command("--version"):
-                raise RuntimeError("Nightly CLI required")
-            label = {"bugs": "Bug review", "quality": "Quality & security review"}[role]
-            args = [
-                "start",
-                self.project,
-                "--title",
-                f"{label} · {self.title}",
-                "--provider",
-                "codex",
-                "--model",
-                model,
-                "--option",
-                f"reasoningEffort={config.agent.reasoning}",
-            ]
+        # A fresh context per call keeps prior diffs out of later batches and corrections.
+        self.calls[role] += 1
+        label = {"bugs": "Bug review", "quality": "Quality & security review"}[role]
+        args = [
+            "start",
+            self.project,
+            "--title",
+            f"{label} · {self.title} · Call {self.calls[role]}",
+            "--provider",
+            "codex",
+            "--model",
+            model,
+            "--option",
+            f"reasoningEffort={config.agent.reasoning}",
+        ]
         async with watch_start(self.links, command, args, role, model):
             result = json.loads(
                 await command(
@@ -94,10 +116,8 @@ class NightlyReviews:
         if not isinstance(result, dict) or result.get("status") != "completed":
             raise ValueError("Incomplete Nightly review")
         identity = result.get("threadId")
-        if not isinstance(identity, str) or not identity or (previous and previous != identity):
+        if not isinstance(identity, str) or not identity or identity in self.threads:
             raise ValueError("Unexpected Nightly review thread")
+        self.threads.add(identity)
         await self._verify(command, role, identity, model)
-        if any(other != role and thread == identity for other, thread in self.threads.items()):
-            raise ValueError("Review roles require separate threads")
-        self.threads[role] = identity
         return result.get("output")

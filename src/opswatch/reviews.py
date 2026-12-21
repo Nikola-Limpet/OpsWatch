@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
+from contextlib import nullcontext
+from dataclasses import asdict
 
 import yaml
 
@@ -27,6 +30,7 @@ from .redact import sanitize
 from .repairs import DailyLimitReached, _github_environment, repair_environment
 from .repository_scans import scan_snapshot
 from .review_fetch import Revision, fetch_diff
+from .review_metrics import ReviewMetrics
 from .reviewers import review_patch, review_preferences, review_status
 from .storage import Store, write_row
 
@@ -189,6 +193,7 @@ class PullRequests:
                 "base_sha": "TEXT",
                 "started": "REAL",
                 "review_progress": "TEXT",
+                "metrics": "TEXT",
                 "publish": "INTEGER DEFAULT 0",
                 "comment_status": "TEXT",
                 "comment_url": "TEXT",
@@ -311,8 +316,11 @@ class PullRequests:
         if not isinstance(repository, str) or type(number) is not int or not 1 <= number <= 999999999:
             raise ValueError("Choose a repository and a valid pull request number")
         now = time.time()
-        with self.db as db:
-            db.execute(BEGIN_IMMEDIATE)
+        # Discovery owns the entire inventory, reservations and scan receipt transaction.
+        nested = self.db.in_transaction
+        with nullcontext(self.db) if nested else self.db as db:
+            if not nested:
+                db.execute(BEGIN_IMMEDIATE)
             repo, limit = self.destination(repository)
             publish = bool(
                 auto_since is not None
@@ -407,7 +415,10 @@ class PullRequests:
 
     async def _revision(self, job, args, env):
         self._check_request(job)
-        fields = "url,state,isDraft,baseRefName,baseRefOid,headRefOid,changedFiles,additions,deletions"
+        fields = (
+            "url,state,isDraft,baseRefName,baseRefOid,headRefOid,"
+            "changedFiles,additions,deletions,isCrossRepository"
+        )
         info = json.loads(await run(["gh", "pr", "view", *args, "--json", fields], env=env, timeout=60))
         expected = f"https://github.com/{job['github']}/pull/{job['number']}"
         if (
@@ -422,6 +433,8 @@ class PullRequests:
             or not all(re.fullmatch("[a-f0-9]{40}", str(info.get(k))) for k in ("headRefOid", "baseRefOid"))
         ):
             raise ValueError("Expected an open PR targeting the configured base branch")
+        if os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT") and info.get("isCrossRepository") is not False:
+            raise ValueError("Nightly reviews require a verified same-repository PR. Forks are unsupported.")
         if job["auto_since"] is not None and info.get("isDraft") is not False:
             raise _DraftPull("Automatic reviews require a PR ready for review.")
         if job["expected_head"] and info["headRefOid"] != job["expected_head"]:
@@ -448,6 +461,8 @@ class PullRequests:
         identity = int(job["id"][3:])
         error, status, reviews = None, "blocked", []
         started = False
+        metrics = ReviewMetrics()
+        began = time.monotonic()
         try:
             revision, patch = await self._fetch_patch(job, args, env)
             model = codex_model(self.config, self.store)
@@ -483,6 +498,7 @@ class PullRequests:
                 before_start=begin_review,
                 allow_partial=True,
                 on_progress=progress,
+                metrics=metrics,
             )
             if await self._revision(job, args, env) != revision:
                 raise ValueError("PR changed during review. Request a new review.")
@@ -499,12 +515,21 @@ class PullRequests:
             # or trigger another paid run. Diagnostics may include private source.
             status, error, reviews = "blocked", "The review could not finish. Request a new review.", []
         finally:
+            metrics.elapsed_ms = round((time.monotonic() - began) * 1000)
             await write_row(
                 self.db,
-                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,"
+                "UPDATE pr_reviews SET status=?,updated=?,reviews=?,error=?,metrics=?,"
                 "comment_status=CASE WHEN publish=1 THEN ? ELSE comment_status END "
                 "WHERE id=? AND status='reviewing'",
-                (status, time.time(), json.dumps(reviews), error, _delivery(job, status), identity),
+                (
+                    status,
+                    time.time(),
+                    json.dumps(reviews),
+                    error,
+                    json.dumps(asdict(metrics)) if status != "queued" else None,
+                    _delivery(job, status),
+                    identity,
+                ),
             )
 
     def _failure(self, job, started, exc):

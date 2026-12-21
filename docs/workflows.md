@@ -66,7 +66,7 @@ recovery requires enough consecutive qualifying intervals below or at the thresh
 ## Review code on this machine
 
 The repair worker checks its own fixes. A [dedicated review worker](../README.md#pull-request-reviews)
-handles open PRs independently. Each batch runs two Codex processes concurrently in separate
+handles open PRs independently. By default, each batch runs two Codex processes in separate
 temporary directories. One checks behavior and the other checks defensive controls, code
 quality and test coverage.
 Set `repair.model` to the Codex model you want for reviews and repairs. If you omit it,
@@ -79,6 +79,9 @@ The workers check for a saved Codex login or a configured `CODEX_API_KEY` before
 Only Codex receives that key. Repository setup, configured checks, Git and GitHub CLI
 commands use separate environments. A local check cannot verify a key or model entitlement
 with the provider. The first inference does that.
+With [Nightly routing](../README.md#open-a-thread-in-t3-code-nightly), the worker checks the
+desktop CLI and review project before reserving a daily slot. It refuses fork PRs.
+Desktop turns have full access. Use only repositories and changes you trust.
 Inference sends the diff and relevant context to the Codex provider. Only enable repositories
 you can share with it.
 
@@ -90,7 +93,8 @@ decorators such as `@pytest.mark.parametrize` visible. A sensitive argument stil
 the entire line. The worker omits credential files, files with ambiguous multiline values,
 private keys, binary data or unreadable text. It also excludes cloud credential files such
 as `.aws/credentials`, `.docker/config.json` and `.kube/config`. An added line matching
-a recognized provider token or private key marker raises a warning with only the number
+a recognized provider token, private key marker, JWT or database URL containing
+credentials raises a warning with only the number
 of affected files. Ordinary masking and removal of old credentials do not by themselves
 raise this warning. Inspect the flagged additions privately. The filter cannot recognize
 every possible secret. Keep credentials out of source control.
@@ -157,7 +161,7 @@ changes, untracked files and past commits are outside this check.
 | Check | How to read it |
 | --- | --- |
 | Possible credentials | Trivy rules and a separate local check for provider tokens and private key headers. Review the indicated location privately. Test fixtures can match. Rotate any confirmed exposed credentials. |
-| Workflows | Checks workflow and composite-action YAML for mutable external actions, missing token permissions, `write-all`, privileged PR triggers and event data interpolated into shell steps. Review the flagged context before changing permissions. Unsupported workflows are reported as incomplete. |
+| Workflows | Checks workflow and composite-action YAML for mutable external and Docker actions, missing token permissions, broad write grants, privileged PR and `workflow_run` triggers and event data interpolated into shell steps. Review the flagged context before changing permissions. Unsupported workflows are reported as incomplete. |
 | Infrastructure | Trivy's embedded checks assess recognized configuration files such as Dockerfiles and Kubernetes manifests. Zero targets means no configuration files were reported. |
 | Dependencies | Trivy checks resolved versions in recognized nested lockfiles and manifests against its local database. Development dependencies are requested where supported. Counts are package entries, including recorded transitive versions, and can repeat across inputs. |
 
@@ -174,6 +178,9 @@ The scanner runs offline in a Bubblewrap namespace with read-only inputs and a p
 temporary home. It disables project Trivy configuration, ignore files, telemetry and
 automatic updates. Use `opswatch scan-db` to request the public advisory database or
 `opswatch scan-repo . --refresh-db` to refresh missing or stale data before a scan.
+For [daily refreshes](../README.md#repository-security), the optional systemd user timer
+runs only `opswatch scan-db`. It catches up after downtime and adds up to 30 minutes
+of jitter. Disable it with `systemctl --user disable --now opswatch-scan-db.timer`.
 Once a dashboard scan is queued, `opswatch health` also reports missing or stale data. OpsWatch
 stores the data under `$XDG_CACHE_HOME/opswatch/trivy` or `~/.cache/opswatch/trivy`.
 Missing data or a database over 48 hours old produces partial coverage. Missing scanner

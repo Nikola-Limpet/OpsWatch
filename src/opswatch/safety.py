@@ -108,6 +108,16 @@ def _target_findings(config: Config, targets: list[Target], live: bool):
             yield _finding("block_token_missing", "Set the firewall webhook token or use dry run.", target.id)
 
 
+def _login_redirect(location):
+    try:
+        url = urlsplit(location)
+    except ValueError:
+        return False
+    if url.scheme and url.scheme != "https":
+        return False
+    return any(part.casefold() in {"login", "signin", "sign-in", "sso"} for part in url.path.split("/"))
+
+
 def _relay_checks():
     try:
         origin = relay_origin(os.environ.get("OPSWATCH_RELAY_URL", ""))
@@ -116,17 +126,24 @@ def _relay_checks():
         return
     for label, path in (("dashboard", "/"), ("snapshot", "/api/snapshot")):
         # Never use bridge headers, prior cookies, environment proxies, or redirect destinations.
-        # The status is sufficient. Do not load or log dashboard data or browser tokens.
+        # Inspect status and redirect shape only. Never retain the destination or read the body.
         try:
             with httpx.stream(
                 "GET", origin + path, follow_redirects=False, trust_env=False, timeout=5
             ) as response:
                 status = response.status_code
+                location = response.headers.get("location", "")
         except (httpx.HTTPError, httpx.InvalidURL):
             status = None
         if status in {401, 403}:
             continue
-        if status and 200 <= status < 300:
+        if status in {301, 302, 303, 307, 308} and _login_redirect(location):
+            yield _finding(
+                "relay_login_redirect",
+                "Possible sign-in redirect. Anonymous denial remains unverified. Check SSO protection.",
+                label,
+            )
+        elif status and 200 <= status < 300:
             yield _finding(
                 "relay_access",
                 "An anonymous request succeeded. Verify access protection on all dashboard deployments.",
@@ -148,6 +165,17 @@ def safety_report(config: Config, *, check_relay: bool = False) -> dict:
         *_ingest_findings(config, targets, controls["ingest"] == "network"),
         *_target_findings(config, targets, controls["blocking_policy"] == "live"),
     ]
+    for route, active in (
+        ("nightly_coding", os.environ.get("OPSWATCH_CODING_BACKEND") == "t3-nightly"),
+        ("nightly_reviews", os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT")),
+    ):
+        if active:
+            findings.append(
+                _finding(
+                    route,
+                    "Nightly uses desktop full-access and prompt-only isolation. Use trusted inputs only.",
+                )
+            )
     if config.repair.enabled:
         try:
             codex_model(config)

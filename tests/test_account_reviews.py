@@ -708,3 +708,35 @@ async def test_failed_delivery_details_are_bounded_without_losing_the_total(acco
     assert data["review_failed_deliveries"] == 60
     assert [row["number"] for row in data["pr_reviews"]] == list(range(70, 50, -1))
     assert jobs.db.execute("SELECT count(*) FROM pr_reviews").fetchone()[0] == 60
+
+
+async def test_busy_account_scan_commits_heads_reservations_and_receipt_together(account, transient_writer):
+    jobs, repos, query = account
+    set_head(repos)
+    transient_writer(jobs.store)
+    await asyncio.wait_for(scan(jobs), 4)
+    assert query.await_count == 2  # activation plus a single inventory
+    assert jobs.store.get("review_heads")[FIRST + "#10"][0] == NEW
+    assert jobs.store.get("auto_review_scan")["queued"] == 1
+    assert jobs.claim()["expected_head"] == NEW
+
+
+async def test_scan_receipt_failure_rolls_back_heads_and_queue(account, monkeypatch):
+    import sqlite3
+
+    from opswatch import account_reviews
+
+    jobs, repos, _ = account
+    set_head(repos)
+    write = account_reviews._write
+
+    def fail(db, name, value):
+        if name == account_reviews.SCAN:
+            raise sqlite3.OperationalError("disk full")
+        write(db, name, value)
+
+    monkeypatch.setattr(account_reviews, "_write", fail)
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        await scan(jobs)
+    assert jobs.store.get("review_heads")[FIRST + "#10"][0] == OLD
+    assert jobs.claim() is None

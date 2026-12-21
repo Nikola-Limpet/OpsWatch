@@ -77,13 +77,13 @@ async def test_live_thread_is_visible_in_local_api_before_review_finishes(tmp_pa
         assert "app.t3.codes" not in response.text
 
 
-def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_path):
+async def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_path):
     with closing(Store(tmp_path)) as store:
-        ThreadLinks(store, "FX-0001").record("coding", ROW)
-        ThreadLinks(store, "RF-0001").record("quality", ROW)
-        ThreadLinks(store, "RF-0001", 2).record("bugs", ROW)
-        ThreadLinks(store, "PR-0001").record("quality", ROW)
-        ThreadLinks(store, "PR-0002").record("quality", ROW)
+        await ThreadLinks(store, "FX-0001").record("coding", ROW)
+        await ThreadLinks(store, "RF-0001").record("quality", ROW)
+        await ThreadLinks(store, "RF-0001", 2).record("bugs", ROW)
+        await ThreadLinks(store, "PR-0001").record("quality", ROW)
+        await ThreadLinks(store, "PR-0002").record("quality", ROW)
     with closing(Store(tmp_path)) as store:
         repairs = [{"id": "RF-0001"}]
         reviews = [{"id": "PR-0001", "fix": {"job": {"id": "FX-0001"}}}, {"id": "PR-0003"}]
@@ -94,12 +94,12 @@ def test_job_role_and_round_survive_restart_without_mixing_fix_and_review(tmp_pa
         assert "nightly_threads" not in reviews[1]
 
 
-def test_ignore_malformed_destinations_and_corrupt_metadata(tmp_path):
+async def test_ignore_malformed_destinations_and_corrupt_metadata(tmp_path):
     with closing(Store(tmp_path)) as store:
         links = ThreadLinks(store, "RF-0001")
         for url in ("https://other/threads/" + PATH, ROW["link"] + "?prompt=bad", ROW["link"] + "/../"):
-            links.record("coding", {**ROW, "link": url})
-        links.record("coding", {**ROW, "threadId": "mcp:" + ENV})
+            await links.record("coding", {**ROW, "link": url})
+        await links.record("coding", {**ROW, "threadId": "mcp:" + ENV})
         assert store.get(links.key) is None
         store.set(links.key, {"coding": PATH + "#fragment", "private": PATH, "quality": ["bad"]})
         store.db.execute("INSERT INTO state VALUES ('nightly_threads:PR-0001','broken')")
@@ -120,6 +120,7 @@ async def test_rapid_review_completion_records_verified_thread_even_without_disc
         cli = AsyncMock(
             side_effect=[
                 "v1-nightly",
+                "[]",
                 json.dumps(
                     {"threadId": ROW["threadId"], "status": "completed", "output": {"verdict": "pass"}}
                 ),
@@ -129,7 +130,7 @@ async def test_rapid_review_completion_records_verified_thread_even_without_disc
         monkeypatch.setattr(nightly_reviews, "run", cli)
         await runner.review("bugs", "test", tmp_path / "schema.json", "model", Config())
         assert store.get("nightly_threads:PR-0001") == {"bugs": PATH}
-        assert cli.await_count == 3
+        assert cli.await_count == 4
 
 
 async def test_ambiguous_active_threads_do_not_produce_a_guess(tmp_path, monkeypatch):
@@ -140,3 +141,11 @@ async def test_ambiguous_active_threads_do_not_produce_a_guess(tmp_path, monkeyp
         links = ThreadLinks(store, "PR-0001")
         await links.discover(command, "project", ROW["title"], "bugs", "model")
         assert store.get(links.key) is None
+
+
+async def test_busy_link_save_keeps_both_roles(tmp_path, transient_writer):
+    with closing(Store(tmp_path)) as store:
+        links = ThreadLinks(store, "PR-0001")
+        transient_writer(store)
+        await asyncio.gather(links.record("bugs", ROW), links.record("quality", ROW))
+        assert store.get(links.key) == {"bugs": PATH, "quality": PATH}

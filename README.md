@@ -227,7 +227,9 @@ review round has its own links. Jobs without a recorded thread have no links.
 For desktop routing, install Nightly’s bundled CLI at `~/.t3/bin/t3` and keep the app
 running. Set `OPSWATCH_CODING_BACKEND=t3-nightly` on the repair worker for coding.
 Set `OPSWATCH_NIGHTLY_REVIEW_PROJECT` to the ID of a dedicated empty Nightly project
-on both workers for reviews. Restart the affected workers when idle.
+on both workers for reviews. Nightly refuses fork PRs and PRs whose origin cannot
+be verified. Each reviewer starts a fresh thread per batch and citation retry.
+The local dashboard links to the latest thread per role and round. Restart the affected workers when idle.
 
 Nightly runs with full desktop access and retains prompts in thread history. The
 diff-only review instructions do not enforce a read-only sandbox. A worker timeout
@@ -283,6 +285,13 @@ wait for capacity. Run
 [review workflow](docs/workflows.md#review-code-on-this-machine) for mapped repositories,
 drafts, revision checks and delivery retries.
 
+For local performance data, `opswatch health --json` includes `review_metrics` once
+a PR review finishes. Totals cover up to 1,000 recent requests, including blocked
+requests. Divide `elapsed_ms` by `reviews` for mean worker time including GitHub
+reads. `batches` and `calls` count attempts, including failed reviewer calls.
+`citation_retries`, `citation_successes` and `over_budget` count extra attempts,
+accepted corrections and batch-limit rejections. These counts stay local.
+
 ## Repository security
 
 Open **Agent reviews → Repository security**, choose a repository and click **Scan repository**.
@@ -305,6 +314,10 @@ run these commands to check the latest local commit.
 uv run opswatch scan-db
 uv run opswatch scan-repo .
 ```
+
+For optional daily updates on Linux, run `opswatch install-scan-db-timer`, then
+`systemctl --user daemon-reload` and `systemctl --user enable --now opswatch-scan-db.timer`.
+The installer only writes the user units.
 
 Local path scans print a report without needing a monitor configuration. For machine-readable
 results use `opswatch scan-repo /path/to/repo --json`. Exit status 0 means no findings in the
@@ -424,6 +437,10 @@ uv run pytest -q
 uv run ruff check src scripts tests api
 uv run ruff format --check src scripts tests api
 ```
+
+With Chrome installed, `npm run smoke --prefix frontend` checks the built dashboard
+at desktop and mobile widths against synthetic API responses. CI also runs the staged
+relay in a fresh Python environment with only the pinned runtime packages.
 
 Tests use temporary data and isolated fixtures. PostgreSQL relay integration tests are skipped unless `OPSWATCH_TEST_DATABASE_URL` points to a dedicated test database. Do not use a production database for tests.
 

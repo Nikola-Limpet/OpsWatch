@@ -17,12 +17,12 @@ QUIET_KINDS = {"application error", "security"}
 QUIET_SECONDS = 15 * 60
 
 
-async def retry_write(operation):
+async def retry_write(operation, /, *args, **kwargs):
     """Retry only a rolled-back SQLite transaction, never agent, GitHub or scanner work."""
     delay = 0.05
     while True:
         try:
-            return operation()
+            return operation(*args, **kwargs)
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                 raise
@@ -551,6 +551,20 @@ class Store:
                 (time.time(), target, action, json.dumps(sanitize(detail))),
             )
 
+    def _prune_links(self, cutoff):
+        for prefix, table in (("PR", "pr_reviews"), ("RF", "repair_jobs"), ("FX", "review_fixes")):
+            pattern = f"nightly_threads:{prefix}-*"
+            columns = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if not {"id", "updated"} <= columns:
+                self.db.execute("DELETE FROM state WHERE name GLOB ?", (pattern,))
+                continue
+            self.db.execute(
+                f"""DELETE FROM state WHERE name GLOB ? AND NOT EXISTS (
+                    SELECT 1 FROM {table} WHERE id=CAST(substr(state.name, ?) AS INTEGER)
+                    AND updated>=?)""",
+                (pattern, len(pattern), cutoff),
+            )
+
     def prune(self, retention_days: int):
         cutoff = time.time() - retention_days * 86400
         with self.db:
@@ -574,6 +588,11 @@ class Store:
                 (cutoff,),
             )
             self.db.execute("DELETE FROM incidents WHERE status='resolved' AND updated<?", (cutoff,))
+            self.db.execute(
+                "DELETE FROM state WHERE name GLOB 'notification:OW-*' AND NOT EXISTS "
+                "(SELECT 1 FROM incidents WHERE id=CAST(substr(state.name,17) AS INTEGER))"
+            )
+            self._prune_links(cutoff)
             self.db.execute("DELETE FROM audit WHERE created<?", (cutoff,))
             self.db.execute("DELETE FROM agent_runs WHERE created<?", (cutoff,))
             self.db.execute(

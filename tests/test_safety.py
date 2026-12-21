@@ -254,3 +254,47 @@ def test_dry_run_and_live_firewall_controls_have_distinct_review_steps(tmp_path,
     monkeypatch.setenv("TEST_FIREWALL_TOKEN", "private-marker")
     config.targets[1].enabled = False
     assert findings(config) == []
+
+
+async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, capsys):
+    from contextlib import closing
+
+    from opswatch.cli import execute, parser
+    from opswatch.storage import Store
+
+    monkeypatch.setenv("OPSWATCH_CODING_BACKEND", "t3-nightly")
+    monkeypatch.setenv("OPSWATCH_NIGHTLY_REVIEW_PROJECT", "private-marker")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(tmp_path)) as store:
+        warnings = [f for f in safety_report(config)["findings"] if f["check"].startswith("nightly_")]
+        assert {f["check"] for f in warnings} == {"nightly_coding", "nightly_reviews"}
+        assert all("full-access" in f["action"] and "prompt-only" in f["action"] for f in warnings)
+        await execute(parser().parse_args(["doctor"]), config, store)
+    text = capsys.readouterr().out
+    assert text.count("backend: t3-nightly") == 2
+    assert "~/.t3/bin/t3: missing" in text and "private-marker" not in text
+
+
+@pytest.mark.parametrize(
+    "location,check",
+    [
+        ("https://id.invalid/sso/login?state=private", "relay_login_redirect"),
+        ("/login?next=private", "relay_login_redirect"),
+        ("https://id.invalid/page?next=/login", "relay_unverified"),
+        ("https://[invalid", "relay_unverified"),
+    ],
+)
+def test_login_redirect_is_distinct_but_never_proves_denial(tmp_path, monkeypatch, location, check):
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", "https://example.invalid")
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert not kwargs["follow_redirects"]
+        yield httpx.Response(302, headers={"location": location})
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    report = safety_report(Config(data_dir=str(tmp_path)), check_relay=True)
+    assert report["status"] == report["controls"]["relay"] == "review"
+    assert [item["check"] for item in report["findings"]] == [check, check]
+    assert location not in json.dumps(report)

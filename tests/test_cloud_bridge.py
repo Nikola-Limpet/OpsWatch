@@ -1025,3 +1025,29 @@ async def test_repository_scan_relay_has_no_path_or_command_input_and_returns_su
         assert receipt["state"] == "done" and receipt["result"]["summary_only"]
         view = (await client.get("/api/snapshot")).json()
         assert view["repository_scans"] == [receipt["result"]] and not view["pr_reviews"]
+
+
+async def test_sync_persists_sanitized_error_and_clears_it_on_recovery(workspace, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    request = httpx.Request("POST", "https://example.invalid/private")
+    failed = httpx.HTTPStatusError("private-marker", request=request, response=httpx.Response(503))
+    monkeypatch.setattr(worker, "exchange", AsyncMock(side_effect=[failed, {"acknowledged": []}]))
+    assert not await worker.sync_once()
+    assert store.get("cloud_bridge_heartbeat") == 1000
+    assert store.get("cloud_bridge_last_error") == {"at": 1000, "code": "http_503"}
+    assert await worker.sync_once()
+    assert store.get("cloud_bridge_last_error") is None
+
+
+async def test_an_oversized_snapshot_does_not_look_like_healthy_sync(workspace, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    _, config, store = workspace
+    worker = bridge(config, store, None)
+    monkeypatch.setattr("opswatch.cloud_bridge.relay_snapshot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "exchange", AsyncMock(return_value={"acknowledged": []}))
+    assert await worker.sync_once()  # Still poll for commands.
+    assert store.get("cloud_bridge_last_error") == {"at": 1000, "code": "snapshot_too_large"}

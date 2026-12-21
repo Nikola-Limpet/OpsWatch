@@ -14,6 +14,7 @@ import math
 import os
 import re
 import signal
+import sqlite3
 import time
 from pathlib import Path
 from uuid import UUID
@@ -31,7 +32,7 @@ from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
 from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
 from .selection import set_selection
-from .storage import Store
+from .storage import Store, retry_write
 from .studio_protocol import READ_ACTIONS, validate_action
 
 log = logging.getLogger(__name__)
@@ -479,7 +480,20 @@ class CloudBridge:
         async with httpx.AsyncClient(trust_env=False) as client:
             return await request(client)
 
+    def _record_sync(self, code):
+        now = self.clock()
+        error = {"at": now, "code": code} if code else None
+        with self.store.db as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                [
+                    ("cloud_bridge_heartbeat", json.dumps(now)),
+                    ("cloud_bridge_last_error", json.dumps(error)),
+                ],
+            )
+
     async def sync_once(self) -> bool:
+        code = None
         try:
             # Only publication may use the last valid settings during a partial
             # edit. Every command reloads the file strictly before execution.
@@ -488,6 +502,8 @@ class CloudBridge:
             if self.clock() >= self.next_snapshot:
                 if (current := relay_snapshot(self.config, share_checks=self.share_checks)) is not None:
                     payload["snapshot"] = current
+                else:
+                    code = "snapshot_too_large"
             if (
                 self.publish_icons
                 and self.clock() >= self.next_icons
@@ -542,14 +558,28 @@ class CloudBridge:
                     if mutated and batch_index < 7
                     else None
                 )
+                if mutated and batch_index < 7 and current is None:
+                    code = "snapshot_too_large"
                 payload = {"snapshot": current} if current is not None else {}
             return True
         except Exception as error:
+            code = (
+                f"http_{error.response.status_code}"
+                if isinstance(error, httpx.HTTPStatusError)
+                else "sync_failed"
+            )
             status = f" HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
             log.warning(
                 "Cloud dashboard sync failed (%s%s). Retrying next poll.", type(error).__name__, status
             )
             return False
+        finally:
+            if not asyncio.current_task().cancelling():
+                try:
+                    async with asyncio.timeout(5):
+                        await retry_write(self._record_sync, code)
+                except (sqlite3.Error, TimeoutError):
+                    log.warning("Could not save cloud bridge health. Retrying next poll.")
 
     async def serve(self):
         lock_path = Path(self.config.data_dir) / "cloud-bridge.lock"

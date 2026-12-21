@@ -590,3 +590,44 @@ async def test_refresh_before_scan_is_opt_in_and_only_downloads_when_needed(monk
     updater.side_effect = None
     assert await scan_command(parser().parse_args([*cmd, "--refresh-db"])) == 2
     assert scan.await_count == 3 and "stale" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scope", ["contents", "packages", "id-token", "security-events"])
+def test_pr_write_scopes_and_global_write_grants(tmp_path, scope):
+    tree = make_tree(
+        tmp_path,
+        {
+            ".github/workflows/pull.yml": f"on: [push, pull_request]\npermissions: {{contents: read}}\n"
+            f"jobs:\n  build:\n    permissions: {{{scope}: write}}\n",
+            ".github/workflows/push.yml": f"on: push\npermissions: {{{scope}: write}}\n"
+            "jobs:\n  release:\n    permissions: {packages: write}\n",
+        },
+    )
+    result = summarize(DOCUMENT, tree, tmp_path, time.time())
+    assert [item["rule"] for item in result["findings"]] == ["CI-WRITE", "CI-WRITE"]
+
+
+def test_privileged_workflow_and_unpinned_docker_action(tmp_path):
+    tree = make_tree(
+        tmp_path,
+        {
+            ".github/workflows/downstream.yml": (
+                "on:\n  workflow_run:\n    workflows: [build]\npermissions: {}\njobs:\n  test:\n    steps:\n"
+                "      - uses: docker://alpine:latest\n"
+                "      - uses: docker://alpine@sha256:" + "d" * 64 + "\n"
+            )
+        },
+    )
+    result = summarize(DOCUMENT, tree, tmp_path, time.time())
+    assert {item["rule"]: item["line"] for item in result["findings"]} == {
+        "CI-WORKFLOW-RUN": 2,
+        "CI-DOCKER-PIN": 8,
+    }
+    assert result["finding_count"] == 2
+
+
+def test_own_ci_has_no_workflow_findings():
+    from opswatch.scan_workflows import workflow_findings
+
+    root = Path(__file__).resolve().parents[1]
+    assert list(workflow_findings(root, [".github/workflows/ci.yml"], str)) == []

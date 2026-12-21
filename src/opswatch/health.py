@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
 
 from .config import Config, Target
+from .review_metrics import recent_totals
 
 # The monitor runs its loop even between infrequent target checks.
 MONITOR_TIMEOUT = 180
 REPAIR_TIMEOUT = 60
-STUDIO_TIMEOUT = 60
+STUDIO_TIMEOUT = 30
+BRIDGE_TIMEOUT = 90
 
 
 def recent(timestamp: float | None, now: float, limit: int) -> bool:
@@ -89,7 +92,8 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 for name, value in db.execute(
                     "SELECT name, value FROM state WHERE name IN "
                     "('heartbeat', 'repair_heartbeat', 'review_heartbeat', 'auto_review_since', "
-                    "'studio_heartbeat', 'last_external_heartbeat', "
+                    "'studio_heartbeat', 'last_external_heartbeat', 'auto_review_scan', "
+                    "'cloud_bridge_heartbeat', 'cloud_bridge_last_error', "
                     "'telegram_unavailable', 'monitor_restart_required')"
                 )
             }
@@ -112,6 +116,12 @@ def _read_health_data(config: Config) -> tuple[dict, dict, int, int]:
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 if not columns:
                     continue
+                if table == "pr_reviews" and "metrics" in columns:
+                    state["review_metrics"] = recent_totals(db)
+                if table == "pr_reviews" and "comment_status" in columns:
+                    state["failed_comments"] = db.execute(
+                        "SELECT count(*) FROM pr_reviews WHERE comment_status='failed'"
+                    ).fetchone()[0]
                 extra = " OR comment_status='pending'" if "comment_status" in columns else ""
                 if db.execute(f"SELECT 1 FROM {table} WHERE status IN {statuses}{extra} LIMIT 1").fetchone():
                     state["review_work"] = True
@@ -170,6 +180,19 @@ def health_report(config: Config) -> dict:
     ):
         if enabled and not recent(state.get(key), now, limit):
             problems.append({"check": key, "status": "stale" if state.get(key) else "missing"})
+    if os.getenv("OPSWATCH_RELAY_URL") or "cloud_bridge_heartbeat" in state:
+        heartbeat = state.get("cloud_bridge_heartbeat")
+        if not recent(heartbeat, now, BRIDGE_TIMEOUT):
+            problems.append({"check": "cloud_bridge", "status": "stale" if heartbeat else "missing"})
+        if state.get("cloud_bridge_last_error"):
+            problems.append({"check": "cloud_bridge", "status": "sync_failed"})
+    if failures := state.get("failed_comments"):
+        problems.append({"check": "review_delivery", "status": "failed", "count": failures})
+    scan = state.get("auto_review_scan")
+    if isinstance(scan, dict) and scan.get("since") == state.get("auto_review_since"):
+        failed = scan.get("failed")
+        if type(failed) is int and failed > 0:
+            problems.append({"check": "auto_reviews", "status": "failed", "count": failed})
     if studio_work and not recent(state.get("studio_heartbeat"), now, STUDIO_TIMEOUT):
         status = "stale" if state.get("studio_heartbeat") else "missing"
         problems.append({"check": "studio_heartbeat", "status": status, "count": studio_work})
@@ -189,6 +212,7 @@ def health_report(config: Config) -> dict:
         "monitor": monitor,
         "enabled_targets": len(targets),
         "problems": problems,
+        **({"review_metrics": state["review_metrics"]} if state.get("review_metrics") else {}),
     }
 
 

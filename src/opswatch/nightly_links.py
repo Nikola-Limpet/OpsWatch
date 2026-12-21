@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from urllib.parse import quote
+
+from .storage import retry_write
 
 _UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 _PATH = re.compile(rf"{_UUID}/(?:mcp%3A)?{_UUID}")
@@ -34,18 +37,28 @@ class ThreadLinks:
         self.key = _PREFIX + ref
         self.suffix = "2" if round_number == 2 else ""
 
-    def record(self, role, row):
+    async def record(self, role, row):
         path = _path(row)
         if not path:
             return
+
+        def save():
+            with self.store.db as db:
+                db.execute("BEGIN IMMEDIATE")
+                links = self.store.get(self.key, {})
+                slot = role + self.suffix
+                if isinstance(links, dict) and links.get(slot) != path:
+                    db.execute(
+                        "INSERT OR REPLACE INTO state VALUES (?,?)",
+                        (self.key, json.dumps({**links, slot: path})),
+                    )
+
         try:
-            # A link must never change job status or cause an agent to run twice.
-            links = self.store.get(self.key, {})
-            slot = role + self.suffix
-            if isinstance(links, dict) and links.get(slot) != path:
-                self.store.set(self.key, {**links, slot: path})
-        except (sqlite3.Error, ValueError, RecursionError):
-            pass
+            # Link persistence is best effort and must never replay or stall an agent.
+            async with asyncio.timeout(3):
+                await retry_write(save)
+        except (TimeoutError, sqlite3.Error, ValueError, RecursionError) as error:
+            logging.getLogger(__name__).warning("Could not save Nightly link (%s)", type(error).__name__)
 
     async def discover(self, command, project, title, role, model):
         # --wait emits its receipt only at completion. During startup only accept
@@ -70,7 +83,7 @@ class ThreadLinks:
                     and datetime.fromisoformat(row["createdAt"]).timestamp() >= started
                 ]
                 if len(matches) == 1:
-                    self.record(role, matches[0])
+                    await self.record(role, matches[0])
                     return
             except (KeyError, TypeError, ValueError, OSError, RuntimeError):
                 continue

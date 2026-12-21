@@ -10,3 +10,24 @@ def codex_login(monkeypatch):
     check = AsyncMock(return_value="")
     monkeypatch.setattr("opswatch.codex_runtime.run", check)
     return check
+
+
+@pytest.fixture
+def transient_writer():
+    """Hold a real WAL writer longer than the worker's per-attempt timeout."""
+    import asyncio
+    import sqlite3
+
+    connections = []
+
+    def acquire(store):
+        store.db.execute("PRAGMA busy_timeout=75")
+        db = sqlite3.connect(store.directory / "opswatch.sqlite3")
+        db.execute("BEGIN IMMEDIATE")
+        timer = asyncio.get_running_loop().call_later(0.5, db.rollback)
+        connections.append((timer, db))
+
+    yield acquire
+    for timer, db in connections:
+        timer.cancel()
+        db.close()

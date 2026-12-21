@@ -464,3 +464,66 @@ def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_chan
     assert result.batches == (sources,)
     config = patch("build/config.js", "+configure()")
     assert prepare_review(config, allow_partial=True).batches == (config,)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("auth.ts", "function verify(token: string) {"),
+        ("auth.tsx", "export interface Auth { token: string; }"),
+        ("auth.ts", "export type Auth = { token: AuthToken; secret: string };"),
+        ("auth.ts", "export const verify = (token: string) => {"),
+        ("auth.ts", "readonly token: string | null;"),
+        ("auth.ts", "token?: string;"),
+        ("auth.ts", "token: AuthToken,"),
+        ("auth.js", 'const token = request.headers.get("Authorization");'),
+        ("auth.js", "let token = req.headers['x-api-key'];"),
+        ("auth.js", "const token = req.headers.authorization;"),
+        ("auth.py", "def verify(token: AuthToken) -> bool:"),
+        ("auth.py", "def verify(token: AuthToken,\n+           user: User) -> bool:"),
+        ("auth.py", "async def verify(token: auth.AuthToken, user: User) -> Result:"),
+        ("auth.py", "def verify(\n+    token: Optional[AuthToken],\n+) -> bool:"),
+    ],
+)
+def test_nonliteral_auth_code_remains_visible(name, code):
+    raw = patch(name, "+" + code)
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("auth.ts", 'function verify(token: string = "sensitive-input") {'),
+        ("auth.ts", 'export interface Auth { token: "sensitive-input"; }'),
+        ("auth.ts", "token: string; // sensitive-input"),
+        ("auth.ts", 'token?: "sensitive-input";'),
+        ("auth.js", 'const token = req.headers.get("Authorization") || "sensitive-input";'),
+        ("auth.py", 'token: AuthToken = "sensitive-input",'),
+        ("auth.py", "token: AuthToken, # sensitive-input"),
+        ("auth.ts", "function verify(token: PrivateValue) {"),
+        ("auth.py", "def verify(token: PrivateValue) -> bool:"),
+    ],
+)
+def test_auth_reference_cannot_exempt_defaults_comments_or_configured_values(name, code, monkeypatch):
+    monkeypatch.setenv("SERVICE_SECRET", "PrivateValue")
+    raw = patch(name, "+" + code)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+    visible = prepare_review(raw + VISIBLE, allow_partial=True)
+    assert visible.limited and "PrivateValue" not in str(visible) and "sensitive-input" not in str(visible)
+
+
+@pytest.mark.parametrize("name", ["package-lock.json", "dist/app.min.js"])
+@pytest.mark.parametrize(
+    "value, flagged",
+    [
+        ("eyJexample.example.example", 1),
+        ("postgres://user:example@db.invalid/app", 1),
+        ("mysql://localhost/db?password=example", 1),
+        ("redis://db.invalid", 0),
+    ],
+)
+def test_excluded_additions_count_strong_indicators(name, value, flagged):
+    reviewed = prepare_review(patch(name, "+" + value) + VISIBLE, allow_partial=True)
+    assert reviewed.flagged_files == flagged
+    assert reviewed.batches == (VISIBLE,)

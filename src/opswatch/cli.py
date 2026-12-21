@@ -472,7 +472,9 @@ def main():
         from .safety import safety_command
 
         raise SystemExit(safety_command(args.config, args.json))
-    if args.command == "scan-db" or (args.command == "scan-repo" and not args.repo):
+    if args.command == "scan-repo" and args.repo is not None and not args.repo.strip():
+        raise SystemExit("Supply a nonempty repository ID for --repo.")
+    if args.command == "scan-db" or (args.command == "scan-repo" and args.repo is None):
         from .security_scan import scan_command
 
         raise SystemExit(asyncio.run(scan_command(args)))

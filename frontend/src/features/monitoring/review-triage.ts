@@ -40,7 +40,7 @@ export function rankedFindings(reviews: readonly CodeReview[] = []) {
   const items: RankedFinding[] = [];
   const seen = new Map<string, RankedFinding>();
   for (const review of reviews) {
-    for (const raw of review.findings) {
+    for (const raw of review.findings ?? []) {
       const parsed = parseFinding(raw);
       const previous = seen.get(parsed.detail);
       if (!previous) {
@@ -95,7 +95,7 @@ export function filterReview(
   );
   const reviews = job.reviews?.map((review) => ({
     ...review,
-    findings: review.findings.filter((raw) => matches.has(raw)),
+    findings: (review.findings ?? []).filter((raw) => matches.has(raw)),
   }));
   const securityWarning =
     category === 'Security' &&

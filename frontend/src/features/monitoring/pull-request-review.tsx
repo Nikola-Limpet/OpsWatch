@@ -126,13 +126,13 @@ export type ReviewSetup = {
 export function ReviewForm({
   data,
   fresh,
-  onQueued,
+  onSubmitReview,
   online,
   setup,
 }: {
   readonly data: Snapshot;
   readonly fresh: boolean;
-  readonly onQueued: () => void;
+  readonly onSubmitReview: () => void;
   readonly online: boolean;
   readonly setup: ReviewSetup;
 }) {
@@ -167,7 +167,6 @@ export function ReviewForm({
           pr_reviews: [job, ...reviews.filter((row) => row.id !== job.id)],
         };
       });
-      onQueued();
     },
   });
   if (setup !== applied) {
@@ -261,8 +260,10 @@ export function ReviewForm({
           aria-label="Review a pull request"
           onSubmit={(event) => {
             event.preventDefault();
-            if (ready)
+            if (ready) {
+              onSubmitReview();
               queue.mutate({ repository: selected, number: Number(number) });
+            }
           }}
         >
           <p className="muted">
@@ -325,7 +326,9 @@ export function ReviewForm({
               {pending ? 'Queuing…' : 'Queue review'}
             </Button>
           </div>
-          {queue.error ? (
+          {queue.error &&
+          queue.variables?.repository === selected &&
+          queue.variables.number === Number(number) ? (
             <p role="alert" className="error">
               {queue.error.message}
             </p>

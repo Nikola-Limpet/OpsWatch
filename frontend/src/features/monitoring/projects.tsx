@@ -45,7 +45,7 @@ import {
   serviceHealth,
   timestamp,
 } from '../../components';
-import type { Project, Service } from '../../types';
+import type { Project, Service, Snapshot } from '../../types';
 
 type VisibleProject = Project & { visible: Service[] };
 type MonitoringChange = {
@@ -58,7 +58,6 @@ type BulkUndo = {
   project: string;
   name: string;
   services: string[];
-  whole: boolean;
   enabled: boolean;
 };
 type Tab = 'monitored' | 'paused';
@@ -178,7 +177,6 @@ export function ProjectsPage() {
         project: project.id,
         name: project.name,
         services,
-        whole: services.length === project.services.length,
         enabled: !change.enabled,
       };
     },
@@ -202,14 +200,26 @@ export function ProjectsPage() {
     },
   });
   const restore = useMutation({
-    mutationFn: async ({ project, services, whole, enabled }: BulkUndo) => {
-      const paths = whole
-        ? [`/api/projects/${encodeURIComponent(project)}/monitoring`]
-        : services.map(
-            (id) => `/api/services/${encodeURIComponent(id)}/monitoring`,
+    mutationFn: async (change: BulkUndo) => {
+      const { project, services, enabled } = change;
+      const remaining = new Set(services);
+      for (const id of services) {
+        const latest = client.getQueryData<Snapshot>(['snapshot']);
+        const service = latest?.projects
+          .find((item) => item.id === project)
+          ?.services.find((item) => item.id === id);
+        // A refresh after a failed request can confirm a lost response.
+        if (service && (service.enabled !== false) !== enabled) {
+          await action(
+            '/api/services/' + encodeURIComponent(id) + '/monitoring',
+            { enabled },
           );
-      // Each request rewrites the same saved selection, so keep them in order.
-      for (const path of paths) await action(path, { enabled });
+        }
+        remaining.delete(id);
+        setUndo(
+          remaining.size ? { ...change, services: [...remaining] } : null,
+        );
+      }
     },
     onSuccess: (_result, { services, enabled, name }) => {
       setUndo(null);

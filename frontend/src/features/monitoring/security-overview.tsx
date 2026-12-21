@@ -40,6 +40,16 @@ export function scanTone(scan: RepositoryScan): Health {
 }
 
 export function SeverityCounts({ scan }: { readonly scan: RepositoryScan }) {
+  if (
+    scan.finding_count &&
+    !scanLevels.some((level) => scan.by_severity?.[level])
+  ) {
+    return (
+      <span>
+        {scan.finding_count} {scan.finding_count === 1 ? 'finding' : 'findings'}
+      </span>
+    );
+  }
   return scanLevels.map((level) => {
     const count = scan.by_severity?.[level];
     return count ? (

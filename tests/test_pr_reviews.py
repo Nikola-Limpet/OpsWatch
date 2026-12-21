@@ -1018,6 +1018,7 @@ async def test_generated_assets_use_zero_inference_bytes_and_credential_checks_s
     assert progress["lock_files"] == 1 and progress["generated_files"] == 2
     body = _body(HEAD, result["reviews"], base_sha=commands.metadata["baseRefOid"])
     assert "2 generated assets" in body and "1 lockfile" in body and "repository security scan" in body
+    assert "configured branch or default HEAD" in body and "reviewed PR commit" in body
     assert all("total = price" in p for p in commands.prompts)
     assert all(
         data not in str(commands.prompts) + str(result) + body for data in [marker, *generated.values()]
@@ -1032,7 +1033,7 @@ async def test_lockfile_only_review_has_a_concrete_next_step_and_no_call(workspa
 
 
 @pytest.mark.parametrize(
-    "outcome", ["valid", "dropped", "wrong-category", "still-invalid", "disabled", "stale"]
+    "outcome", ["valid", "dropped", "wrong-category", "substituted", "still-invalid", "disabled", "stale"]
 )
 async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a_pass(
     workspace, commands, outcome
@@ -1046,6 +1047,8 @@ async def test_bounded_citation_correction_never_turns_an_invalid_finding_into_a
     }
     if outcome == "dropped":
         corrected.update(verdict="pass", findings=[])
+    elif outcome == "substituted":
+        corrected["findings"][0]["problem"] = "Unrelated defect."
     elif outcome == "wrong-category":
         corrected["findings"][0]["category"] = "Testing"
     elif outcome == "still-invalid":
@@ -1105,6 +1108,8 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
         }
         for i, key in enumerate(CHECKS, 1)
     ]
+    reports[0]["security"]["privacy"] = "finding"
+    reports[0]["findings"].append(reports.pop(1)["findings"][0])
     reports.extend(
         {
             "verdict": "changes_requested",
@@ -1115,7 +1120,7 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
     )
     result = _combine(reports, len(reports), len(reports))
     assert len(result["findings"]) == 20
-    assert [s.split(" — ")[1] for s in result["findings"][-3:]] == list(CHECKS)
+    assert {s.split(" — ")[1] for s in result["findings"][-3:]} == set(CHECKS)
     result["role"] = "quality"
     assert set(completed_security([result]).values()) == {"finding"}
     result["findings"] = result["findings"][:-3]

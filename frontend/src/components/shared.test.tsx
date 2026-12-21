@@ -1,3 +1,4 @@
+import { timestamp } from '../components';
 import {
   createMemoryHistory,
   createRootRoute,
@@ -167,4 +168,46 @@ describe('shared wording and ranking', () => {
     );
     expect(nextStepText(null)).toBe('Review the recorded evidence.');
   });
+});
+
+it('keeps URL paths intact when translating bare commands', () => {
+  expect(nextStepText('See https://example.org/fix or /diagnose')).toBe(
+    'See https://example.org/fix or an agent investigation',
+  );
+});
+
+it('uses the configured year at the New Year boundary', () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-01-01T06:00:00Z'));
+    const before = Date.parse('2026-01-01T04:00:00Z') / 1000;
+    expect(timestamp(before, 'America/New_York')).toContain('2025');
+    expect(timestamp(before, 'UTC')).not.toContain('2026');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps the latest copy failure when an earlier request resolves late', async () => {
+  const user = userEvent.setup();
+  let finish!: () => void;
+  const first = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  vi.spyOn(navigator.clipboard, 'writeText')
+    .mockReturnValueOnce(first)
+    .mockRejectedValueOnce(new Error('denied'));
+  render(
+    <CopyButton text="abc" label="Copy">
+      Copy
+    </CopyButton>,
+  );
+  const button = screen.getByRole('button', { name: 'Copy' });
+  await user.click(button);
+  await user.click(button);
+  await act(async () => {
+    finish();
+    await first;
+  });
+  expect(screen.getByRole('status')).toHaveTextContent('Clipboard unavailable');
 });

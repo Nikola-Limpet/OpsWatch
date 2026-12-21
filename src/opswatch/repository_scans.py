@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from .account_reviews import ACCOUNT, AUTO_SINCE, BEGIN_IMMEDIATE
+from .account_reviews import ACCOUNT, AUTO_SINCE, BEGIN_IMMEDIATE, read_state
 from .security_scan import ScanFailure, scan_repository
 from .storage import retry_write, write_row
 
@@ -30,6 +30,7 @@ def _public(row):
 def scan_snapshot(db, repositories):
     if not repositories or db is None or not db.execute("PRAGMA table_info(repository_scans)").fetchone():
         return []
+    generation = read_state(db, AUTO_SINCE) if read_state(db, ACCOUNT) else None
     visible = [[repo.id, repo.github, repo.base] for repo in repositories.values()]
     return [
         _public(row)
@@ -39,12 +40,14 @@ def scan_snapshot(db, repositories):
                            json_extract(value,'$[2]') AS base FROM json_each(?)
                 ), ranked AS (
                     SELECT s.*, row_number() OVER (ORDER BY id DESC) AS recent,
-                           max(id) OVER (PARTITION BY repository, status IN {ACTIVE}) AS latest
+                           max(id) OVER (PARTITION BY repository, status IN {ACTIVE}) AS latest,
+                           max(id) FILTER (WHERE report IS NOT NULL) OVER (PARTITION BY repository) AS result
                     FROM repository_scans s JOIN scope USING(repository,github,base)
+                    WHERE s.account_since IS ?
                 )
-                SELECT * FROM ranked WHERE status IN {ACTIVE} OR recent<=20 OR id=latest
+                SELECT * FROM ranked WHERE status IN {ACTIVE} OR recent<=20 OR id=latest OR id=result
                 ORDER BY status IN {ACTIVE} DESC, id DESC""",
-            (json.dumps(visible),),
+            (json.dumps(visible), generation),
         )
     ]
 
@@ -114,7 +117,10 @@ class RepositoryScans:
             db.execute(
                 f"DELETE FROM repository_scans WHERE status NOT IN {ACTIVE} "
                 "AND id NOT IN (SELECT id FROM repository_scans ORDER BY id DESC LIMIT 100) "
-                "AND id NOT IN (SELECT max(id) FROM repository_scans GROUP BY repository,github,base)"
+                "AND id NOT IN (SELECT max(id) FROM repository_scans "
+                f"WHERE status NOT IN {ACTIVE} GROUP BY repository,github,base,account_since)"
+                " AND id NOT IN (SELECT max(id) FROM repository_scans WHERE report IS NOT NULL "
+                "GROUP BY repository,github,base,account_since)"
             )
             return _public(row)
 

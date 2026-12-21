@@ -689,6 +689,7 @@ class Collector:
         return observations, []
 
     async def postgres(self, target: Target):
+        poll_started = time.time()
         if target.dsn_env:
             dsn = secret(target.dsn_env)
         else:
@@ -757,10 +758,11 @@ class Collector:
                     return observations, []
                 await cursor.execute("SELECT stats_reset FROM pg_stat_statements_info")
                 reset = (await cursor.fetchone())["stats_reset"]
+                # Read the optional per-entry reset time without naming a column absent on old extensions.
                 await cursor.execute("""SELECT userid::text, dbid::text, queryid::text,
-                    toplevel, query, calls,
+                    toplevel, query, calls, to_jsonb(s)->>'stats_since' AS stats_since,
                     total_exec_time, rows, shared_blks_hit, shared_blks_read
-                    FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database
+                    FROM pg_stat_statements AS s WHERE dbid=(SELECT oid FROM pg_database
                     WHERE datname=current_database()) AND calls > 0
                     AND query NOT ILIKE '%%pg_stat_statements%%'
                     ORDER BY total_exec_time DESC LIMIT 200""")
@@ -800,6 +802,11 @@ class Collector:
             key = f"{row['userid']}:{row['dbid']}:{row['queryid']}:{row.get('toplevel', True)}"
             current[key] = {"calls": row["calls"], "time": row["total_exec_time"], "reset": reset}
             old = previous.get(key)
+            if row.get("stats_since") is not None:
+                current[key]["stats_since"] = str(row["stats_since"])
+            if old and current[key].get("stats_since") != old.get("stats_since"):
+                current[key]["baseline_reset"] = True
+                continue
             if not old or old["reset"] != reset:
                 continue
             calls = row["calls"] - old["calls"]
@@ -834,7 +841,7 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        self.store.save_query_baseline(target.id, current, sampled_at)
+        self.store.save_query_baseline(target.id, current, sampled_at, poll_started)
         return observations, []
 
     async def server(self, target: Target):

@@ -183,19 +183,33 @@ class Store:
 
     def interrupt_quiet(self, target: str):
         with self.db:
-            self.db.execute(
-                """UPDATE checks SET successes=0 WHERE target=? AND successes>0
-                AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
-                AND kind IN ('application error','security','query performance'))""",
-                (target, target),
-            )
-            self.db.execute(
-                "DELETE FROM state WHERE name IN (?,?,?)",
-                (f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
-            )
+            self._interrupt_quiet(target)
 
-    def save_query_baseline(self, target: str, counters: dict, sampled_at: float):
+    def _interrupt_quiet(self, target: str):
+        self.db.execute(
+            """UPDATE checks SET successes=0 WHERE target=? AND successes>0
+            AND key IN (SELECT key FROM incidents WHERE target=? AND status='open'
+            AND kind IN ('application error','security','query performance'))""",
+            (target, target),
+        )
+        self.db.execute(
+            "DELETE FROM state WHERE name IN (?,?,?,?)",
+            (f"pg_started:{target}", f"pg_window:{target}", f"pg_sample:{target}", f"pg:{target}"),
+        )
+
+    def save_query_baseline(
+        self, target: str, counters: dict, sampled_at: float, started: float | None = None
+    ):
+        started = sampled_at if started is None else started
         with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            if started < self.get(f"pg_started:{target}", 0) or started < self.get(
+                f"pg_window:{target}", {}
+            ).get("through", 0):
+                return
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES (?,?)", (f"pg_started:{target}", json.dumps(started))
+            )
             db.executemany(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
                 [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
@@ -205,19 +219,20 @@ class Store:
         """Only uninterrupted, comparable polls can quiet an unmeasured query."""
         checks = {item.key: item for item in items if item.target == target.id}
         required = ("collector", "database", "query-statistics")
-        if not all(key in checks and checks[key].healthy is True for key in required):
-            self.interrupt_quiet(target.id)
-            return
-        epoch = checks["query-statistics"].evidence.get("stats_reset")
-        if not epoch:
-            self.interrupt_quiet(target.id)
-            return
         name = f"pg_window:{target.id}"
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             window = self.get(name, {})
             last = window.get("through", 0)
             if last >= started:
+                return
+            healthy = all(key in checks and checks[key].healthy is True for key in required)
+            epoch = healthy and checks["query-statistics"].evidence.get("stats_reset")
+            if not epoch:
+                self._interrupt_quiet(target.id)
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES (?,?)", (name, json.dumps({"through": started}))
+                )
                 return
             continuous = window.get("epoch") == epoch and started - last <= target.interval_seconds * 2 + 30
             current = self.get(f"pg:{target.id}", {})

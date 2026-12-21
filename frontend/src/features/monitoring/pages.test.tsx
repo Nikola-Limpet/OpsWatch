@@ -1419,6 +1419,68 @@ describe('Local code reviews', () => {
     });
   });
 
+  it('reapplies links and keeps late queue errors on the submitted PR', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    document.head.innerHTML = '<meta name="opswatch-csrf" content="test" />';
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const page = (number?: number) => (
+      <ReviewsPage initialRepository="store" initialNumber={number} />
+    );
+    const { client, rerender } = mount(page(27), data);
+    const navigate = (number?: number) =>
+      rerender(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>{page(number)}</TooltipProvider>
+        </QueryClientProvider>,
+      );
+    const input = screen.getByLabelText('PR number');
+    await user.clear(input);
+    await user.type(input, '28');
+    navigate();
+    navigate(27);
+    expect(input).toHaveValue('27');
+    await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    navigate(29);
+    finish(Response.json({ error: 'PR 27 failed' }, { status: 409 }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Queue review' }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByText('PR 27 failed')).toBeNull();
+  });
+
+  it('keeps finding filters changed while a queue request is pending', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    data.review_repositories = repositories;
+    document.head.innerHTML = '<meta name="opswatch-csrf" content="test" />';
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    mount(<ReviewsPage initialRepository="store" initialNumber={27} />, data);
+    await user.click(screen.getByRole('button', { name: 'Queue review' }));
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    await user.type(search, 'orders');
+    finish(Response.json(request));
+    await screen.findByText('Review PR-0001 is queued.');
+    expect(search).toHaveValue('orders');
+  });
+
   it('rejects invalid request numbers and keeps the form available after a queue failure', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();

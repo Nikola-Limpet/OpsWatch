@@ -131,7 +131,8 @@ async def test_account_scan_cannot_restart_under_new_authorization_and_uses_only
 
     monkeypatch.setattr("opswatch.repository_scans.scan_repository", changed)
     await scans.execute(scans.claim())
-    job = snapshot(config)["repository_scans"][0]
+    assert snapshot(config)["repository_scans"] == []
+    job = store.db.execute("SELECT * FROM repository_scans").fetchone()
     assert job["status"] == "interrupted" and not job["head_sha"]
     assert not snapshot(config)["pr_reviews"]
 
@@ -297,3 +298,25 @@ def test_latest_result_per_repository_survives_unrelated_history(queue):
     assert len(visible) == 21 and visible[-1]["id"] == "SC-0001" and visible[-1]["repository"] == first
     assert visible[0]["repository"] == busy
     assert len({item["id"] for item in visible}) == len(visible)
+
+
+def test_new_scan_retains_previous_report_outside_recent_window(queue):
+    config, store, scans = queue
+    scans.enqueue("web")
+    with store.db as db:
+        db.execute("UPDATE repository_scans SET status='partial',report=?", (json.dumps(REPORT),))
+        db.executemany(
+            "INSERT INTO repository_scans(repository,github,base,status,updated) "
+            "VALUES(?,?,'main','failed',0)",
+            [(f"app{i}", f"owner/app{i}") for i in range(101)],
+        )
+    scans.enqueue("web")
+    assert [row["status"] for row in snapshot(config)["repository_scans"]] == ["queued", "partial"]
+
+
+def test_empty_repository_does_not_fall_back_to_the_local_directory(monkeypatch):
+    from opswatch.cli import main
+
+    monkeypatch.setattr("sys.argv", ["opswatch", "scan-repo", "--repo", ""])
+    with pytest.raises(SystemExit, match="nonempty repository"):
+        main()

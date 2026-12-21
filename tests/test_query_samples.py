@@ -214,3 +214,15 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         items, _ = await db.service.collector.collect(db.config.targets[0])
         other.observe_query_poll(db.config.targets[0], items, db.config, db.now - 1)
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
+
+
+async def test_late_failed_poll_cannot_erase_a_newer_baseline_or_recovery(db):
+    await db.poll(calls=5, mean=10)
+    target = db.config.targets[0]
+    baseline = db.store.get(f"pg:{target.id}")
+    before = db.query()
+    assert baseline and before["successes"] == 1
+    db.store.observe_query_poll(target, [], db.config, db.now - 1)
+    db.store.save_query_baseline(target.id, {}, db.now + 1, db.now - 1)
+    assert db.store.get(f"pg:{target.id}") == baseline
+    assert db.query()["successes"] == 1

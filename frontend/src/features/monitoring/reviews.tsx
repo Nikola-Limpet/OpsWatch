@@ -177,7 +177,7 @@ function PullRequests({
   // the URL, as a tab change does, keeps the prepared request.
   if (link !== applied) {
     setApplied(link);
-    if (link && link !== `${setup.repository} ${setup.number}`)
+    if (link)
       setSetup({
         repository: initialRepository ?? '',
         number: String(initialNumber),
@@ -252,7 +252,7 @@ function PullRequests({
         fresh={fresh}
         online={online}
         setup={setup}
-        onQueued={() => {
+        onSubmitReview={() => {
           setFilter('all');
           setTriage(noFilters);
         }}

@@ -51,7 +51,7 @@ it('ranks findings and combines filters on one finding while preserving legacy r
     [
       expect.stringContaining('High · Reliability'),
       expect.stringContaining('Low · Security'),
-      'Old report',
+      'Bug reviewOld report',
     ],
   );
   await choose(
@@ -148,4 +148,11 @@ it('combines both reviewers before filtering while keeping redacted evidence dis
   expect(rankedFindings(matches?.reviews).map((item) => item.raw)).toEqual([
     combined[0].raw,
   ]);
+});
+
+it('accepts legacy reviews without a findings array', () => {
+  const legacy = JSON.parse(JSON.stringify(job));
+  delete legacy.reviews[0].findings;
+  expect(rankedFindings(legacy.reviews)).toEqual([]);
+  expect(filterReview(legacy, { ...noFilters, search: 'anything' })).toBeNull();
 });

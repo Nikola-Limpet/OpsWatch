@@ -41,7 +41,7 @@ _SENSITIVE = re.compile(
 )
 _ROUTE = re.compile(
     r"/(?:healthz?|readyz|livez|graphql)|/(?:api|v[0-9]{1,2})"
-    r"(?:/(?:[a-z][a-z0-9_-]{0,31}|\{[a-z][a-z_]{0,24}\}|:[a-z][a-z_]{0,24})){0,7}/?"
+    r"(?:/(?:v[0-9]{1,2}|orders|users|items|\{[a-z][a-z_]{0,24}\}|:[a-z][a-z_]{0,24})){0,7}/?"
 )
 
 
@@ -339,7 +339,11 @@ def _review(head: str, reviews: list[dict], *, base_sha: str, inline=False) -> t
         lines.append(f"| Coverage | {'⚠️' if limited else '✅'} {' · '.join(coverage)} |")
         if progress.get("lock_files"):
             lines.extend(
-                ("", "Run the repository security scan on this commit to check dependency versions.")
+                (
+                    "",
+                    "The repository security scan checks the configured branch or default HEAD. "
+                    "Verify dependency versions separately at the reviewed PR commit.",
+                )
             )
         if progress.get("corrections"):
             lines.extend(("", "One reviewer corrected an invalid line citation."))

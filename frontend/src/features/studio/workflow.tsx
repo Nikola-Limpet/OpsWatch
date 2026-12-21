@@ -562,10 +562,8 @@ function ProblemStack({
   const [filter, setFilter] = useState(linked ? "all" : "open");
   if (linked !== applied) {
     setApplied(linked);
-    if (linked) {
-      setSelected(linked);
-      setFilter("all");
-    }
+    setSelected(linked);
+    setFilter(linked ? "all" : "open");
   }
   useEffect(() => {
     if (window.location.hash === "#problems") {

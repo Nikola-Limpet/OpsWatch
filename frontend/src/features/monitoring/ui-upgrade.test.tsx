@@ -10,7 +10,7 @@ import { IncidentsPage } from './incidents';
 import { OverviewPage } from './overview';
 import { ProjectsPage } from './projects';
 import { ReviewsPage } from './reviews';
-import { scannedRepositories, scanTone } from './security-overview';
+import { scannedRepositories, scanTone, SeverityCounts } from './security-overview';
 
 function mount(page: React.ReactNode, data: Snapshot = snapshotFixture()) {
   const client = new QueryClient({
@@ -295,7 +295,7 @@ describe('review tabs and setup', () => {
 });
 
 describe('project monitoring safety', () => {
-  function stubSaving(data: Snapshot) {
+  function stubSaving(data: Snapshot, failOnce = false) {
     const calls: { path: string; body: unknown }[] = [];
     document.head.innerHTML =
       '<meta name="opswatch-csrf" content="test-token" />';
@@ -303,6 +303,20 @@ describe('project monitoring safety', () => {
       if (init?.method !== 'POST') return Response.json(data);
       const body = JSON.parse(String(init.body)) as { enabled: boolean };
       calls.push({ path, body });
+      if (failOnce && path === '/api/services/web/monitoring') {
+        failOnce = false;
+        return Response.json({ error: 'Unavailable' }, { status: 409 });
+      }
+      for (const project of data.projects) {
+        for (const service of project.services) {
+          if (
+            path === '/api/projects/' + project.id + '/monitoring' ||
+            path === '/api/services/' + service.id + '/monitoring'
+          ) {
+            service.enabled = body.enabled;
+          }
+        }
+      }
       return Response.json({ targets: ['api'] });
     });
     return calls;
@@ -320,7 +334,9 @@ describe('project monitoring safety', () => {
       name: 'Undo monitoring change for Store',
     });
     await user.click(undo);
-    await screen.findByText('Resumed monitoring again for 2 services in Store.');
+    await screen.findByText(
+      'Resumed monitoring again for 2 services in Store.',
+    );
     // Store database was already paused, so it stays paused.
     expect(calls.slice(1)).toEqual([
       { path: '/api/services/api/monitoring', body: { enabled: true } },
@@ -331,7 +347,7 @@ describe('project monitoring safety', () => {
     ).toBeNull();
   });
 
-  it('undoes a whole project change with one project request', async () => {
+  it('undoes a whole project change only for the original service', async () => {
     const user = userEvent.setup();
     const data = snapshotFixture();
     const calls = stubSaving(data);
@@ -348,7 +364,29 @@ describe('project monitoring safety', () => {
     await screen.findByText('Paused monitoring again for 1 service in Demo.');
     expect(calls).toEqual([
       { path: '/api/projects/demo/monitoring', body: { enabled: true } },
-      { path: '/api/projects/demo/monitoring', body: { enabled: false } },
+      { path: '/api/services/demo/monitoring', body: { enabled: false } },
+    ]);
+  });
+
+  it('does not replay acknowledged writes on an Undo retry', async () => {
+    const user = userEvent.setup();
+    const data = snapshotFixture();
+    const calls = stubSaving(data, true);
+    mount(<ProjectsPage />, data);
+    await user.click(
+      screen.getByRole('button', { name: /Pause all 3 services in Store/ }),
+    );
+    const undo = () =>
+      screen.findByRole('button', { name: /Undo monitoring change for Store/ });
+    await user.click(await undo());
+    await screen.findByText(/Could not undo every change/);
+    data.projects[0].services[0].enabled = false;
+    await user.click(await undo());
+    await screen.findByText(/Resumed monitoring again/);
+    expect(calls.slice(1).map((call) => call.path)).toEqual([
+      '/api/services/api/monitoring',
+      '/api/services/web/monitoring',
+      '/api/services/web/monitoring',
     ]);
   });
 
@@ -389,4 +427,11 @@ describe('project monitoring safety', () => {
       '/projects',
     );
   });
+});
+
+it('shows the total when a scan has no severity breakdown', () => {
+  render(
+    <SeverityCounts scan={scan('SC-0010', 'web', { finding_count: 3 })} />,
+  );
+  expect(screen.getByText('3 findings')).toBeVisible();
 });

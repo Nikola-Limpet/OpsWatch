@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Hint } from './hint';
@@ -32,12 +32,15 @@ export function CopyButton({
     const timer = window.setTimeout(() => setResult(undefined), 2000);
     return () => window.clearTimeout(timer);
   }, [ok, children]);
+  const attempt = useRef(0);
   async function copy() {
+    const id = ++attempt.current;
+    setResult(undefined);
     try {
       await navigator.clipboard.writeText(text);
-      setResult({ text, ok: true });
+      if (id === attempt.current) setResult({ text, ok: true });
     } catch {
-      setResult({ text, ok: false });
+      if (id === attempt.current) setResult({ text, ok: false });
     }
   }
   const Icon = ok ? Check : Copy;

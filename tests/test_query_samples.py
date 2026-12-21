@@ -234,6 +234,29 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+@pytest.mark.parametrize("calls", [2, 5])
+async def test_failure_after_baseline_read_discards_deltas_but_keeps_fresh_counters(db, monkeypatch, calls):
+    target = db.config.targets[0]
+    previous = db.store.get("pg:db")
+    history = db.store.db.execute("SELECT * FROM query_history").fetchall()
+    save = db.store.save_query_baseline
+    db.now += 30
+    db.calls += calls
+    db.elapsed += calls * 1000
+
+    def interrupt_then_save(*args, **kwargs):
+        db.store.observe_query_poll(target, [], db.config, db.now - 1)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(db.store, "save_query_baseline", interrupt_then_save)
+    items, _ = await db.service.collector.collect(target, poll_started=db.now)
+    assert not any(item.kind == "query performance" for item in items)
+    assert db.store.get("pg_started:db") == db.now
+    assert db.store.get("pg:db") != previous
+    assert db.store.db.execute("SELECT * FROM query_history").fetchall() == history
+    assert db.query()["evidence"]["interval_mean_ms"] == 500
+
+
 async def test_late_slow_poll_cannot_return_stale_query_alerts(db):
     target = db.config.targets[0]
     older_start = db.now + 1

@@ -212,6 +212,23 @@ class Store:
             (f"pg_window:{target}", json.dumps({"through": through})),
         )
 
+    def query_baseline(self, target: str):
+        # One SQLite snapshot keeps counters, sample time and poll generation together.
+        counters, sampled, generation = f"pg:{target}", f"pg_sample:{target}", f"pg_started:{target}"
+        state = dict(
+            self.db.execute(
+                "SELECT name,value FROM state WHERE name IN (?,?,?)", (counters, sampled, generation)
+            )
+        )
+        if generation not in state:
+            # Counters from before poll tracking have no verifiable continuity.
+            return {}, 0, 0
+        return (
+            json.loads(state.get(counters, "{}")),
+            json.loads(state.get(sampled, "0")),
+            json.loads(state[generation]),
+        )
+
     def save_query_baseline(
         self,
         target: str,
@@ -219,12 +236,14 @@ class Store:
         sampled_at: float,
         started: float,
         low_volume: tuple[Observation, ...] | list[Observation] = (),
+        *,
+        generation: float = 0,
     ) -> bool:
+        """Save fresh counters and return whether their calculated deltas are valid."""
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
-            if started <= self.get(f"pg_started:{target}", 0) or started <= self.get(
-                f"pg_window:{target}", {}
-            ).get("through", 0):
+            previous_start = self.get(f"pg_started:{target}", 0)
+            if started <= previous_start or started <= self.get(f"pg_window:{target}", {}).get("through", 0):
                 return False
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES (?,?)", (f"pg_started:{target}", json.dumps(started))
@@ -233,6 +252,11 @@ class Store:
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
                 [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
             )
+
+            # Another poll replaced or cleared the baseline during collection.
+            # Keep this newer baseline, but discard every delta from the old one.
+            if generation != previous_start:
+                return False
 
             # Below the alert threshold, keep measuring without advancing recovery
             # or replacing the last qualifying sample of a still-open incident.

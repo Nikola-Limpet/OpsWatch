@@ -1476,7 +1476,7 @@ describe('Local code reviews', () => {
     });
   });
 
-  it('reapplies links and keeps late queue errors on the submitted PR', async () => {
+  it.each([true, false])('isolates late queue results after PR navigation (success=%s)', async (success) => {
     const user = userEvent.setup();
     const data = snapshotFixture();
     data.review_repositories = repositories;
@@ -1505,14 +1505,18 @@ describe('Local code reviews', () => {
     navigate();
     navigate(27);
     expect(input).toHaveValue('27');
+    const search = screen.getByRole('searchbox', { name: 'Search findings' });
+    await user.type(search, 'orders');
     await user.click(screen.getByRole('button', { name: 'Queue review' }));
     navigate(29);
-    finish(Response.json({ error: 'PR 27 failed' }, { status: 409 }));
+    finish(success ? Response.json(request) : Response.json({ error: 'PR 27 failed' }, { status: 409 }));
     await waitFor(() =>
       expect(
         screen.getByRole('button', { name: 'Queue review' }),
       ).toBeEnabled(),
     );
+    expect(input).toHaveValue('29');
+    expect(search).toHaveValue('orders');
     expect(screen.queryByText('PR 27 failed')).toBeNull();
   });
 

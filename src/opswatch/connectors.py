@@ -893,9 +893,10 @@ class Collector:
         )
         query_samples = []
         low_volume = []
-        current, previous = {}, self.store.get(f"pg:{target.id}", {})
+        current = {}
+        previous, previous_time, generation = self.store.query_baseline(target.id)
         sampled_at = time.time()
-        gap = sampled_at - self.store.get(f"pg_sample:{target.id}", 0)
+        gap = sampled_at - previous_time
         if gap < 0 or gap > target.interval_seconds * 2 + 30:
             previous = {}
         for row in rows:
@@ -948,7 +949,9 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        if self.store.save_query_baseline(target.id, current, sampled_at, poll_started, low_volume):
+        if self.store.save_query_baseline(
+            target.id, current, sampled_at, poll_started, low_volume, generation=generation
+        ):
             observations.extend(query_samples)
         return observations, []
 

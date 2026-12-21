@@ -181,7 +181,14 @@ def populated_fixture(directory):
                     json.dumps(reports),
                     metrics.record("changes_requested", now - 100, time.monotonic() - 90, now - 90),
                     json.dumps(
-                        dict(batches=3, completed=3, files=7, masked_lines=0, omitted_files=1, lock_files=1)
+                        {
+                            "batches": 3,
+                            "completed": 3,
+                            "files": 7,
+                            "masked_lines": 0,
+                            "omitted_files": 1,
+                            "lock_files": 1,
+                        }
                     ),
                 ),
             )

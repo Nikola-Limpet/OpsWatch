@@ -466,6 +466,9 @@ describe('incident evidence and recorded queries', () => {
     mount(<QueriesPage />, data);
     await user.click(screen.getByRole('button', { name: 'Tracked 1' }));
     await user.click(screen.getByText('View SQL'));
+    const sql = screen.getByRole('textbox', { name: 'SQL text' });
+    expect(sql).toHaveValue(query.evidence.query);
+    expect(sql).toHaveAttribute('readonly');
     expect(
       screen.getByText('View incident report →').closest('a'),
     ).toHaveAttribute('href', '/incidents?ref=OW-0001');

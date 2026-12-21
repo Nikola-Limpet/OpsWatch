@@ -42,9 +42,8 @@ function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
     ['false_positive', 'False positive'],
   ] as const;
   return (
-    <div
-      className="mt-3 flex flex-wrap items-center gap-1 text-xs text-muted-foreground"
-      role="group"
+    <fieldset
+      className="mt-3 flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground"
       aria-label="Local rating"
     >
       <span className="mr-1">{save.isPending ? 'Saving…' : 'Local only'}</span>
@@ -66,7 +65,7 @@ function LocalRating({ id, decision }: Readonly<FindingAssessment>) {
           {save.error.message}
         </p>
       ) : null}
-    </div>
+    </fieldset>
   );
 }
 

@@ -268,6 +268,11 @@ function OutcomeReport() {
     refetchInterval: 30_000,
     retry: false,
   });
+  const report = query.data ? (
+    <Comparison data={query.data} days={days} />
+  ) : (
+    <output>Loading local outcomes…</output>
+  );
   return (
     <div className="max-w-2xl pb-3">
       <div className="my-2 flex flex-wrap items-center justify-between gap-2">
@@ -290,10 +295,8 @@ function OutcomeReport() {
             Retry
           </Button>
         </div>
-      ) : query.data ? (
-        <Comparison data={query.data} days={days} />
       ) : (
-        <p role="status">Loading local outcomes…</p>
+        report
       )}
     </div>
   );

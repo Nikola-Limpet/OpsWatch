@@ -158,7 +158,9 @@ async function checkDetail(page, path, offline, inspect) {
       }
       await page.getByRole('button', { name: /View SQL/ }).click();
       const query = page.getByRole('complementary', { name: 'Query details' });
-      const sql = query.getByRole('region', { name: 'SQL text' });
+      const sql = query.getByRole('textbox', { name: 'SQL text' });
+      assert(await sql.evaluate(element => element.readOnly));
+      assert.equal(await sql.inputValue(), 'SELECT quantity FROM inventory WHERE sku = $1');
       await sql.focus();
       assert(await sql.evaluate(element => element === document.activeElement));
       const trend = query.getByRole('img', { name: /15-minute averages, peak 190/ });
@@ -197,62 +199,75 @@ async function launch() {
   }
 }
 
+function fixtureState(name, populated, offline, rated) {
+  if (!populated) return fixture[name.slice(5)];
+  const data = fixture.review;
+  const stale = worker => ({ ...worker, status: 'stale', last_cycle: data.before.generated_at - 3600 });
+  if (name === '/api/studio') {
+    return offline ? { ...data.studio, worker: stale(data.studio.worker) } : data.studio;
+  }
+  const snapshot = rated ? data.after : data.before;
+  if (!offline) return snapshot;
+  // A stale relay can serve an old "current" receipt from before disconnection.
+  return {
+    ...snapshot,
+    monitor: stale(snapshot.monitor),
+    repair_worker: stale(snapshot.repair_worker),
+    studio_worker: stale(snapshot.studio_worker),
+    review_worker: {
+      ...stale(snapshot.review_worker),
+      advisories: { status: 'current', updated_at: snapshot.generated_at - 3600 },
+    },
+  };
+}
+
 function intercept(page, path, populated, offline, errors, seen) {
   let rated = false;
   const data = fixture.review;
-  const stale = worker => ({ ...worker, status: 'stale', last_cycle: data.before.generated_at - 3600 });
+
+  function post(name, request) {
+    assert.equal(request.headers()['x-opswatch-csrf'], 'smoke');
+    const body = request.postDataJSON();
+    if (name === '/api/reviews/feedback') {
+      assert.deepEqual(body, data.request);
+      assert.equal(rated, false);
+      rated = true;
+      return { json: { decision: 'confirmed' } };
+    }
+    if (name !== '/api/studio/actions') return;
+    if (body.action === 'session_read' && Object.hasOwn(data.sessions, body.payload.session_id)) {
+      return { json: data.sessions[body.payload.session_id] };
+    }
+    if (body.action === 'report_read' && body.payload.report_id === data.report.report.id) {
+      return { json: data.report };
+    }
+  }
+
+  function get(url) {
+    const name = url.pathname;
+    if (name === path) return {
+      contentType: 'text/html', body: fixture.html,
+      headers: { 'Content-Security-Policy': fixture.policy },
+    };
+    if (name === '/api/snapshot' || name === '/api/studio') {
+      seen.add(name);
+      return { json: fixtureState(name, populated, offline, rated) };
+    }
+    if (name === '/favicons/cart') return { status: 204 };
+    if (populated && rated && url.pathname + url.search === '/api/outcomes?days=7') {
+      return { json: data.outcomes };
+    }
+    if (Object.hasOwn(fixture.assets, name)) return { path: fixture.assets[name] };
+  }
+
   return page.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
-    const name = url.pathname;
-    if (url.origin === origin && request.method() === 'POST' && populated) {
-      assert.equal(request.headers()['x-opswatch-csrf'], 'smoke');
-      const body = request.postDataJSON();
-      if (name === '/api/reviews/feedback') {
-        assert.deepEqual(body, data.request);
-        assert.equal(rated, false);
-        rated = true;
-        return route.fulfill({ json: { decision: 'confirmed' } });
-      }
-      if (name === '/api/studio/actions') {
-        if (body.action === 'session_read' && Object.hasOwn(data.sessions, body.payload.session_id)) {
-          return route.fulfill({ json: data.sessions[body.payload.session_id] });
-        }
-        if (body.action === 'report_read' && body.payload.report_id === data.report.report.id) {
-          return route.fulfill({ json: data.report });
-        }
-      }
-    }
-    if (url.origin === origin && request.method() === 'GET') {
-      if (name === path) return route.fulfill({
-        contentType: 'text/html', body: fixture.html,
-        headers: { 'Content-Security-Policy': fixture.policy },
-      });
-      if (name === '/api/snapshot' || name === '/api/studio') {
-        seen.add(name);
-        if (!populated) return route.fulfill({ json: fixture[name.slice(5)] });
-        if (name === '/api/studio') return route.fulfill({
-          json: offline ? { ...data.studio, worker: stale(data.studio.worker) } : data.studio,
-        });
-        const snapshot = rated ? data.after : data.before;
-        if (!offline) return route.fulfill({ json: snapshot });
-        // A stale relay can serve an old "current" receipt from before disconnection.
-        return route.fulfill({ json: {
-          ...snapshot,
-          monitor: stale(snapshot.monitor),
-          repair_worker: stale(snapshot.repair_worker),
-          studio_worker: stale(snapshot.studio_worker),
-          review_worker: {
-            ...stale(snapshot.review_worker),
-            advisories: { status: 'current', updated_at: snapshot.generated_at - 3600 },
-          },
-        } });
-      }
-      if (name === '/favicons/cart') return route.fulfill({ status: 204 });
-      if (populated && rated && url.pathname + url.search === '/api/outcomes?days=7') {
-        return route.fulfill({ json: data.outcomes });
-      }
-      if (Object.hasOwn(fixture.assets, name)) return route.fulfill({ path: fixture.assets[name] });
+    if (url.origin === origin) {
+      let reply;
+      if (request.method() === 'GET') reply = get(url);
+      if (request.method() === 'POST' && populated) reply = post(url.pathname, request);
+      if (reply) return route.fulfill(reply);
     }
     errors.push('Unexpected request ' + url);
     return route.abort();

@@ -73,6 +73,11 @@ class AssetChecks:
     def findings(self, location):
         for path, rule in self.issues:
             severity, title = _RULES[rule]
-            yield dict(
-                kind="asset", severity=severity, rule=rule, title=title, path=location(path), line=None
-            )
+            yield {
+                "kind": "asset",
+                "severity": severity,
+                "rule": rule,
+                "title": title,
+                "path": location(path),
+                "line": None,
+            }

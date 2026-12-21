@@ -1,4 +1,5 @@
 import { AppLink } from '@/components/app-link';
+import { Textarea } from '@/components/ui/textarea';
 import { useState } from 'react';
 import { AlertTriangle, Copy, Search, Star, X } from 'lucide-react';
 import { useSnapshot } from '../../api';
@@ -173,9 +174,14 @@ function Inspector({
           </button>
         )}
       </div>
-      <pre tabIndex={0} role="region" aria-label="SQL text">
-        {sql(q)}
-      </pre>
+      <Textarea
+        aria-label="SQL text"
+        value={sql(q)}
+        readOnly
+        spellCheck={false}
+        wrap="off"
+        className="mt-3 max-h-60 overflow-auto font-mono text-xs leading-relaxed"
+      />
       {q.evidence.sample_status === 'no_recent_sample' && (
         <p>No recent sample. Current speed is unverified.</p>
       )}

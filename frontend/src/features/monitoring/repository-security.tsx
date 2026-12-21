@@ -220,6 +220,34 @@ function KindCounts({ scan }: { readonly scan: RepositoryScan }) {
   );
 }
 
+function DependencyInventory({ scan }: { readonly scan: RepositoryScan }) {
+  if (!scan.inventory?.length) return null;
+  return (
+    <Disclosure
+      label="Dependency coverage"
+      className="disclosure-panel dependency-coverage"
+    >
+      <ul>
+        {keyed(
+          scan.inventory,
+          (file) => `${file.path}\n${file.packages}`,
+        ).map(({ key, item: file }) => (
+          <li key={key}>
+            <code>{file.path}</code>
+            <span>
+              {file.packages} package{' '}
+              {file.packages === 1 ? 'entry' : 'entries'}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {scan.inventory.length < (scan.checked_manifests ?? 0) ? (
+        <p>Showing the first {scan.inventory.length} inputs.</p>
+      ) : null}
+    </Disclosure>
+  );
+}
+
 function Coverage({ scan }: { readonly scan: RepositoryScan }) {
   const files = scan.files ?? 0;
   const omitted = scan.omitted_files ?? 0;
@@ -290,30 +318,7 @@ function Coverage({ scan }: { readonly scan: RepositoryScan }) {
             there for file and package details.
           </p>
         ) : null}
-        {scan.inventory?.length ? (
-          <Disclosure
-            label="Dependency coverage"
-            className="disclosure-panel dependency-coverage"
-          >
-            <ul>
-              {keyed(
-                scan.inventory,
-                (file) => `${file.path}\n${file.packages}`,
-              ).map(({ key, item: file }) => (
-                <li key={key}>
-                  <code>{file.path}</code>
-                  <span>
-                    {file.packages} package{' '}
-                    {file.packages === 1 ? 'entry' : 'entries'}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            {scan.inventory.length < (scan.checked_manifests ?? 0) ? (
-              <p>Showing the first {scan.inventory.length} inputs.</p>
-            ) : null}
-          </Disclosure>
-        ) : null}
+        <DependencyInventory scan={scan} />
       </div>
       <Findings scan={scan} />
     </>
@@ -381,7 +386,7 @@ function AdvisoryNotice({
   const seconds =
     typeof info.updated_at === 'number'
       ? Date.now() / 1000 - info.updated_at
-      : NaN;
+      : Number.NaN;
   if (
     info.status === 'current' &&
     info.updated_at &&

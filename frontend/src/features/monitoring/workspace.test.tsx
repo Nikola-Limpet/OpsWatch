@@ -79,10 +79,10 @@ describe('Monitoring workspace', () => {
       { ...query, name: 'Idle', evidence: { interval_calls: 0 } },
     ];
     renderWorkspace('/queries', data);
-    const [missing, idle] = await screen.findAllByRole('article');
+    const [, missing, idle] = await screen.findAllByRole('row');
     expect(missing).toHaveTextContent('Unverified');
-    expect(missing).toHaveTextContent('Calls No sample');
-    expect(idle).toHaveTextContent('Calls 0');
+    expect(within(missing).getAllByRole('cell')[3]).toHaveTextContent('No sample');
+    expect(within(idle).getAllByRole('cell')[3]).toHaveTextContent(/^0$/);
   });
   it('aligns unverified service labels and marks only responses above their configured threshold', async () => {
     const data = snapshotFixture();

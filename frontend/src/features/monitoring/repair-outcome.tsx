@@ -2,6 +2,7 @@ import { CopyableCode } from '@/components/copy-button';
 import { Hint } from '@/components/hint';
 import { External, safeURL } from '../../components';
 import type { Incident, PullRequestReview, Repair } from '../../types';
+import { NightlyThreadLinks } from './nightly-threads';
 import { repairNextStep } from './repair-next-step';
 import { ReviewFindings } from './review-findings';
 
@@ -96,6 +97,7 @@ export function RepairOutcome({
   const nextStep = current ? repairNextStep(job, canRetry) : null;
   return (
     <>
+      <NightlyThreadLinks job={job} />
       {job.superseded_by ? (
         <p className="agent-summary">Covered by {job.superseded_by}.</p>
       ) : null}

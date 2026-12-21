@@ -4,6 +4,7 @@ import { Wrench } from 'lucide-react';
 import { action } from '../../api';
 import { External } from '../../components';
 import type { PullRequestReview, ReviewFix, Snapshot } from '../../types';
+import { NightlyThreadLinks } from './nightly-threads';
 import { fixInProgress } from './work-status';
 
 const steps: Record<ReviewFix['status'], string> = {
@@ -46,6 +47,7 @@ export function ReviewFixStatus({ job }: { readonly job: PullRequestReview }) {
         </span>{' '}
         {fix.review_note}
       </p>
+      <NightlyThreadLinks job={fix} />
       {fix.failed_check ? <p>Failed check: {fix.failed_check}</p> : null}
       {fix.error ? <p className="warning">{fix.error}</p> : null}
       {fix.summary && !fixInProgress(job) ? (

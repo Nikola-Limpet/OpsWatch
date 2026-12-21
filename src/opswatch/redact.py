@@ -70,6 +70,13 @@ _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b")
 # In a diff, the leading + or - alone cannot be the local part of an address.
 # Keep matching actual addresses elsewhere on the same line, including in decorator arguments.
 _DIFF_EMAIL = re.compile(r"(?!^[+-]@)" + _EMAIL.pattern, re.MULTILINE)
+# Limit the exception to quoted fixture constants in test diffs. Other detectors
+# still apply, including registered environment values and URL user information.
+_FIXTURE_EMAIL = re.compile(
+    r"""(?!(?<=["'])(?:alice|bob|user|test|admin)@(?:example\.invalid|test\.example)(?=["']))"""
+    + _DIFF_EMAIL.pattern,
+    re.MULTILINE,
+)
 _JWT = re.compile(r"(?<![\w-])eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b")
 
 
@@ -149,9 +156,9 @@ def redact_text(text: str, limit: int = 2000) -> str:
     return display_text(_redact(text, _EMAIL)[:limit])
 
 
-def redact_diff(block: str, *, fields=True) -> str:
+def redact_diff(block: str, *, fields=True, test_fixture=False) -> str:
     """Scan the entire unified diff, including secrets spanning multiple lines."""
-    return display_text(_redact(block, _DIFF_EMAIL, fields=fields))
+    return display_text(_redact(block, _FIXTURE_EMAIL if test_fixture else _DIFF_EMAIL, fields=fields))
 
 
 def sanitize(value: Any, depth: int = 0) -> Any:

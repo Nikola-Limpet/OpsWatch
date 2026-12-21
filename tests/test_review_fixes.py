@@ -253,6 +253,9 @@ async def test_disputed_findings_leave_the_pr_unchanged(flow):
         ({"url": "https://github.com/other/web/pull/10"}, "verify the pull request"),
         ({"headRefName": "main", "baseRefName": "main"}, "pull request branch"),
         ({"author": {"login": "mallory"}}, "signed-in account"),
+        ({"author": "octo"}, "signed-in account"),
+        ({"commits": None}, "signed-in account"),
+        ({"commits": [{"oid": "0" * 40, "authors": [{"login": "octo"}]}]}, "signed-in account"),
         ({"commits": [{"authors": [{"login": "octo"}, {"login": "mallory"}]}]}, "signed-in account"),
         ({"commits": [{"authors": [{"login": ""}]}]}, "signed-in account"),
         ({"commits": []}, "signed-in account"),
@@ -267,6 +270,19 @@ async def test_unverified_pull_requests_never_reach_the_agent(flow, change, mess
     # No agent ran, so the request does not use one of the two daily fixes.
     for _ in range(2):
         assert (await flow.execute())["status"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [None, {}, {"authors": []}, {"authors": [{"login": "octo"}, None]}, {"authors": "octo"}],
+)
+async def test_unverified_commit_cannot_hide_among_verified_commits(flow, extra):
+    flow.pull["commits"].insert(0, {"oid": "0" * 40, **extra} if extra is not None else None)
+    result = await flow.execute()
+    assert result["status"] == "blocked"
+    assert "signed-in account" in result["error"]
+    assert not flow.prompts
+    assert not flow.pushed()
 
 
 async def test_a_main_branch_never_receives_an_agent_commit(flow):

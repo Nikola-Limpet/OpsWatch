@@ -133,6 +133,32 @@ async def test_rename_representation_can_change_only_with_exact_provider_counts(
     assert "--no-renames" in runner.await_args.args[0] and runner.await_count == 7
 
 
+async def test_alternate_representation_reconciles_binary_files_with_the_same_rename_policy():
+    moved = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
+    removed = "diff --git a/old.py b/old.py\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-x\n"
+    added = "diff --git a/new.py b/new.py\nnew file mode 100644\n@@ -0,0 +1 @@\n+x\n"
+    bundle = "diff --git a/app.css b/app.css\nBinary files a/app.css and b/app.css differ\n"
+    alternative = removed + added + bundle
+    files = "0\t1\told.py\x001\t0\tnew.py\x00"
+    runner = AsyncMock(
+        side_effect=[
+            PART,
+            ANCESTOR,
+            "",
+            "",
+            f"{ANCESTOR}\n{HEAD}",
+            moved + bundle,
+            alternative,
+            files + "-\t-\tapp.css\x00",
+            files + "1\t1\tapp.css\x00",
+        ]
+    )
+    revision = Revision(BASE, HEAD, 3, "main", 2, 2)
+    assert await fetch_diff(JOB, ARGS, ENV, revision, runner=runner) == alternative
+    for call in runner.await_args_list[-3:]:
+        assert "--no-renames" in call.args[0]
+
+
 async def test_large_stdout_allowance_does_not_expand_stderr():
     script = f"import sys; sys.stderr.buffer.write(b'x' * {MAX_OUTPUT + 1})"
     with pytest.raises(RuntimeError, match="exceeded the output limit"):
@@ -235,6 +261,13 @@ async def test_git_fallback_rejects_truncated_text_file_and_ambiguous_binary_nam
     [
         "1\t1\tcafé\tfile.bundle\x001\t1\t\x00only-old\x00",
         "1\t1\tcafé\tfile.bundle",
+        "1\t1\tcafé\tfile.bundle\x00",
+        "1\t1\tcafé\tfile.bundle\x001\t1\twrong.py\x00",
+        "1\t1\tcafé\tfile.bundle\x001\t1\tapp.py\x001\t1\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x00-1\t1\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x00１\t1\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x001\t١\tapp.py\x00",
+        "1\t1\tcafé\tfile.bundle\x000\t1\tapp.py\x00",
     ],
 )
 async def test_git_fallback_rejects_truncated_or_unterminated_numstat(bad_raw_stat):

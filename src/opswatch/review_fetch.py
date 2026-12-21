@@ -11,6 +11,7 @@ from .repairs import GITHUB_GIT
 from .review_batches import MAX_DIFF_BYTES, diff_lines
 
 _SHA = re.compile("[0-9a-f]{40}")
+_STAT_COUNT = re.compile(r"\d{1,12}", re.ASCII)
 _LARGE_DIFF = re.compile(r"HTTP 406|exceeded the output limit|diff (?:is too large|exceed|too large)", re.I)
 _INCOMPLETE = "The diff does not cover all reported files and changes. Review manually."
 
@@ -68,17 +69,18 @@ def _parse_numstat_z(output):
         else:
             key = (path,)
             index += 1
+        if key in entries or not all(key) or any("\ufffd" in name for name in key):
+            raise ValueError(_INCOMPLETE)
         if add_s == "-" and del_s == "-":
             entries[key] = None
+        elif _STAT_COUNT.fullmatch(add_s) and _STAT_COUNT.fullmatch(del_s):
+            entries[key] = (int(add_s), int(del_s))
         else:
-            try:
-                entries[key] = (int(add_s), int(del_s))
-            except ValueError:
-                raise ValueError(_INCOMPLETE) from None
+            raise ValueError(_INCOMPLETE)
     return entries
 
 
-async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner):
+async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner, renames):
     # Pinned local git diff honors .gitattributes (-diff), emitting binary
     # entries for marked text assets while GitHub counts their lines. Ask
     # Git authoritatively which paths were binary-marked and verify the
@@ -91,7 +93,7 @@ async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated,
         "-z",
         "--no-ext-diff",
         "--no-textconv",
-        "--find-renames",
+        renames,
         "--submodule=short",
         ancestor,
         head,
@@ -120,17 +122,17 @@ async def _verify_binary_deficit(git, ancestor, head, stats, revision, isolated,
             stdout_limit=MAX_DIFF_BYTES,
         )
     )
-    marked = {path for key, value in attr_stat.items() if value is None for path in key}
-    extra_add = sum(
-        counts[0]
-        for key, counts in raw_stat.items()
-        if counts is not None and all(path in marked for path in key)
-    )
-    extra_del = sum(
-        counts[1]
-        for key, counts in raw_stat.items()
-        if counts is not None and all(path in marked for path in key)
-    )
+    # Never attribute a missing text record or a different rename pairing to a binary file.
+    if attr_stat.keys() != raw_stat.keys():
+        raise ValueError(_INCOMPLETE)
+    extra_add = extra_del = 0
+    for key, visible in attr_stat.items():
+        raw = raw_stat[key]
+        if visible is not None and raw != visible:
+            raise ValueError(_INCOMPLETE)
+        if visible is None and raw is not None:
+            extra_add += raw[0]
+            extra_del += raw[1]
     if (files, additions + extra_add, deletions + extra_del) != (
         revision.files,
         revision.additions,
@@ -234,24 +236,29 @@ async def _git_diff(github, number, revision, env, runner):
                 stdout_limit=MAX_DIFF_BYTES,
             )
 
-        patch = await diff("--find-renames")
+        renames = "--find-renames"
+        patch = await diff(renames)
         stats = _diff_stats(patch)
-        if stats is not None and stats[:3] == (revision.files, revision.additions, revision.deletions):
-            return patch
-        if stats is not None and stats[0] == revision.files and stats[3]:
-            await _verify_binary_deficit(git, ancestor, head, stats, revision, isolated, directory, runner)
-            return patch
         # Providers can classify the same changes as a rename or as an add/delete.
-        # Try just one alternate representation and require full parity for it too.
-        if "\nrename from " in patch:
-            alt = await diff("--no-renames")
-            if _complete(alt, revision):
-                return alt
-        elif "\nnew file mode " in patch and "\ndeleted file mode " in patch:
-            alt = await diff("--find-renames=25%")
-            if _complete(alt, revision):
-                return alt
-        raise ValueError(_INCOMPLETE)
+        # Apply the same binary verification to the one alternate representation.
+        if stats is not None and stats[0] != revision.files:
+            if "\nrename from " in patch:
+                renames = "--no-renames"
+            elif "\nnew file mode " in patch and "\ndeleted file mode " in patch:
+                renames = "--find-renames=25%"
+            else:
+                raise ValueError(_INCOMPLETE)
+            patch = await diff(renames)
+            stats = _diff_stats(patch)
+        if stats is None or stats[0] != revision.files:
+            raise ValueError(_INCOMPLETE)
+        if stats[1:3] != (revision.additions, revision.deletions):
+            if not stats[3]:
+                raise ValueError(_INCOMPLETE)
+            await _verify_binary_deficit(
+                git, ancestor, head, stats, revision, isolated, directory, runner, renames
+            )
+        return patch
 
 
 async def fetch_diff(job, args, env, revision, *, runner):

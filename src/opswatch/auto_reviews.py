@@ -78,7 +78,7 @@ async def _watch(requests: PullRequests):
                 await asyncio.sleep(5)
                 continue
             await scan(requests)
-        except (sqlite3.Error, ValueError) as exc:
+        except (sqlite3.Error, ValueError, LookupError, AttributeError, TypeError, RecursionError) as exc:
             log.warning("Automatic PR scan postponed (%s)", type(exc).__name__)
         await asyncio.sleep(SCAN_INTERVAL)
 

@@ -70,6 +70,8 @@ _GENERATED_LOCKS = {
 }
 _BUNDLE = re.compile(r"\.(?:(?:min|bundle)\.(?:[cm]?js|css)|(?:[cm]?js|css)\.map)$", re.I)
 _MINIFIED = re.compile(r"^[+-][^\n]{32768}", re.MULTILINE)
+_OUTPUT = re.compile(r"(?:^|/)(?:dist|build|dashboard_assets/web/assets)/", re.I)
+_TEST_PATH = re.compile(r"(?:^|/)(?:tests?/|__tests__/|test_[^/]+\.py$)|\.(?:test|spec)\.[cm]?[jt]sx?$")
 _METADATA_CHANGE = re.compile(
     r"^(?:old mode |new file mode |deleted file mode |rename from |copy from )", re.M
 )
@@ -113,7 +115,7 @@ def _generated_kind(block):
     if all(_BUNDLE.search(path) for path in paths) or (
         all(path.lower().endswith((".js", ".mjs", ".cjs", ".css")) for path in paths)
         and _MINIFIED.search(block)
-        and _has_unpaired_minified_line(block)
+        and (all(_OUTPUT.search(path) for path in paths) or _has_unpaired_minified_line(block))
     ):
         return "generated_files"
     return None
@@ -128,6 +130,7 @@ _REFERENCE = re.compile(
     rf"|{_IDENT} *: *{_TYPE}(?: *= *None)?"
     rf"|(?:if|elif) +{_IDENT} *[!=]= *{_IDENT} *:"
     rf"""|{_IDENT} *= *{_IDENT}\.headers\.get\((['"])(?i:authorization|cookie|x-api-key)\1\)"""
+    rf"""|cookie *= *f(['"])sid=\{{{_IDENT}\}}\2"""
 )
 
 
@@ -227,14 +230,13 @@ def _safe_file(block):
         return "", 0
     # Screen the WHOLE file first. Splitting anything earlier can put a credential's
     # name and value or the ends of a private key in separate reviewer prompts.
-    masked = redact_diff(block)
+    paths = _HEADER.fullmatch(block.partition("\n")[0]).groups()
+    masked = redact_diff(block, test_fixture=all(_TEST_PATH.search(path) for path in paths))
     if block.count("\n") != masked.count("\n"):
         return "", 0
     lines = StringIO()
     yaml_file = _YAML.search(block.partition("\n")[0])
-    python_file = all(
-        path.endswith((".py", ".pyi")) for path in _HEADER.fullmatch(block.partition("\n")[0]).groups()
-    )
+    python_file = all(path.endswith((".py", ".pyi")) for path in paths)
     hidden = 0
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):

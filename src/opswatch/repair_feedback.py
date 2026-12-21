@@ -199,6 +199,10 @@ def read_report(path: Path) -> dict:
         report = json.loads(path.read_text())
     except (OSError, ValueError):
         report = None
+    return validate_report(report)
+
+
+def validate_report(report) -> dict:
     if (
         not isinstance(report, dict)
         or report.get("outcome") not in ("fixed", "blocked")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import json
 import signal
 import time
 
@@ -12,7 +11,7 @@ from .account_reviews import ACCOUNT, AUTO_SINCE
 from .auto_reviews import discovery
 from .repository_scans import RepositoryScans
 from .review_comment import publish_review
-from .reviews import PullRequests
+from .reviews import PullRequests, saved_review
 from .storage import retry_write, write_row
 
 
@@ -36,20 +35,21 @@ def _authorized(requests, row):
 
 
 async def _send(requests, row):
-    if not _authorized(requests, row):
-        return "skipped", None
     try:
+        if not _authorized(requests, row):
+            return "skipped", None
+        reports, _ = saved_review(row)
         url = await publish_review(
             row["github"].split("/")[0],
             row["github"],
             row["number"],
             row["head_sha"],
-            json.loads(row["reviews"]),
+            reports,
             base=row["base"],
             base_sha=row["base_sha"],
             authorized=lambda: _authorized(requests, row),
         )
-    except ValueError:
+    except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
         return "skipped", None
     except (OSError, RuntimeError):
         return ("failed" if row["comment_attempts"] >= 5 else "pending"), None

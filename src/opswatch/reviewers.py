@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .codex_runtime import check_codex_access, codex_environment
+from .nightly_reviews import NightlyReviews
 from .redact import sanitize
 from .review_report import (
     BatchReport,
@@ -132,41 +134,45 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
             schema, report = Path(directory) / "schema.json", Path(directory) / "result.json"
             response = QualityReport if role == "quality" else BatchReport
             schema.write_text(json.dumps(response.model_json_schema()))
-            await runner(
-                [
-                    "codex",
-                    "exec",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--ephemeral",
-                    "--no-subagents",
-                    "--skip-git-repo-check",
-                    "--sandbox",
-                    "read-only",
-                    "--disable",
-                    "shell_tool",
-                    "-c",
-                    'web_search="disabled"',
-                    "-c",
-                    'approval_policy="never"',
-                    "-c",
-                    'shell_environment_policy.inherit="none"',
-                    "--model",
-                    model,
-                    "-c",
-                    f'model_reasoning_effort="{config.agent.reasoning}"',
-                    "--output-schema",
-                    str(schema),
-                    "--output-last-message",
-                    str(report),
-                    "-",
-                ],
-                cwd=directory,
-                env={**env, "HOME": directory},
-                stdin=prompt,
-                timeout=config.repair.timeout_seconds,
-            )
-            report_data = response.model_validate_json(report.read_bytes())
+            if isinstance(runner, NightlyReviews):
+                output = await runner.review(role, prompt, schema, model, config)
+                report_data = response.model_validate(output)
+            else:
+                await runner(
+                    [
+                        "codex",
+                        "exec",
+                        "--ignore-user-config",
+                        "--ignore-rules",
+                        "--ephemeral",
+                        "--no-subagents",
+                        "--skip-git-repo-check",
+                        "--sandbox",
+                        "read-only",
+                        "--disable",
+                        "shell_tool",
+                        "-c",
+                        'web_search="disabled"',
+                        "-c",
+                        'approval_policy="never"',
+                        "-c",
+                        'shell_environment_policy.inherit="none"',
+                        "--model",
+                        model,
+                        "-c",
+                        f'model_reasoning_effort="{config.agent.reasoning}"',
+                        "--output-schema",
+                        str(schema),
+                        "--output-last-message",
+                        str(report),
+                        "-",
+                    ],
+                    cwd=directory,
+                    env={**env, "HOME": directory},
+                    stdin=prompt,
+                    timeout=config.repair.timeout_seconds,
+                )
+                report_data = response.model_validate_json(report.read_bytes())
             record = report_data.record(batch)
             Review.model_validate({key: record[key] for key in Review.model_fields})
             return record
@@ -185,6 +191,8 @@ async def _run_review(role, prompt, batch, config, model, env, runner):
             return _blocked(role, "timed out", execution_failed=True)
         if isinstance(exc, ValueError):
             return _blocked(role, "returned an invalid structured report", execution_failed=True)
+        if isinstance(runner, NightlyReviews):
+            return _blocked(role, "could not run. Check T3 Code Nightly", execution_failed=True)
         return _blocked(role, "could not run. Check the Codex CLI and sign-in", execution_failed=True)
 
 
@@ -260,24 +268,32 @@ def _ranked_findings(unique, reports):
     ordered = sorted(unique, key=priority)
     if len(ordered) <= CombinedReview.max_findings:
         return ordered
-    # Preserve evidence from a batch that flagged each control, even if it would
-    # otherwise be displaced by 20 unrelated higher-priority findings.
-    required = set()
+    # Checks belong to batches, not individual findings. Keep *all* security
+    # evidence from one representative batch per flagged control. At most three
+    # batches of five findings fit inside the 20-finding display limit.
+    batches = set()
     for control in SecurityChecks.model_fields:
         evidence = [
-            item
-            for report in reports
+            (priority(item), index)
+            for index, report in enumerate(reports)
             if report.get("security", {}).get(control) == "finding"
             for item in report["findings"]
             if split_finding(item)[1] == "Security"
         ]
         if evidence:
-            required.add(min(evidence, key=priority))
+            batches.add(min(evidence)[1])
+    required = Counter()
+    for index in batches:
+        for item in reports[index]["findings"]:
+            if split_finding(item)[1] == "Security":
+                # Only unmasked duplicates were collapsed by _combine.
+                required[item] = required[item] + 1 if "[redacted]" in item else 1
     selected = []
     for item in ordered:
-        if item in required or len(selected) + len(required) < CombinedReview.max_findings:
+        if required[item] or len(selected) + required.total() < CombinedReview.max_findings:
             selected.append(item)
-            required.discard(item)
+            if required[item]:
+                required[item] -= 1
     return selected
 
 
@@ -360,7 +376,8 @@ async def review_patch(
     env = codex_environment(config)
     by_role = {role: [] for role in ROLES}
     if before_start is not None:
-        await check_codex_access(env)
+        if not isinstance(runner, NightlyReviews):
+            await check_codex_access(env)
         await retry_write(before_start)
     timeout = config.repair.review_timeout_seconds if allow_partial else None
     try:

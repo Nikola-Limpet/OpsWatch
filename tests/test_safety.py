@@ -2,7 +2,9 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 
+import httpx
 import pytest
 import yaml
 
@@ -25,6 +27,65 @@ def check_settings(path, *, as_json=True):
 
 def findings(config):
     return [item["check"] for item in safety_report(config)["findings"]]
+
+
+@pytest.mark.parametrize(
+    ("status", "issue"),
+    [
+        (200, "relay_access"),
+        (401, None),
+        (403, None),
+        (302, "relay_unverified"),
+        (500, "relay_unverified"),
+        (None, "relay_unverified"),
+    ],
+)
+def test_relay_check_is_opt_in_uses_no_credentials_and_never_reads_the_body(
+    tmp_path, monkeypatch, status, issue
+):
+    origin = "https://private.example.invalid"
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", origin + "/")
+    monkeypatch.setenv("OPSWATCH_RELAY_BRIDGE_TOKEN", "private-marker")
+    monkeypatch.setenv("OPSWATCH_RELAY_BYPASS_TOKEN", "private-marker")
+    requests = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert method == "GET"
+        assert kwargs == {"follow_redirects": False, "trust_env": False, "timeout": 5}
+        requests.append(url)
+        if status is None:
+            raise httpx.ConnectError("private-marker")
+        yield httpx.Response(401 if url.endswith("/") else status, stream=httpx.ByteStream(b"private-marker"))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    config = Config(data_dir=str(tmp_path))
+    assert not safety_report(config)["findings"] and not requests
+    report = safety_report(config, check_relay=True)
+    assert requests == [origin + "/", origin + "/api/snapshot"]
+    assert "private" not in json.dumps(report)
+    expected = [issue, issue] if status is None else [issue] if issue else []
+    assert [item["check"] for item in report["findings"]] == expected
+    assert report["controls"]["relay"] == ("review" if issue else "anonymous_requests_denied")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "",
+        "http://public.invalid",
+        "https://user@a.test",
+        "https://a.test/?key=x",
+        "https://a.test/private",
+        "https://a.test:bad",
+        "https://a.test\\@b.test",
+    ],
+)
+def test_relay_origin_must_be_safe_before_anonymous_checks(tmp_path, monkeypatch, invalid):
+    monkeypatch.setenv("OPSWATCH_RELAY_URL", invalid)
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: pytest.fail("must not contact the relay"))
+    report = safety_report(Config(data_dir=str(tmp_path)), check_relay=True)
+    assert [item["check"] for item in report["findings"]] == ["relay_origin"]
 
 
 def test_repair_model_check_is_local_and_does_not_print_the_diagnosis_model(tmp_path):

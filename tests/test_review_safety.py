@@ -365,9 +365,10 @@ def test_ordinary_auth_references_are_reviewable_without_exposing_literal_values
     raw = patch(
         "session.py",
         " password: str | None = None\n+def verify(token: str, secret: str) -> bool:\n"
-        '+    token = request.headers.get("authorization")\n+    if token == expected:\n+        return True',
+        '+    token = request.headers.get("authorization")\n+    cookie = f"sid={val}"\n'
+        "+    if token == expected:\n+        return True",
     )
-    raw = raw.replace("@@ -1,1 +1,2 @@\n", "@@ -1,2 +1,5 @@ def verify(token: str) -> bool:\n")
+    raw = raw.replace("@@ -1,1 +1,2 @@\n", "@@ -1,2 +1,6 @@ def verify(token: str) -> bool:\n")
     visible = prepare_review(raw, allow_partial=partial)
     assert visible.batches == (raw,) and not visible.limited
 
@@ -379,6 +380,8 @@ def test_ordinary_auth_references_are_reviewable_without_exposing_literal_values
         'token = request.headers.get("authorization", "sensitive-input")',
         'if token == "sensitive-input":',
         'token = request.headers.get("sensitive-input")',
+        'cookie = f"sid=sensitive-input{val}"',
+        'cookie = f"sid={val!s}"',
         "token = (",
         "password: str | None = None # sensitive-input",
     ],
@@ -399,3 +402,38 @@ def test_exact_auth_shape_still_honors_environment_and_file_coverage(monkeypatch
     monkeypatch.delenv("SECRET_FROM_ENV")
     with pytest.raises(ValueError):
         prepare_review(raw.replace("session.py", "config.yaml"), allow_partial=False)
+
+
+@pytest.mark.parametrize("address", ["alice@example.invalid", "test@test.example"])
+def test_quoted_fixture_email_is_usable_only_in_tests_and_never_overrides_other_filters(address, monkeypatch):
+    raw = patch("tests/account.py", f'+account(email="{address}")')
+    assert prepare_review(raw, allow_partial=False).batches == (raw,)
+    assert address not in redact_text(address)
+    for changed in [
+        raw.replace("tests/", "src/"),
+        raw.replace("a/tests/", "a/src/"),
+        raw.replace(address, "unrecognized@example.invalid"),
+        raw.replace(address, address + ".com"),
+        raw.replace(address, "alice@example.org"),
+        raw.replace('email="', 'password="'),
+        raw.replace('email="', 'email="owner@private.test", contact="'),
+    ]:
+        with pytest.raises(ValueError):
+            prepare_review(changed, allow_partial=False)
+    monkeypatch.setenv("OPS_API_SECRET", address)
+    with pytest.raises(ValueError):
+        prepare_review(raw, allow_partial=False)
+
+
+def test_built_assets_and_lockfiles_are_counted_without_crowding_out_source_changes():
+    old = "x" * 70000
+    new = "y" * 70000
+    compiled = patch("dist/app.js", f"+{new}").replace("-old()", "-" + old)
+    lockfile = patch("package-lock.json", "+generated()")
+    sources = "".join(patch(f"src/{name}.js", f"+{name}()") for name in ("one", "two", "three"))
+    result = prepare_review(compiled + lockfile + sources, allow_partial=True)
+    assert result.limited and result.files == 5 and result.omitted_files == 2
+    assert result.generated_files == result.lock_files == 1
+    assert result.batches == (sources,)
+    config = patch("build/config.js", "+configure()")
+    assert prepare_review(config, allow_partial=True).batches == (config,)

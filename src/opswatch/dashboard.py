@@ -26,6 +26,7 @@ from .config import Config
 from .favicons import Favicons
 from .formatting import incident_markup, next_step_text
 from .health import REPAIR_TIMEOUT, applicable, monitor_status, periodic, recent, recent_sample
+from .nightly_links import attach_threads
 from .redact import sanitize
 from .repair_feedback import check_label
 from .repairs import Repairs, missing_failure_evidence, requires_local_review, reviewable_outcome
@@ -159,7 +160,7 @@ def _worker_status(heartbeat, now, timeout=REPAIR_TIMEOUT):
     return {"status": status, "last_cycle": heartbeat}
 
 
-def snapshot(config: Config) -> dict:
+def snapshot(config: Config, *, include_nightly: bool = False) -> dict:
     refresh_selection(config)
     targets = {t.id: t for t in config.targets if t.enabled}
     checks, incidents, open_items, heartbeat, repairs = [], [], [], None, []
@@ -264,6 +265,8 @@ def snapshot(config: Config) -> dict:
                             }
                         )
                     )
+            if include_nightly:
+                attach_threads(db, repairs, review_data["pr_reviews"])
     else:
         review_data = review_snapshot(config, None)
     now = time.time()
@@ -455,7 +458,7 @@ def application(config: Config) -> FastAPI:
 
     async def state(request: Request):
         try:
-            return JSONResponse(snapshot(config))
+            return JSONResponse(snapshot(config, include_nightly=True))
         except sqlite3.Error:
             return JSONResponse(
                 {"error": "Monitor data is temporarily unavailable. Try refreshing."}, status_code=503

@@ -201,6 +201,8 @@ def test_historical_missing_next_step_has_dashboard_guidance():
     for quote in ('"', "'", "`"):
         assert next_step_text(f"{quote}/fix{quote}.") == f"{quote}a code repair{quote}."
         assert next_step_text(f"{quote}/fix/details{quote}") == f"{quote}/fix/details{quote}"
+    assert next_step_text("“Run /fix?” (Run /fix?)") == "“Start a code repair?” (Start a code repair?)"
+    assert next_step_text("“/fix?x=1” (/fix/details)") == "“/fix?x=1” (/fix/details)"
     assert next_step_text("Run /fix?") == "Start a code repair?"
     assert next_step_text(None) == "Review the recorded evidence."
 

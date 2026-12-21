@@ -49,7 +49,7 @@ export function SelectMenu({
       <SelectContent
         position="popper"
         align="start"
-        aria-label={`${trigger['aria-label']} options`}
+        aria-label={trigger['aria-label']}
       >
         {options ? (
           <SelectGroup>

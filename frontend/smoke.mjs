@@ -85,11 +85,20 @@ async function checkReview(page, offline, inspect) {
     await confirm.click();
     await page.getByRole('button', { name: 'Confirmed', pressed: true }).waitFor();
     const rating = page.getByRole('combobox', { name: 'Finding rating' });
+    assert.equal(await rating.getAttribute('aria-haspopup'), 'dialog');
     await rating.press('Enter');
-    const choices = page.getByRole('listbox', { name: 'Finding rating options' });
+    const dialog = page.getByRole('dialog', { name: 'Finding rating' });
+    const choices = dialog.getByRole('listbox', { name: 'Finding rating options' });
     await choices.waitFor();
+    assert.equal(await dialog.getAttribute('aria-modal'), 'true');
+    assert(await dialog.evaluate(element => {
+      const trigger = document.querySelector('[aria-label="Finding rating"][role="combobox"]');
+      return element.id && trigger?.getAttribute('aria-controls') === element.id;
+    }));
     await inspect('rating choices');
-    await page.getByRole('option', { name: 'Needs rating' }).click();
+    await page.keyboard.press('n');
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Needs rating');
+    await page.keyboard.press('Enter');
     await choices.waitFor({ state: 'hidden' });
     await page.getByText('No matching reviews', { exact: true }).waitFor();
     await inspect('rating filter');
@@ -362,4 +371,4 @@ try {
 }
 const serious = [...issues.values()].filter(issue => ['serious', 'critical'].includes(issue.impact));
 console.log('axe-core', axe.version, 'audits', audits, 'distinct issues', issues.size, 'serious or critical', serious.length);
-assert.equal(serious.length, 0, 'Fix serious and critical accessibility violations');
+assert.equal(issues.size, 0, 'Fix all accessibility violations');

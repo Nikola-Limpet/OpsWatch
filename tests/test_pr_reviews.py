@@ -1126,3 +1126,12 @@ def test_every_flagged_control_retains_a_visible_security_finding_after_truncati
     result["findings"] = result["findings"][:-3]
     with pytest.raises(ValueError, match="inconsistent security"):
         completed_security([result])
+
+
+async def test_citation_retry_never_resends_sensitive_report_text(workspace, commands):
+    secret = "ghp_" + "synthetic_hidden_value_for_test"
+    commands.results[1].update(verdict="changes_requested", findings=[finding(secret, line=51)])
+    result = await run_automatic_review(workspace, commands)
+    assert len(commands.prompts) == 2
+    assert result["status"] == "blocked" and result["comment_status"] == "skipped"
+    assert secret not in str(result) + str(commands.prompts)

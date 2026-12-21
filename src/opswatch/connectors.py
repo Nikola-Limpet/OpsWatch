@@ -797,6 +797,7 @@ class Collector:
                 {"stats_reset": reset, "sample_limit": 200, "sampled_statements": len(rows)},
             )
         )
+        low_volume = []
         current, previous = {}, self.store.get(f"pg:{target.id}", {})
         sampled_at = time.time()
         gap = sampled_at - self.store.get(f"pg_sample:{target.id}", 0)
@@ -821,22 +822,27 @@ class Collector:
                 # An individual statement can reset without a reset of the whole extension.
                 current[key]["baseline_reset"] = True
                 continue
-            if calls < target.min_query_calls:
+            if not calls:
                 continue
+            enough_calls = calls >= target.min_query_calls
             mean = round(elapsed / calls, 2)
-            observations.append(
+            samples = observations if enough_calls else low_volume
+            samples.append(
                 Observation(
                     target.id,
                     "query:" + key,
                     "query performance",
-                    mean <= target.slow_ms,
-                    "Query exceeds interval average threshold"
+                    mean <= target.slow_ms if enough_calls else None,
+                    "Below minimum calls for alert evaluation"
+                    if not enough_calls
+                    else "Query exceeds interval average threshold"
                     if mean > target.slow_ms
                     else "Query interval average within threshold",
                     {
                         "query_id": row["queryid"],
                         "query": scrub_sql(row["query"]),
                         "interval_calls": calls,
+                        "min_query_calls": target.min_query_calls,
                         "interval_mean_ms": mean,
                         "interval_total_ms": round(elapsed, 2),
                         "threshold_ms": target.slow_ms,
@@ -847,7 +853,7 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
-        self.store.save_query_baseline(target.id, current, sampled_at, poll_started)
+        self.store.save_query_baseline(target.id, current, sampled_at, poll_started, low_volume)
         return observations, []
 
     async def server(self, target: Target):

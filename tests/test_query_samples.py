@@ -240,3 +240,21 @@ async def test_failure_between_baseline_save_and_window_update_is_ignored(db):
     assert db.query()["successes"] == 1
     db.store.observe_query_poll(target, [], db.config, db.now + 30)
     assert db.store.get("pg:db") is None
+    db.store.save_query_baseline("db", baseline, db.now + 32, db.now + 30)
+    assert db.store.get("pg:db") is None
+
+
+async def test_low_volume_is_visible_without_triggering_or_overwriting_an_alert(db):
+    await db.poll(calls=1, mean=1500)
+    assert db.query()["evidence"]["interval_calls"] == 5
+    assert db.incident()["occurrences"] == 1
+    await db.poll(calls=5, mean=20)
+    await db.poll(calls=5, mean=20)
+    assert db.incident()["status"] == "resolved"
+    await db.poll(calls=1, mean=1500)
+    (sample,) = snapshot(db.config)["queries"]
+    assert sample["healthy"] is None
+    assert sample["evidence"]["interval_calls"] == 1
+    assert sample["evidence"]["min_query_calls"] == 5
+    assert len(sample["history"]) >= 2
+    assert not db.store.incidents()

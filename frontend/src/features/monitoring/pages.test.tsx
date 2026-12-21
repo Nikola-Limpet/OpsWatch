@@ -374,7 +374,7 @@ describe('incident evidence and recorded queries', () => {
     expect(screen.getByRole('list', { name: 'Repair progress' })).toBeVisible();
   });
 
-  it('keeps the last latency visible without calling a missing query recovered', () => {
+  it('keeps the last latency visible without calling a missing query recovered', async () => {
     const data = snapshotFixture();
     data.queries = [{
       name: 'Orders',
@@ -391,6 +391,7 @@ describe('incident evidence and recorded queries', () => {
       },
     }];
     mount(<QueriesPage />, data);
+    await userEvent.click(screen.getByRole('button', { name: 'Stale 1' }));
     expect(screen.getByText(/No recent sample.*outside the latest/)).toBeVisible();
     expect(screen.getByText('Quiet')).toBeVisible();
     expect(screen.getByText('350 ms')).toBeVisible();
@@ -416,6 +417,62 @@ describe('incident evidence and recorded queries', () => {
     expect(within(detail).getByText('Quiet')).toBeVisible();
     expect(within(detail).getByText(/No recent sample.*speed is unverified/)).toBeVisible();
     expect(within(detail).queryByText(/Recovery was confirmed/)).toBeNull();
+  });
+
+  it('tracks stale SQL across reloads and links only the exact database and query', async () => {
+    const data = snapshotFixture();
+    const user = userEvent.setup();
+    const query = {
+      target: 'db',
+      key: 'query:1',
+      kind: 'query performance',
+      name: 'Orders',
+      checked: data.generated_at,
+      healthy: false,
+      title: 'Slow orders',
+      evidence: {
+        query: 'SELECT id FROM orders',
+        interval_mean_ms: 20,
+        interval_calls: 5,
+      },
+    };
+    data.queries = [
+      {
+        ...query,
+        stale: true,
+        history: [
+          [900, 4],
+          [1800, 20],
+        ],
+      },
+      { ...query, target: 'other', name: 'Other' },
+      {
+        ...query,
+        key: 'query:2',
+        evidence: { query: 'SELECT id FROM products' },
+      },
+    ];
+    data.incidents = [
+      { ...data.incidents[0], target: 'db', key: query.key, kind: query.kind },
+    ];
+    const view = mount(<QueriesPage />, data);
+    for (const button of screen.getAllByText('View SQL')) {
+      await user.click(button);
+      expect(screen.queryByText(/Linked incidents/)).toBeNull();
+    }
+    await user.click(screen.getByRole('button', { name: 'Stale 1' }));
+    await user.click(screen.getByRole('button', { name: /Track Orders/ }));
+    view.unmount();
+    mount(<QueriesPage />, data);
+    await user.click(screen.getByRole('button', { name: 'Tracked 1' }));
+    await user.click(screen.getByText('View SQL'));
+    expect(
+      screen.getByText('View incident report →').closest('a'),
+    ).toHaveAttribute('href', '/incidents?ref=OW-0001');
+    expect(screen.getByText(/Peak 20 ms/)).toBeVisible();
+    await user.type(screen.getByRole('searchbox'), 'products');
+    expect(screen.getByText('No matching queries')).toBeVisible();
+    localStorage.removeItem('opswatch-tracked-queries');
   });
 
   it('displays interval query measurements without executing SQL', async () => {

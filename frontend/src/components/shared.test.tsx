@@ -171,6 +171,9 @@ describe('shared wording and ranking', () => {
 });
 
 it('keeps URL paths intact when translating bare commands', () => {
+  expect(nextStepText('/fix/details /incident?x=1 /diagnose#section /fix')).toBe(
+    '/fix/details /incident?x=1 /diagnose#section a code repair',
+  );
   expect(nextStepText('See https://example.org/fix or /diagnose')).toBe(
     'See https://example.org/fix or an agent investigation',
   );
@@ -181,8 +184,12 @@ it('uses the configured year at the New Year boundary', () => {
   try {
     vi.setSystemTime(new Date('2026-01-01T06:00:00Z'));
     const before = Date.parse('2026-01-01T04:00:00Z') / 1000;
-    expect(timestamp(before, 'America/New_York')).toContain('2025');
-    expect(timestamp(before, 'UTC')).not.toContain('2026');
+    const year = new Intl.DateTimeFormat(undefined, { year: 'numeric', timeZone: 'UTC' });
+    expect(timestamp(before, 'America/New_York')).toContain(year.format(Date.UTC(2025, 6)));
+    expect(timestamp(before, 'UTC')).not.toContain(year.format(Date.UTC(2026, 6)));
+    // Both timestamps share the UTC year but straddle midnight in New York.
+    // The same comparison in the host timezone cannot satisfy both assertions.
+    expect(timestamp(before, 'UTC')).not.toMatch(/202[56]/);
   } finally {
     vi.useRealTimers();
   }

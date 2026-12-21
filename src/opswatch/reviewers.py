@@ -187,7 +187,11 @@ async def _run_review(role, prompt, batch, config, model, env, runner, *, expect
             and 0 < len(report_data.findings) <= Review.max_findings
         ):
             # Compare locally before rendering or truncation. Never persist invalid locations.
-            record["_citation"] = _issue_identity(report_data)
+            issues = _issue_identity(report_data)
+            # A correction must repeat the unchanged text. If screening alters
+            # any field, do not send a second prompt containing that report.
+            if all(safe_report_text(field, 600) == field for issue in issues for field in issue):
+                record["_citation"] = issues
         return record
     except (ValueError, OSError, RuntimeError) as exc:
         # CLI failures can echo the entire private prompt. Keep them out of the relay and logs.

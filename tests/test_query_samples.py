@@ -234,6 +234,15 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
+async def test_postgres_collector_stores_the_supplied_poll_start_separately_from_sample_time(db):
+    target = db.config.targets[0]
+    started = db.now + 10
+    db.now += 30
+    await db.service.collector.collect(target, poll_started=started)
+    assert db.store.get("pg_started:db") == started
+    assert db.store.get("pg_sample:db") == db.now
+
+
 async def test_late_failed_poll_cannot_erase_a_newer_baseline_or_recovery(db):
     await db.poll(calls=5, mean=10)
     target = db.config.targets[0]

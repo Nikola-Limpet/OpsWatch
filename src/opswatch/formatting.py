@@ -94,7 +94,7 @@ def next_step_text(value: str | None) -> str:
         "incident": "Review incident evidence",
     }
     return re.sub(
-        r"(?<!\S)(\(?)(?:(Use|Run|Send)\s+)?/(diagnose|fix|incident)(?=\)?[.,;:!?]?(?:\s|$))(?:\s+OW-[0-9]+)?",
+        r"""(?<!\S)([("'\x60“‘]?)(?:(Use|Run|Send)\s+)?/(diagnose|fix|incident)(?=[)"'\x60”’]?[.,;:!?]?(?!\S))(?:\s+OW-[0-9]+)?""",
         lambda match: match[1] + (actions if match[2] else nouns)[match[3].lower()],
         value or "Review the recorded evidence.",
         flags=re.I,

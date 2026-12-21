@@ -198,6 +198,9 @@ def test_historical_missing_next_step_has_dashboard_guidance():
     from opswatch.formatting import next_step_text
 
     assert next_step_text("(/fix) /fix/details /incident?x=1") == "(a code repair) /fix/details /incident?x=1"
+    for quote in ('"', "'", "`"):
+        assert next_step_text(f"{quote}/fix{quote}.") == f"{quote}a code repair{quote}."
+        assert next_step_text(f"{quote}/fix/details{quote}") == f"{quote}/fix/details{quote}"
     assert next_step_text("Run /fix?") == "Start a code repair?"
     assert next_step_text(None) == "Review the recorded evidence."
 

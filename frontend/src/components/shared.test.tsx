@@ -171,6 +171,10 @@ describe('shared wording and ranking', () => {
 });
 
 it('keeps URL paths intact when translating bare commands', () => {
+  for (const quote of ['"', "'", '`']) {
+    expect(nextStepText(quote + '/fix' + quote + '.')).toBe(quote + 'a code repair' + quote + '.');
+    expect(nextStepText(quote + '/fix/details' + quote)).toBe(quote + '/fix/details' + quote);
+  }
   expect(nextStepText('Run /fix?')).toBe('Start a code repair?');
   expect(nextStepText('(/fix)')).toBe('(a code repair)');
   expect(nextStepText('/fix/details /incident?x=1 /diagnose#section /fix')).toBe(

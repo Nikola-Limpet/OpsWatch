@@ -101,15 +101,14 @@ function stepIdentifiers(step: TimelineStep) {
     });
   if (typeof ids.pr_url === 'string') {
     const href = safeURL(ids.pr_url);
-    if (
-      href &&
-      /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*\/?$/.test(href)
-    ) {
-      const number = href.match(/\/pull\/(\d+)/)?.[1];
+    const match = href?.match(
+      /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)\/?$/,
+    );
+    if (href && match) {
       pills.push({
         key: 'pr',
         label: 'PR',
-        value: number ? `#${number}` : 'Pull request',
+        value: `#${match[1]}`,
         href,
       });
     }

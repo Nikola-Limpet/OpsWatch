@@ -181,6 +181,7 @@ def _create_merged_repair(
     key: str = "http",
     merge_commit: str | None = SHA_MERGED,
     reviewed_commit: str | None = SHA_REVIEWED,
+    merged_head: str | None = None,
     pre_deploy_id: str | None = "dep-old",
     pre_deploy_sha: str | None = SHA_OLD,
 ):
@@ -227,6 +228,8 @@ def _create_merged_repair(
         updates["commit_sha"] = reviewed_commit
     if merge_commit:
         updates["merge_commit_sha"] = merge_commit
+    if merged_head:
+        updates["merged_head_sha"] = merged_head
     jobs.update(job["id"], "merged", **updates)
     return incident, jobs.get(job["id"])
 
@@ -1446,9 +1449,14 @@ def test_matching_sha_without_deployed_at_sampled_before_merge_cannot_verify(tmp
     store = Store(cfg.data_dir)
     now = time.time()
 
-    # Merge occurs at now - 10, with no distinct merge_commit (uses reviewed_commit).
+    # Merge occurs at now - 10, with independent merged_head confirming reviewed commit merged unchanged.
     incident, _ = _create_merged_repair(
-        cfg, store, now=now - 10, merge_commit=None, reviewed_commit=SHA_REVIEWED
+        cfg,
+        store,
+        now=now - 10,
+        merge_commit=None,
+        reviewed_commit=SHA_REVIEWED,
+        merged_head=SHA_REVIEWED,
     )
     # All samples are fresh (within 60s interval) but taken BEFORE merged_at (now - 10),
     # and the deployment check omits deployed_at!
@@ -2133,4 +2141,458 @@ def test_healthy_successor_with_disabled_http_probing_requires_manual_verificati
     assert record["status"] == "manual_verification_required"
     assert record["manual_verification_required"] is True
     assert record["verified_at"] == now - 60
+    store.close()
+
+
+def test_reactivating_rolled_back_revision_waits_for_post_reactivation_checks(tmp_path):
+    """Reactivating a rolled-back revision with its original deployed_at must wait for new checks."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    _create_merged_repair(cfg, store, now=now - 200)
+    store.set("heartbeat", now - 30)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 40, deployed_at=now - 40
+    )
+    _observe_probes_and_coverage(store, cfg, now - 30)
+    assert tracker.reconcile(now=now - 30)[0]["status"] == "verified"
+
+    # Roll back dep-fix at now - 20.
+    store.set("heartbeat", now - 20)
+    _observe_deployment(
+        store,
+        cfg,
+        deployment_id="dep-old",
+        commit_sha=SHA_OLD,
+        now=now - 20,
+        deployed_at=now - 300,
+        rollback=True,
+    )
+    assert tracker.reconcile(now=now - 20)[0]["status"] == "rolled_back"
+
+    # Reactivate the SAME dep-fix with its original pre-rollback deployed_at (now - 40).
+    # Pre-rollback probes & logs from now - 30 are still within the 60s window, so without a
+    # reactivation boundary they would falsely verify immediately!
+    store.set("heartbeat", now)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now, deployed_at=now - 40
+    )
+    (reactivated,) = tracker.reconcile(now=now)
+    assert reactivated["status"] == "awaiting_verification"
+    assert reactivated["probe_status"] == "pending"
+    assert reactivated["coverage_status"] == "delayed"
+    assert reactivated["verified_at"] is None
+
+    # Once new probes and log coverage arrive AFTER reactivation, verification succeeds.
+    store.set("heartbeat", now + 10)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now + 10, deployed_at=now - 40
+    )
+    _observe_probes_and_coverage(store, cfg, now + 10)
+    (reverified,) = tracker.reconcile(now=now + 10)
+    assert reverified["status"] == "verified"
+    assert reverified["verified_at"] == now + 10
+    store.close()
+
+
+def test_healthy_http_successor_with_failed_or_stale_direct_check_stays_unverified(tmp_path):
+    """Healthy HTTP successor stays unverified when the original direct check fails or is stale."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    # Original incident on direct check 'http-latency'.
+    _create_merged_repair(cfg, store, now=now - 200, kind="performance", key="http-latency")
+    store.set("heartbeat", now - 40)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-a", commit_sha=SHA_MERGED, now=now - 50, deployed_at=now - 50
+    )
+    _observe_probes_and_coverage(store, cfg, now - 40)
+    store.observe(
+        Observation("web", "http-latency", "performance", True, "Latency ok", {"latency_ms": 50}),
+        cfg,
+        now - 40,
+    )
+    assert tracker.reconcile(now=now - 40)[0]["status"] == "verified"
+
+    # Deploy successor B at now - 10; HTTP probe passes, but original 'http-latency' check fails.
+    store.set("heartbeat", now)
+    _observe_deployment(store, cfg, deployment_id="dep-b", commit_sha=SHA_NEXT, now=now, deployed_at=now - 10)
+    _observe_probes_and_coverage(store, cfg, now)
+    store.observe(
+        Observation("web", "http-latency", "performance", False, "Latency slow", {"latency_ms": 4000}),
+        cfg,
+        now,
+    )
+    (failed_direct,) = tracker.reconcile(now=now)
+    assert failed_direct["status"] != "verified"
+    assert failed_direct["status"] in {"probe_failed", "recurred"}
+
+    # Also verify a non-HTTP direct check (e.g. 'custom-check') failing or stale on a healthy HTTP successor.
+    store2 = Store(tmp_path / "custom")
+    tracker2 = VerificationTracker(cfg, store2)
+    _create_merged_repair(cfg, store2, now=now - 200, kind="availability", key="custom-check")
+    store2.set("heartbeat", now - 40)
+    _observe_deployment(
+        store2, cfg, deployment_id="dep-a", commit_sha=SHA_MERGED, now=now - 50, deployed_at=now - 50
+    )
+    _observe_probes_and_coverage(store2, cfg, now - 40)
+    store2.observe(Observation("web", "custom-check", "availability", True, "Custom ok", {}), cfg, now - 40)
+    assert tracker2.reconcile(now=now - 40)[0]["status"] == "verified"
+
+    # Successor B has fresh HTTP & coverage, but custom-check is stale (now - 40 < now - 10).
+    store2.set("heartbeat", now)
+    _observe_deployment(
+        store2, cfg, deployment_id="dep-b", commit_sha=SHA_NEXT, now=now, deployed_at=now - 10
+    )
+    _observe_probes_and_coverage(store2, cfg, now)
+    (stale_direct,) = tracker2.reconcile(now=now)
+    assert stale_direct["status"] == "awaiting_verification"
+
+    # Fail custom-check on successor B (without reopening incident yet via check row directly).
+    with store2.db:
+        store2.db.execute(
+            "UPDATE checks SET healthy=0, checked=? WHERE target='web' AND key='custom-check'",
+            (now,),
+        )
+    (failed_custom,) = tracker2.reconcile(now=now)
+    assert failed_custom["status"] == "probe_failed"
+    store.close()
+    store2.close()
+
+
+def test_formatting_reads_nested_timeline_recurrence_for_cli_incidents(tmp_path):
+    """incident_message falls back to timeline.recurrence when top-level recurrence is absent."""
+    cfg = _config(tmp_path)
+    now = time.time()
+    item = {
+        "ref": "OW-0002",
+        "target": "web",
+        "key": "http",
+        "kind": "availability",
+        "severity": "critical",
+        "title": "Health check failed",
+        "status": "open",
+        "updated": now,
+        "occurrences": 1,
+        "evidence": {"http_status": 503},
+        "action": "No action taken",
+        "next_step": "Inspect the incident.",
+        "timeline": {
+            "status": "recurred",
+            "label": "Failure recurred",
+            "steps": [{"title": "Recurrence", "label": "Recurred after recovery"}],
+            "recurrence": {
+                "incident_ref": "OW-0002",
+                "prior_incident_ref": "OW-0001",
+                "prior_repair_ref": "RF-0001",
+                "after_verified_recovery": True,
+                "auto_repair_paused": True,
+                "last_known_working_revision": {"deployment_id": "dep-fix", "commit_sha": SHA_MERGED},
+            },
+        },
+    }
+    rendered = incident_message(item, cfg)
+    assert "RECURRED" in rendered
+    assert "RF-0001" in rendered
+    assert "OW-0001" in rendered
+    assert "dep-fix" in rendered
+    assert "paused" in rendered.lower()
+
+
+def test_delayed_event_between_deploy_and_verified_recovery_triggers_no_recurrence_or_pause(tmp_path):
+    """A delayed log timestamped after deploy but before verified recovery causes no recurrence or pause."""
+    cfg = _config(tmp_path, auto_fix=True)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    _create_merged_repair(cfg, store, now=now - 300)
+    store.set("heartbeat", now - 100)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 200, deployed_at=now - 200
+    )
+    _observe_probes_and_coverage(store, cfg, now - 100)
+    (verified,) = tracker.reconcile(now=now - 100)
+    assert verified["status"] == "verified"
+    assert verified["verified_at"] == now - 100
+    while pending := store.pending():
+        for row in pending:
+            store.delivered(row["id"], json.loads(row["payload"]))
+
+    # Deliver a delayed failure at `now` whose actual event timestamp was now - 150 (after deploy
+    # now - 200, but BEFORE verified recovery now - 100!).
+    store.set("heartbeat", now)
+    store.observe(
+        Observation(
+            "web",
+            "http",
+            "availability",
+            False,
+            "Delayed pre-recovery failure",
+            {
+                "http_status": 503,
+                "deployment_id": "dep-fix",
+                "timestamp": now - 150,
+                "timestamp_estimated": False,
+            },
+            immediate=True,
+        ),
+        cfg,
+        now,
+    )
+    delayed = store.incidents(status="open")[0]
+
+    (after,) = tracker.reconcile(now=now)
+    assert after["status"] != "recurred"
+    assert after["recurrence"] is None
+    assert tracker.auto_repair_paused(delayed) is None
+    assert not any(json.loads(row["payload"]).get("event") == "recurred" for row in store.pending())
+    store.close()
+
+
+def test_working_revision_prefers_newer_healthy_b_over_older_verified_a(tmp_path):
+    """If A was verified, B later worked, and C fails, recurrence recommends newer working B."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    # 1. Verify A at now - 200.
+    _create_merged_repair(cfg, store, now=now - 300)
+    store.set("heartbeat", now - 200)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-a", commit_sha=SHA_MERGED, now=now - 220, deployed_at=now - 220
+    )
+    _observe_probes_and_coverage(store, cfg, now - 200)
+    assert tracker.reconcile(now=now - 200)[0]["status"] == "verified"
+
+    # 2. Deploy healthy successor B at now - 100 and record B as working.
+    store.set("heartbeat", now - 100)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-b", commit_sha=SHA_NEXT, now=now - 110, deployed_at=now - 110
+    )
+    _observe_probes_and_coverage(store, cfg, now - 100)
+    assert tracker.reconcile(now=now - 100)[0]["status"] == "verified"
+
+    # 3. Deploy C and fail -> recurrence recommends B (observed now - 100), not older A (now - 200)!
+    store.set("heartbeat", now)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-c", commit_sha=SHA_UNRELATED, now=now - 10, deployed_at=now - 10
+    )
+    _observe_probes_and_coverage(store, cfg, now, http_healthy=False, http_status=503)
+    (recurred,) = tracker.reconcile(now=now)
+    assert recurred["status"] == "recurred"
+    assert recurred["recurrence"]["failing_revision"]["deployment_id"] == "dep-c"
+    assert recurred["recurrence"]["last_known_working_revision"]["deployment_id"] == "dep-b"
+    store.close()
+
+
+def test_cleared_recurrence_pause_updates_reconciled_summary(tmp_path):
+    """After clearing a recurrence pause, subsequent reconciliation reflects unpaused status in summary."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+    tracker = VerificationTracker(cfg, store)
+
+    _, job = _create_merged_repair(cfg, store, now=now - 200)
+    store.set("heartbeat", now - 100)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 120, deployed_at=now - 120
+    )
+    _observe_probes_and_coverage(store, cfg, now - 100)
+    assert tracker.reconcile(now=now - 100)[0]["status"] == "verified"
+
+    store.set("heartbeat", now - 20)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-next", commit_sha=SHA_NEXT, now=now - 30, deployed_at=now - 30
+    )
+    _observe_probes_and_coverage(store, cfg, now - 20, http_healthy=False, http_status=503)
+    paused = tracker.reconcile(now=now - 20)[0]
+    assert paused["recurrence"]["auto_repair_paused"] is True
+    assert "paused while you review" in paused["summary"].lower()
+
+    tracker.clear_recurrence_pause(job["id"])
+    store.set("heartbeat", now)
+    unpaused = tracker.reconcile(now=now)[0]
+    assert unpaused["status"] == "recurred"
+    assert unpaused["recurrence"]["auto_repair_paused"] is False
+    assert "paused while you review" not in unpaused["summary"].lower()
+    assert "cleared after review" in unpaused["summary"].lower()
+    store.close()
+
+
+def test_legacy_repair_without_recorded_environment_stays_unknown_across_target_reconfig(tmp_path):
+    """A legacy repair without recorded environment never inherits the live target environment."""
+    from opswatch.verification import load_read_only_timelines
+
+    cfg = _config(tmp_path)
+    cfg.targets[0].environment = "production"
+    store = Store(cfg.data_dir)
+    Repairs(cfg, store)
+    now = time.time()
+
+    incident = store.observe(
+        Observation("web", "http", "availability", False, "Down", {"http_status": 503}, "critical"),
+        cfg,
+        now - 120,
+    )
+    # Seed a legacy merged repair row with no recorded environment metadata.
+    with store.db:
+        store.db.execute(
+            "INSERT INTO repair_jobs (incident,repository,status,created,updated,payload) "
+            "VALUES (?,'web','merged',?,?,?)",
+            (
+                incident["ref"],
+                now - 100,
+                now - 100,
+                json.dumps(
+                    {
+                        "evidence": incident,
+                        "context": {
+                            "target": {"id": "web", "name": "Store API", "kind": "railway"},
+                            "checks": [],
+                        },
+                        "destination": ["owner/web", "main"],
+                        "merge_commit_sha": SHA_MERGED,
+                        "merged_at": now - 100,
+                    }
+                ),
+            ),
+        )
+    store.set("heartbeat", now)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-fix", commit_sha=SHA_MERGED, now=now - 20, deployed_at=now - 20
+    )
+    _observe_probes_and_coverage(store, cfg, now)
+
+    tracker = VerificationTracker(cfg, store)
+    (rec1,) = tracker.reconcile(now=now)
+    assert rec1["status"] == "unknown"
+    assert rec1["environment_id"] is None
+    assert rec1["verified_at"] is None
+    # Second reconcile keeps environment unknown rather than turning "unknown" into a concrete env ID.
+    tracker.reconcile(now=now)
+    rec2 = tracker.get("RF-0001")
+    assert rec2["status"] == "unknown"
+    assert rec2["environment_id"] is None
+
+    # A new failure on the reconfigured production target must NOT link as a recurrence of the legacy merge.
+    store.observe(
+        Observation("web", "http", "availability", False, "Down again", {"http_status": 503}, "critical"),
+        cfg,
+        now + 10,
+    )
+    new_inc = store.incidents(status="open")[0]
+    timelines, _ = load_read_only_timelines(store.db, cfg, [new_inc], now + 10, include_summaries=False)
+    assert new_inc["ref"] not in timelines
+    store.close()
+
+
+def test_reviewed_sha_alone_without_merge_or_merged_head_stays_unknown(tmp_path):
+    """Without merge_commit_sha or merged_head_sha, commit_sha alone cannot confirm deployment."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    now = time.time()
+
+    _create_merged_repair(
+        cfg,
+        store,
+        now=now - 120,
+        merge_commit=None,
+        reviewed_commit=SHA_REVIEWED,
+        merged_head=None,
+    )
+    store.set("heartbeat", now)
+    _observe_deployment(
+        store, cfg, deployment_id="dep-rev", commit_sha=SHA_REVIEWED, now=now - 20, deployed_at=now - 20
+    )
+    _observe_probes_and_coverage(store, cfg, now)
+
+    (record,) = VerificationTracker(cfg, store).reconcile(now=now)
+    assert record["status"] == "unknown"
+    assert record["deployment_status"] == "unknown"
+    assert record["verified_at"] is None
+    store.close()
+
+
+def test_large_merged_history_reconciles_in_bounded_batches_and_skips_unchanged_writes(tmp_path):
+    """Large history (>1000 merges) reconciles in bounded batches and skips unchanged writes."""
+    cfg = _config(tmp_path)
+    store = Store(cfg.data_dir)
+    Repairs(cfg, store)
+    now = time.time()
+
+    # Seed 1050 historical merged jobs (> SQLite's default 999 parameter limit) across environments.
+    rows_inc = []
+    rows_job = []
+    for i in range(1, 1051):
+        env = "staging" if i % 2 == 0 else "production"
+        rows_inc.append((f"log:bulk-{i % 5}", now - 2000 + i, now - 2000 + i))
+        rows_job.append(
+            (
+                f"OW-{i:04d}",
+                now - 1500 + i,
+                now - 1500 + i,
+                json.dumps(
+                    {
+                        "evidence": {
+                            "id": i,
+                            "ref": f"OW-{i:04d}",
+                            "target": "web",
+                            "key": f"log:bulk-{i % 5}",
+                            "kind": "application error",
+                        },
+                        "context": {
+                            "target": {"id": "web", "environment": env, "environment_id": env},
+                            "checks": [],
+                        },
+                        "destination": ["owner/web", "main"],
+                        "merge_commit_sha": SHA_MERGED,
+                        "merged_at": now - 1500 + i,
+                    }
+                ),
+            )
+        )
+    with store.db:
+        store.db.executemany(
+            "INSERT INTO incidents (target,key,kind,severity,title,evidence,status,opened,updated) "
+            "VALUES ('web',?,'application error','warning','Old','{}','resolved',?,?)",
+            rows_inc,
+        )
+        store.db.executemany(
+            "INSERT INTO repair_jobs (incident,repository,status,created,updated,payload) "
+            "VALUES (?,'web','merged',?,?,?)",
+            rows_job,
+        )
+
+    tracker = VerificationTracker(cfg, store)
+    first = tracker.reconcile(now=now)
+    assert len(first) == 1050
+
+    # Second reconcile evaluates only the latest per condition (5 keys * 2 envs = 10),
+    # and skips rewriting unchanged rows!
+    before_changes = store.db.total_changes
+    second = tracker.reconcile(now=now + 5)
+    assert len(second) <= 20
+    assert store.db.total_changes == before_changes
+
+    # _recurrence_paused stays bounded and selects the latest matching environment merge.
+    probe_inc = store.observe(
+        Observation(
+            "web",
+            "log:bulk-1",
+            "application error",
+            False,
+            "New failure",
+            {"message": "TypeError: boom", "timestamp": now + 10},
+            immediate=True,
+        ),
+        cfg,
+        now + 10,
+    )
+    assert Repairs(cfg, store)._recurrence_paused(probe_inc) is True
     store.close()

@@ -524,6 +524,7 @@ class Repairs:
             _merge_rank,
             _positive_time,
             _pre_deploy_from_job,
+            _repair_num_from_ref,
             recorded_repair_environment,
             target_environment_id,
         )
@@ -535,22 +536,67 @@ class Repairs:
             ).fetchone()
         )
         tracker = VerificationTracker(self.config, self.store) if has_verifications else None
+
+        # Bounded recent merges ordered by effective merge time, plus the indexed verification winner.
+        candidate_rows = {
+            row["id"]: row
+            for row in self.store.db.execute(
+                "SELECT id, updated, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
+                "AND json_extract(payload,'$.evidence.target')=? "
+                "AND json_extract(payload,'$.evidence.key')=? "
+                "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, id DESC LIMIT 20",
+                (item["ref"], item["target"], item["key"]),
+            )
+        }
+        indexed_verifications: dict[str, dict] = {}
+        if has_verifications:
+            ver_row = self.store.db.execute(
+                "SELECT repair_id, payload FROM repair_verifications "
+                "WHERE target=? AND environment=? AND condition_key=? AND incident_ref!=? "
+                "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, "
+                "CAST(SUBSTR(repair_id, 4) AS INTEGER) DESC LIMIT 1",
+                (item["target"], env_id, item["key"], item["ref"]),
+            ).fetchone()
+            if ver_row:
+                indexed_verifications[ver_row["repair_id"]] = json.loads(ver_row["payload"])
+                rep_num = _repair_num_from_ref(ver_row["repair_id"])
+                if rep_num is not None and rep_num not in candidate_rows:
+                    row = self.store.db.execute(
+                        "SELECT id, updated, payload FROM repair_jobs "
+                        "WHERE id=? AND status='merged' AND incident!=?",
+                        (rep_num, item["ref"]),
+                    ).fetchone()
+                    if row:
+                        candidate_rows[row["id"]] = row
+
+        if not candidate_rows:
+            return False
+
+        # Batch-load verification records for the bounded candidate set in one query.
+        if has_verifications:
+            missing_refs = [
+                f"RF-{rid:04d}" for rid in candidate_rows if f"RF-{rid:04d}" not in indexed_verifications
+            ]
+            if missing_refs:
+                placeholders = ",".join("?" for _ in missing_refs)
+                for row in self.store.db.execute(
+                    f"SELECT repair_id, payload FROM repair_verifications "
+                    f"WHERE repair_id IN ({placeholders})",
+                    tuple(missing_refs),
+                ):
+                    indexed_verifications[row["repair_id"]] = json.loads(row["payload"])
+
         latest_merged = None
         latest_payload = None
         latest_record = None
         latest_rank = None
-        for row in self.store.db.execute(
-            "SELECT id, updated, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
-            "AND json_extract(payload,'$.evidence.target')=? "
-            "AND json_extract(payload,'$.evidence.key')=? ORDER BY id DESC",
-            (item["ref"], item["target"], item["key"]),
-        ):
+        for row in candidate_rows.values():
             payload = json.loads(row["payload"])
             payload.setdefault("updated", row["updated"])
             ref = f"RF-{row['id']:04d}"
-            record = tracker.get(ref) if tracker is not None else None
+            record = indexed_verifications.get(ref)
             merged_env_id, _ = recorded_repair_environment(payload, record)
-            if merged_env_id != env_id:
+            if merged_env_id is None or merged_env_id != env_id:
                 continue
             rank = _merge_rank(payload, fallback_id=row["id"])
             if latest_rank is None or rank > latest_rank:

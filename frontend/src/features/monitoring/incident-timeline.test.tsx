@@ -316,4 +316,25 @@ describe('Single incident timeline', () => {
     expect(screen.getByText(/Matched deployment dep-fix was rolled back/)).toBeVisible();
     expect(screen.getByText('dep-0')).toBeVisible();
   });
+
+  it('extracts the final PR number even when owner is pull and repository is numeric', () => {
+    const data = snapshotFixture();
+    data.incidents[0].timeline = baseTimeline({
+      steps: [
+        {
+          key: 'pr',
+          title: 'Merged PR',
+          status: 'passed',
+          label: 'Merged',
+          detail: 'Merged pull request.',
+          at: 1_793_000_050,
+          identifiers: { pr_url: 'https://github.com/pull/123/pull/42' },
+        },
+      ],
+    });
+    mount(<IncidentsPage />, data);
+    const link = screen.getByRole('link', { name: 'PR #42' });
+    expect(link).toHaveAttribute('href', 'https://github.com/pull/123/pull/42');
+    expect(screen.queryByRole('link', { name: 'PR #123' })).not.toBeInTheDocument();
+  });
 });

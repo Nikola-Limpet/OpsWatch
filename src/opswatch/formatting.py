@@ -172,8 +172,18 @@ def _revision_summary(revision: dict | None) -> str:
     return str(dep_id or sha)
 
 
-def _recurrence_block(item: dict) -> str:
+def _item_recurrence(item: dict) -> dict | None:
     recurrence = item.get("recurrence")
+    if isinstance(recurrence, dict):
+        return recurrence
+    timeline = item.get("timeline")
+    if isinstance(timeline, dict) and isinstance(timeline.get("recurrence"), dict):
+        return timeline["recurrence"]
+    return None
+
+
+def _recurrence_block(item: dict) -> str:
+    recurrence = _item_recurrence(item)
     if not isinstance(recurrence, dict):
         return ""
     lines = []
@@ -211,7 +221,7 @@ def _timeline_block(item: dict) -> str:
 
 def incident_message(item: dict, config: Config) -> str:
     resolved = item.get("event") == "resolved" or item["status"] == "resolved"
-    recurred = item.get("event") == "recurred" or isinstance(item.get("recurrence"), dict)
+    recurred = item.get("event") == "recurred" or _item_recurrence(item) is not None
     quiet = resolved and quiet_resolution(item)
     quiet_query = quiet and item["kind"] == "query performance"
     badge = (
@@ -260,7 +270,7 @@ def incident_message(item: dict, config: Config) -> str:
         "" if action == "No action taken" else f"<b>Action</b>\n{html.escape(short(action, 220))}\n\n"
     )
     recurrence_text = _recurrence_block(item)
-    timeline_text = "" if recurrence_text else _timeline_block(item)
+    timeline_text = _timeline_block(item)
     return (
         f"{icon} <b>{badge} · {html.escape(short(name, 100))}</b>\n"
         f"<b>{html.escape(short(title, 180))}</b>\n"

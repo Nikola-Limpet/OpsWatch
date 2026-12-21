@@ -95,6 +95,10 @@ class Repair(Model):
     require_signed_commits: bool = Field(False, strict=True)
     repositories: list[RepairRepository] = Field(default_factory=list)
 
+    @property
+    def nightly_trust(self) -> str:
+        return "author_and_verified_personal_signatures" if self.require_signed_commits else "author_only"
+
 
 class Policy(Model):
     dry_run: bool = True

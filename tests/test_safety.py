@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from opswatch.config import Config, Target
-from opswatch.safety import safety_report
+from opswatch.safety import relay_sso_challenge, safety_report
 
 
 def check_settings(path, *, as_json=True):
@@ -117,7 +117,12 @@ def test_cli_does_not_create_data_or_contact_providers(tmp_path):
     assert code == 0
     assert report == {
         "status": "ok",
-        "controls": {"blocking_policy": "off", "repairs": "off", "ingest": "off"},
+        "controls": {
+            "blocking_policy": "off",
+            "repairs": "off",
+            "ingest": "off",
+            "nightly_trust": "author_only",
+        },
         "findings": [],
     }
     assert list(tmp_path.iterdir()) == [path]
@@ -277,7 +282,10 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
     config = Config(data_dir=str(tmp_path))
     config.repair.require_signed_commits = strict
     with closing(Store(tmp_path)) as store:
-        warnings = [f for f in safety_report(config)["findings"] if f["check"].startswith("nightly_")]
+        report = safety_report(config)
+        trust = "author_and_verified_personal_signatures" if strict else "author_only"
+        assert report["controls"]["nightly_trust"] == trust
+        warnings = [f for f in report["findings"] if f["check"].startswith("nightly_")]
         assert {f["check"] for f in warnings} == {"nightly_coding", "nightly_reviews"}
         assert all("full-access" in f["action"] and "prompt-only" in f["action"] for f in warnings)
         await execute(parser().parse_args(["doctor"]), config, store)
@@ -291,7 +299,12 @@ async def test_safety_flags_full_access_nightly_routing(tmp_path, monkeypatch, c
 @pytest.mark.parametrize(
     "location,check",
     [
-        ("https://id.invalid/sso/login?state=private", "relay_login_redirect"),
+        ("https://user@id.invalid/sso/login?state=private", "relay_login_redirect"),
+        ("https://id.invalid:bad/login", "relay_login_redirect"),
+        ("https://id.invalid/login#private", "relay_login_redirect"),
+        ("https://id.invalid/%6cogin", "relay_unverified"),
+        ("https://id.invalid/sso-api/login", "relay_login_redirect"),
+        ("https://id.invalid/LOGIN?" + "x" * 4096, "relay_login_redirect"),
         ("/login?next=private", "relay_login_redirect"),
         ("https://id.invalid/page?next=/login", "relay_unverified"),
         ("http://id.invalid/login", "relay_unverified"),
@@ -318,6 +331,25 @@ def test_login_redirect_is_distinct_but_never_proves_denial(tmp_path, monkeypatc
     assert location not in json.dumps(report)
 
 
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_json_followup_requires_two_https_urls_and_a_recognized_path(code):
+    origin = "https://dashboard.invalid/"
+    login = "https://id.invalid/SIGN-IN?return=private"
+    assert relay_sso_challenge(origin, code, login)
+    assert not relay_sso_challenge("http://localhost/", code, login)
+    assert not relay_sso_challenge(origin, 200, login)
+    for location in (
+        login + "\n",
+        "//id.invalid/login",
+        "https://id.invalid\\other/login",
+        "https://id%2einvalid/login",
+        "https://id.invalid/path?source=/login",
+        "https://id.invalid/login-page",
+        "https://vercel.com/login",
+    ):
+        assert not relay_sso_challenge(origin, code, location)
+
+
 @pytest.mark.parametrize(
     "second,issue",
     [
@@ -328,7 +360,8 @@ def test_login_redirect_is_distinct_but_never_proves_denial(tmp_path, monkeypatc
         (None, "relay_unverified"),
     ],
 )
-def test_safety_follows_up_vercel_challenge_only_on_original_path(tmp_path, monkeypatch, second, issue):
+@pytest.mark.parametrize("challenge", [302, 303])
+def test_safety_follows_up_challenge_only_on_original_path(tmp_path, monkeypatch, second, issue, challenge):
     origin = "https://private.example.invalid"
     monkeypatch.setenv("OPSWATCH_RELAY_URL", origin)
     visits = []
@@ -341,11 +374,13 @@ def test_safety_follows_up_vercel_challenge_only_on_original_path(tmp_path, monk
         assert url in (origin + "/", origin + "/api/snapshot")
         accept = kwargs["headers"]["Accept"]
         visits.append((url, accept))
-        status = 302 if accept == "*/*" else second
+        status = challenge if accept == "*/*" else second
         if status is None:
             raise httpx.ConnectError("private")
-        location = "https://vercel.com/sso-api?" + urlencode({"url": url, "nonce": "private"})
-        yield httpx.Response(status, headers={"location": location} if status == 302 else {})
+        location = "https://id.invalid/sso/login?state=private"
+        if challenge == 302:
+            location = "https://vercel.com/sso-api?" + urlencode({"url": url, "nonce": "private"})
+        yield httpx.Response(status, headers={"location": location} if status in (302, 303) else {})
 
     monkeypatch.setattr(httpx, "stream", stream)
     report = safety_report(Config(data_dir=str(tmp_path)), check_relay=True)
@@ -354,6 +389,6 @@ def test_safety_follows_up_vercel_challenge_only_on_original_path(tmp_path, monk
     ]
     assert [f["check"] for f in report["findings"]] == ([issue, issue] if issue else [])
     for key in ["relay_dashboard", "relay_snapshot"]:
-        assert report["controls"][key + "_challenge"] == "HTTP 302"
+        assert report["controls"][key + "_challenge"] == f"HTTP {challenge}"
         assert report["controls"][key] == (f"HTTP {second}" if second else "unreachable")
     assert "private" not in json.dumps(report)

@@ -63,11 +63,12 @@ Each anonymous GET to `/` and `/api/snapshot` uses an independent client without
 bridge credentials, environment proxies or the [automation bypass header](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation).
 It follows no redirects and reads no response body.
 
-Both paths must return **401 or 403**. If Vercel answers with its HTTPS SSO challenge
-(302 to the exact Vercel sign-in endpoint with a matching return URL and nonce),
-OpsWatch makes one fresh anonymous request to the **original path** with
+Both paths must return **401 or 403**. If an HTTPS gateway redirects to a recognized
+absolute HTTPS sign-in path, OpsWatch makes one fresh anonymous request to the **original path** with
 `Accept: application/json`. It never visits the sign-in URL or sends the challenge cookie.
-The second request must itself return 401 or 403. The report shows the initial 302
+Vercel's SSO endpoint requires a 302, the exact host and path, a matching return URL
+and a single nonempty nonce. The second request must itself return 401 or 403.
+The report shows the initial redirect status
 in `relay_dashboard_challenge` or `relay_snapshot_challenge` when that happens.
 For any other result the bridge pauses uploads and command
 polling. Check `uv run opswatch health --json` locally for the reason. Run

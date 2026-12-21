@@ -31,7 +31,7 @@ from .repairs import RUNNING, Repairs
 from .repository_scans import QUEUE_FULL, RepositoryScans, relay_scan
 from .review_fixes import FIX_ERRORS, REVIEW_REF, ReviewFixes
 from .reviews import PullRequests
-from .safety import RELAY_ACCESS_PROBLEMS, relay_access_problem, relay_probe_headers, vercel_sso_challenge
+from .safety import RELAY_ACCESS_PROBLEMS, relay_access_problem, relay_probe_headers, relay_sso_challenge
 from .selection import set_selection
 from .storage import Store, retry_write
 from .studio_protocol import READ_ACTIONS, validate_action
@@ -488,7 +488,7 @@ class CloudBridge:
             # One deadline covers both requests, including a possible SSO challenge.
             async with asyncio.timeout(ACCESS_TIMEOUT):
                 status, location = await self._anonymous_response(requested, as_json=False)
-                if vercel_sso_challenge(requested, status, location):
+                if relay_sso_challenge(requested, status, location):
                     status, location = await self._anonymous_response(requested, as_json=True)
                 return relay_access_problem(status, location)
         except (httpx.HTTPError, httpx.InvalidURL, OSError):

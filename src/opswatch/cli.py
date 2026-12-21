@@ -409,12 +409,7 @@ async def execute(args, config: Config, store: Store):
         reviews = "t3-nightly" if os.environ.get("OPSWATCH_NIGHTLY_REVIEW_PROJECT") else "codex"
         print(f"Coding backend: {coding if coding in ('codex', 't3-nightly') else 'unknown'}")
         print(f"Review backend: {reviews}")
-        trust = (
-            "author and verified personal signatures"
-            if config.repair.require_signed_commits
-            else "author only"
-        )
-        print(f"Nightly PRs and PR fixes: {trust}")
+        print(f"Nightly PRs and PR fixes: {config.repair.nightly_trust.replace('_', ' ')}")
         if "t3-nightly" in (coding, reviews):
             available = cli_path().is_file() and os.access(cli_path(), os.X_OK)
             print(f"~/.t3/bin/t3: {'installed' if available else 'missing'} (desktop full-access)")

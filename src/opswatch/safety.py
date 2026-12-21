@@ -15,6 +15,8 @@ import yaml
 from .codex_runtime import codex_model
 from .config import Config, Target, load_config, relay_origin
 
+_REDIRECTS = {301, 302, 303, 307, 308}
+
 
 def _loopback(host: str | None) -> bool:
     if not host:
@@ -27,6 +29,7 @@ def _loopback(host: str | None) -> bool:
 
 def _controls(config: Config) -> dict:
     controls = {"blocking_policy": "off", "repairs": "off", "ingest": "off"}
+    controls["nightly_trust"] = config.repair.nightly_trust
     if config.policy.auto_block:
         controls["blocking_policy"] = "dry_run" if config.policy.dry_run else "live"
     if config.repair.enabled:
@@ -141,6 +144,25 @@ def vercel_sso_challenge(requested: str, status: int | None, location: str) -> b
     )
 
 
+def relay_sso_challenge(requested: str, status: int | None, location: str) -> bool:
+    """A sign-in gateway may give JSON clients an explicit 401 or 403 on the same path."""
+    if status not in _REDIRECTS or not requested.startswith("https://") or len(location) > 4096:
+        return False
+    if not location.isascii() or any(c.isspace() or c == "\\" or not c.isprintable() for c in location):
+        return False
+    if not location.startswith("https://") or not _login_redirect(location):
+        return False
+    redirect = urlsplit(location)
+    if redirect.hostname == "vercel.com" or "sso-api" in redirect.path.casefold().split("/"):
+        # Never fall through to generic login handling on a malformed Vercel challenge.
+        return vercel_sso_challenge(requested, status, location)
+    try:
+        relay_origin(f"https://{redirect.netloc}")
+    except ValueError:
+        return False
+    return "%" not in redirect.netloc and not redirect.fragment
+
+
 def relay_probe_headers(as_json: bool) -> dict[str, str]:
     return {"Cache-Control": "no-cache, no-store", "Accept": "application/json" if as_json else "*/*"}
 
@@ -159,7 +181,7 @@ def relay_access_problem(status: int | None, location: str) -> str | None:
         return None
     if status and 200 <= status < 300:
         return "relay_access"
-    if status in {301, 302, 303, 307, 308} and _login_redirect(location):
+    if status in _REDIRECTS and _login_redirect(location):
         return "relay_login_redirect"
     return "relay_unverified"
 
@@ -191,8 +213,8 @@ def _relay_checks(controls: dict):
         requested = origin + path
         key = f"relay_{label}"
         status, location = _anonymous_response(requested, as_json=False)
-        if vercel_sso_challenge(requested, status, location):
-            controls[key + "_challenge"] = "HTTP 302"
+        if relay_sso_challenge(requested, status, location):
+            controls[key + "_challenge"] = f"HTTP {status}"
             status, location = _anonymous_response(requested, as_json=True)
         controls[key] = f"HTTP {status}" if status is not None else "unreachable"
         if problem := relay_access_problem(status, location):

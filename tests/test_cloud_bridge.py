@@ -529,7 +529,8 @@ class UnreadableBody(httpx.AsyncByteStream):
         (None, "relay_unverified"),
     ],
 )
-async def test_vercel_sso_requires_fresh_confirmed_denial_on_both_paths(workspace, second, error, caplog):
+@pytest.mark.parametrize("gateway", ["vercel", "generic"])
+async def test_sso_requires_fresh_confirmed_denial_on_both_paths(workspace, second, error, caplog, gateway):
     from opswatch.cloud_bridge import CloudBridge
 
     _, config, store = workspace
@@ -544,9 +545,11 @@ async def test_vercel_sso_requires_fresh_confirmed_denial_on_both_paths(workspac
         status = 302 if accept == "*/*" else (401 if request.url.path == "/" else second)
         if status is None:
             raise httpx.ReadTimeout("private-marker")
-        location = "https://vercel.com/sso-api?" + urlencode(
-            {"url": str(request.url), "nonce": "private-marker"}
-        )
+        location = "https://id.invalid/signin?state=private-marker"
+        if gateway == "vercel":
+            location = "https://vercel.com/sso-api?" + urlencode(
+                {"url": str(request.url), "nonce": "private-marker"}
+            )
         headers = (
             {"location": location, "set-cookie": "_vercel_sso_nonce=private-marker"} if status == 302 else {}
         )

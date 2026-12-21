@@ -234,18 +234,20 @@ def _ambiguous_value(content, yaml_file):
     return False
 
 
-_ENV_CONTEXT = re.compile(
+_JS_ENV_CONTEXT = re.compile(
     r" [ \t]*const[ \t]+[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*process\.env\.[A-Z_][A-Z0-9_]*"
     r"""(?:[ \t]*(?:\|\||\?\?)[ \t]*(?:""|''))?;[ \t]*\n?"""
 )
+_DSN_ENV = r"[A-Za-z_][A-Za-z0-9_]*\.dsn_env"
+_PY_ENV_CONTEXT = re.compile(rf" [ \t]*(?:if[ \t]+{_DSN_ENV}:|dsn[ \t]*=[ \t]*secret\({_DSN_ENV}\))[ \t]*\n?")
 
 
-def _env_context(line, clean):
-    # Only unchanged, complete declarations without a value. Keep independent
+def _env_context(line, clean, pattern):
+    # Only unchanged references without a literal value. Keep independent
     # redactions, including configured secrets and whole-file matches, in force.
     return (
         len(line) <= 512
-        and _ENV_CONTEXT.fullmatch(line)
+        and pattern.fullmatch(line)
         and redact_diff(line, fields=False) == line
         and redact_diff(line) == clean
     )
@@ -262,14 +264,16 @@ def _safe_file(block):
         return "", 0
     lines = StringIO()
     yaml_file = _YAML.search(block.partition("\n")[0])
-    js_file = all(
-        path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths
-    )
     python_file = all(path.endswith((".py", ".pyi")) for path in paths)
+    reference = None
+    if python_file:
+        reference = _PY_ENV_CONTEXT
+    elif all(path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) for path in paths):
+        reference = _JS_ENV_CONTEXT
     hidden = 0
     added = visible_addition = visible_deletion = False
     for line, clean in zip(diff_lines(block), diff_lines(masked), strict=True):
-        if js_file and _env_context(line, clean):
+        if reference and _env_context(line, clean, reference):
             lines.write(line)
             continue
         content = line.removesuffix("\n")

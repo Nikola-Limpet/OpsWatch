@@ -175,7 +175,7 @@ def relay_snapshot(config: Config, *, share_checks: bool = True) -> dict | None:
                 item.get("status") not in {"blocked", "cancelled", "closed", "merged", "superseded"}
                 or (
                     item.get("status") == "merged"
-                    and (item.get("verification") or {}).get("status") not in {None, "verified"}
+                    and (item.get("verification") or {}).get("status") != "verified"
                 )
             ),
             "investigations": lambda item: item.get("status") in {"queued", "running"},

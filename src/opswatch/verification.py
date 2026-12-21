@@ -160,18 +160,26 @@ def _deployment_environment_matches(target: Target, revision: dict | None) -> bo
     """Reject provider deployments explicitly attributed to another environment."""
     if not isinstance(revision, dict):
         return True
-    allowed = {
-        value.strip().lower()
-        for value in (target.environment, target.environment_name)
-        if isinstance(value, str) and value.strip()
-    }
-    if not allowed:
-        return True
+    allowed = {target_environment_id(target)}
+    name = (target.environment_name or "").strip().lower()
+    if name:
+        allowed.add(name)
+    env = (target.environment or "").strip().lower()
+    # Exclude the default "production" alias when environment_name explicitly overrides it.
+    if env and (env != "production" or not name):
+        allowed.add(env)
     for field in ("deployment_target", "environment"):
         explicit = revision.get(field)
         if isinstance(explicit, str) and explicit.strip() and explicit.strip().lower() not in allowed:
             return False
     return True
+
+
+def _merge_rank(job: dict, *, fallback_id: int = 0) -> tuple[float, int]:
+    """Order merged repairs by effective merge time, breaking ties by numeric job ID."""
+    merged_at = _positive_time(job.get("merged_at")) or _positive_time(job.get("updated")) or 0.0
+    job_num = _repair_num_from_ref(job.get("id")) or fallback_id
+    return (merged_at, job_num)
 
 
 def _compact_revision(revision: dict | None) -> dict | None:
@@ -314,7 +322,11 @@ def _evaluate_coverage(
             continue
         if key in {"runtime-logs", "http-logs"}:
             checkpoint = _positive_time(state.get(f"log-poll:{target.id}:{key}"))
-            if checkpoint is None or checkpoint < post_deploy_since:
+            if (
+                checkpoint is None
+                or checkpoint < post_deploy_since
+                or not recent_sample(checkpoint, now, target.interval_seconds)
+            ):
                 delayed.append(key)
     if incomplete:
         return "incomplete", f"Partial or failing source coverage after deployment ({', '.join(incomplete)})."
@@ -344,6 +356,8 @@ def _target_is_working(
     state: dict[str, Any],
     open_non_monitoring: int,
     now: float,
+    *,
+    first_seen: float | None = None,
 ) -> dict | None:
     """Return the active deployment revision if every check in this environment is fresh and healthy."""
     if not applicable(target, "deployment") or open_non_monitoring > 0:
@@ -361,7 +375,12 @@ def _target_is_working(
         return None
     if revision.get("rollback") or not _deployment_environment_matches(target, revision):
         return None
-    since = revision.get("deployed_at") or 0
+    since = (
+        _positive_time(revision.get("deployed_at"))
+        or _positive_time(first_seen)
+        or _positive_time(revision.get("checked"))
+        or now
+    )
     probe_status, _ = _evaluate_probes(target, {"kind": "availability", "key": "http"}, checks, since, now)
     if probe_status not in {"passed", "not_applicable"}:
         return None
@@ -452,8 +471,8 @@ def _evaluate_deployment(
         and not pre_merge_rollout
     )
 
-    # Handle explicit rollback signals before any SHA or deployment-ID confirmation path.
-    if obs_rollback:
+    # Handle in-scope explicit rollback signals before any SHA or deployment-ID confirmation path.
+    if obs_rollback and not wrong_repo and not wrong_target:
         if matched or sha_matches:
             rolled_back_at = rolled_back_at or now
             rollback_revision = observed
@@ -564,12 +583,22 @@ def _evaluate_deployment(
     # Non-matching deployment with a known SHA, wrong repo, wrong target, or pre-merge rollout.
     if matched:
         base_sha = valid_sha(job.get("base_sha"))
+        in_scope = not wrong_repo and not wrong_target
         is_rollback = bool(
             rolled_back_at
-            or (pre_deploy and obs_id and obs_id == pre_deploy.get("deployment_id"))
-            or (pre_deploy and obs_sha and obs_sha == pre_deploy.get("commit_sha"))
-            or (base_sha and obs_sha and obs_sha == base_sha)
-            or (obs_deployed_at and matched.get("deployed_at") and obs_deployed_at < matched["deployed_at"])
+            or (
+                in_scope
+                and (
+                    (pre_deploy and obs_id and obs_id == pre_deploy.get("deployment_id"))
+                    or (pre_deploy and obs_sha and obs_sha == pre_deploy.get("commit_sha"))
+                    or (base_sha and obs_sha and obs_sha == base_sha)
+                    or (
+                        obs_deployed_at
+                        and matched.get("deployed_at")
+                        and obs_deployed_at < matched["deployed_at"]
+                    )
+                )
+            )
         )
         if is_rollback:
             rolled_back_at = rolled_back_at or now
@@ -825,21 +854,31 @@ def evaluate_verification(
     if recurred_incident is not None:
         same_recurrence = bool(recurrence and recurrence.get("incident_ref") == recurred_incident["ref"])
         inc_dep_id = (recurred_incident.get("evidence") or {}).get("deployment_id")
+        inc_dep_str = str(inc_dep_id).strip() if inc_dep_id else None
         existing_failing = recurrence.get("failing_revision") if same_recurrence else None
-        if same_recurrence and existing_failing:
-            failing_revision = dict(existing_failing)
+
+        def _revision_for_incident_id(dep_id_str: str) -> dict | None:
+            for candidate_rev in (matched, observed, verified_revision, *working_rows):
+                if (
+                    isinstance(candidate_rev, dict)
+                    and str(candidate_rev.get("deployment_id") or "") == dep_id_str
+                ):
+                    return _compact_revision(candidate_rev)
+            return _compact_revision({"deployment_id": dep_id_str})
+
+        if inc_dep_str:
             if (
-                inc_dep_id
-                and str(inc_dep_id) != str(failing_revision.get("deployment_id") or "")
-                and not failing_revision.get("deployment_id")
+                same_recurrence
+                and existing_failing
+                and str(existing_failing.get("deployment_id") or "") == inc_dep_str
             ):
-                failing_revision["deployment_id"] = str(inc_dep_id)
+                failing_revision = dict(existing_failing)
+            else:
+                failing_revision = _revision_for_incident_id(inc_dep_str)
+        elif same_recurrence and existing_failing:
+            failing_revision = dict(existing_failing)
         else:
             failing_revision = _compact_revision(observed or matched)
-            if inc_dep_id and (not failing_revision or not failing_revision.get("deployment_id")):
-                failing_revision = _compact_revision(
-                    {**(failing_revision or {}), "deployment_id": str(inc_dep_id)}
-                )
         working_candidates = list(working_rows)
         if verified_revision and verified_revision.get("deployment_id"):
             working_candidates = [
@@ -939,7 +978,7 @@ def evaluate_verification(
             and not recovery_evidence.get("quiet_seconds")
             and recovery_evidence.get("sample_status") != "no_recent_sample"
         )
-        if verified_at and superseded_by:
+        if verified_at and superseded_by and probe_status == "passed":
             status = "verified"
             summary = (
                 f"Verified recovery on {_revision_label(verified_revision)}. "
@@ -1654,16 +1693,29 @@ class VerificationTracker:
             if isinstance(environment, str) and environment.strip()
             else target_environment_id(target)
         )
-        row = self.store.db.execute(
-            "SELECT payload FROM repair_verifications "
-            "WHERE target=? AND environment=? AND condition_key=? "
-            "ORDER BY updated DESC LIMIT 1",
+        rows = self.store.db.execute(
+            "SELECT repair_id, payload FROM repair_verifications "
+            "WHERE target=? AND environment=? AND condition_key=?",
             (incident["target"], env_id, incident["key"]),
-        ).fetchone()
-        if not row:
+        ).fetchall()
+        if not rows:
             return None
-        record = json.loads(row["payload"])
-        if record.get("incident_ref") == incident["ref"]:
+        latest_record = None
+        latest_rank = None
+        for row in rows:
+            candidate = json.loads(row["payload"])
+            rank = _merge_rank(
+                {
+                    "id": row["repair_id"],
+                    "merged_at": candidate.get("merged_at"),
+                    "updated": candidate.get("merged_at"),
+                }
+            )
+            if latest_rank is None or rank > latest_rank:
+                latest_rank = rank
+                latest_record = candidate
+        record = latest_record
+        if record is None or record.get("incident_ref") == incident["ref"]:
             return None
         recurrence = record.get("recurrence") or {}
         if record.get("status") == "recurred":
@@ -1730,7 +1782,8 @@ class VerificationTracker:
             state = {
                 row["name"]: json.loads(row["value"])
                 for row in db.execute(
-                    "SELECT name, value FROM state WHERE name='heartbeat' OR name LIKE 'log-poll:%'"
+                    "SELECT name, value FROM state WHERE name='heartbeat' "
+                    "OR name LIKE 'log-poll:%' OR name LIKE 'deploy-first-seen:%'"
                 )
             }
             checks_by_target: dict[str, dict[str, dict]] = {}
@@ -1747,17 +1800,46 @@ class VerificationTracker:
                 open_counts[row["target"]] = row["total"]
 
             for target in scope:
+                target_checks = checks_by_target.get(target.id, {})
+                env_id = target_environment_id(target)
+                first_seen = None
+                if applicable(target, "deployment"):
+                    active_rev = extract_revision(target_checks.get("deployment"))
+                    if (
+                        active_rev
+                        and active_rev.get("deployment_id")
+                        and not active_rev.get("rollback")
+                        and _deployment_environment_matches(target, active_rev)
+                    ):
+                        seen_key = f"deploy-first-seen:{target.id}:{env_id}"
+                        seen = state.get(seen_key)
+                        dep_id = str(active_rev["deployment_id"])
+                        if (
+                            isinstance(seen, dict)
+                            and seen.get("deployment_id") == dep_id
+                            and _positive_time(seen.get("first_seen"))
+                        ):
+                            first_seen = _positive_time(seen["first_seen"])
+                        else:
+                            first_seen = _positive_time(active_rev.get("checked")) or now
+                            seen_val = {"deployment_id": dep_id, "first_seen": first_seen}
+                            state[seen_key] = seen_val
+                            db.execute(
+                                "INSERT OR REPLACE INTO state(name, value) VALUES (?, ?)",
+                                (seen_key, json.dumps(seen_val)),
+                            )
                 working = _target_is_working(
                     target,
-                    checks_by_target.get(target.id, {}),
+                    target_checks,
                     state,
                     open_counts.get(target.id, 0),
                     now,
+                    first_seen=first_seen,
                 )
                 if working:
                     self._save_working_revision(
                         target.id,
-                        target_environment_id(target),
+                        env_id,
                         working,
                         source="healthy_checks",
                         now=now,
@@ -1791,7 +1873,7 @@ class VerificationTracker:
                 ):
                     saved_verifications[row["repair_id"]] = json.loads(row["payload"])
 
-            latest_merged_by_condition: dict[tuple[str, str, str], str] = {}
+            latest_merged_by_condition: dict[tuple[str, str, str], tuple[tuple[float, int], str]] = {}
             job_env_ids: dict[str, str] = {}
             for job in jobs:
                 ev = job.get("evidence") or {}
@@ -1799,7 +1881,11 @@ class VerificationTracker:
                     prior = saved_verifications.get(job["id"])
                     rec_env_id, _ = recorded_repair_environment(job, prior, targets.get(ev["target"]))
                     job_env_ids[job["id"]] = rec_env_id
-                    latest_merged_by_condition[(ev["target"], rec_env_id, ev["key"])] = job["id"]
+                    cond_key = (ev["target"], rec_env_id, ev["key"])
+                    rank = _merge_rank(job)
+                    current = latest_merged_by_condition.get(cond_key)
+                    if current is None or rank > current[0]:
+                        latest_merged_by_condition[cond_key] = (rank, job["id"])
 
             for job in jobs:
                 incident = self.store.incident(job["incident"]) or job.get("evidence")
@@ -1813,10 +1899,8 @@ class VerificationTracker:
                 prior = saved_verifications.get(job["id"])
                 rec_env_id = job_env_ids.get(job["id"]) or recorded_repair_environment(job, prior, target)[0]
                 live_env_id = target_environment_id(target)
-                is_latest_for_condition = (
-                    latest_merged_by_condition.get((incident["target"], rec_env_id, incident["key"]))
-                    == job["id"]
-                )
+                winner = latest_merged_by_condition.get((incident["target"], rec_env_id, incident["key"]))
+                is_latest_for_condition = bool(winner and winner[1] == job["id"])
                 newer = []
                 if is_latest_for_condition and rec_env_id == live_env_id:
                     inc_id = incident.get("id") or int(job["incident"][3:])
@@ -2021,7 +2105,8 @@ def load_read_only_timelines(
         for row in db.execute(
             "SELECT * FROM repair_jobs WHERE status='merged' "
             "AND json_extract(payload,'$.evidence.target')=? "
-            "AND json_extract(payload,'$.evidence.key')=? ORDER BY id DESC LIMIT 20",
+            "AND json_extract(payload,'$.evidence.key')=? "
+            "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, id DESC LIMIT 20",
             (cond_target, cond_key),
         ):
             item = _decode_repair_row(row)
@@ -2031,7 +2116,9 @@ def load_read_only_timelines(
             live_env = target_environment_id(targets[cond_target])
             ver_row = db.execute(
                 "SELECT repair_id FROM repair_verifications "
-                "WHERE target=? AND environment=? AND condition_key=? ORDER BY updated DESC LIMIT 1",
+                "WHERE target=? AND environment=? AND condition_key=? "
+                "ORDER BY COALESCE(json_extract(payload,'$.merged_at'), updated) DESC, "
+                "CAST(SUBSTR(repair_id, 4) AS INTEGER) DESC LIMIT 1",
                 (cond_target, live_env, cond_key),
             ).fetchone()
             if ver_row:
@@ -2061,17 +2148,21 @@ def load_read_only_timelines(
         ):
             saved_verifications[row["repair_id"]] = json.loads(row["payload"])
 
-    # Determine latest merged repair per (target, recorded_environment_id, condition_key).
-    latest_merged_by_condition: dict[tuple[str, str, str], str] = {}
+    # Determine latest merged repair per (target, recorded_environment_id, condition_key) by merge time.
+    latest_merged_by_condition: dict[tuple[str, str, str], tuple[tuple[float, int], str]] = {}
     job_env_ids: dict[str, str] = {}
-    for job in sorted(candidate_merged.values(), key=lambda j: _repair_num_from_ref(j["id"]) or 0):
+    for job in sorted(candidate_merged.values(), key=_merge_rank):
         ev = job.get("evidence") or {}
         if ev.get("target") and ev.get("key"):
             rec_env_id, _ = recorded_repair_environment(
                 job, saved_verifications.get(job["id"]), targets.get(ev["target"])
             )
             job_env_ids[job["id"]] = rec_env_id
-            latest_merged_by_condition[(ev["target"], rec_env_id, ev["key"])] = job["id"]
+            cond_key = (ev["target"], rec_env_id, ev["key"])
+            rank = _merge_rank(job)
+            current = latest_merged_by_condition.get(cond_key)
+            if current is None or rank > current[0]:
+                latest_merged_by_condition[cond_key] = (rank, job["id"])
 
     # Choose only the bounded set of merged jobs that actually need evaluation.
     eval_ids: set[str] = set()
@@ -2088,13 +2179,13 @@ def load_read_only_timelines(
             eval_ids.add(attempts[-1]["id"])
         live_env = target_environment_id(targets[inc["target"]])
         if inc.get("key"):
-            pred_id = latest_merged_by_condition.get((inc["target"], live_env, inc["key"]))
-            if pred_id:
-                eval_ids.add(pred_id)
+            winner = latest_merged_by_condition.get((inc["target"], live_env, inc["key"]))
+            if winner:
+                eval_ids.add(winner[1])
 
     eval_jobs = sorted(
         (candidate_merged[jid] for jid in eval_ids if jid in candidate_merged),
-        key=lambda j: _repair_num_from_ref(j["id"]) or 0,
+        key=_merge_rank,
     )
     scoped_targets = {inc["target"] for inc in enabled_incidents} | {
         (job.get("evidence") or {}).get("target")
@@ -2159,7 +2250,8 @@ def load_read_only_timelines(
         saved = saved_verifications.get(job["id"])
         rec_env_id = job_env_ids.get(job["id"]) or recorded_repair_environment(job, saved, target)[0]
         live_env_id = target_environment_id(target)
-        is_latest = latest_merged_by_condition.get((inc["target"], rec_env_id, inc["key"])) == job["id"]
+        winner = latest_merged_by_condition.get((inc["target"], rec_env_id, inc["key"]))
+        is_latest = bool(winner and winner[1] == job["id"])
         newer = []
         if is_latest and rec_env_id == live_env_id:
             inc_id = inc.get("id") or _incident_num_from_ref(job["incident"]) or 0

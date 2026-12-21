@@ -521,6 +521,7 @@ class Repairs:
         from .verification import (
             VerificationTracker,
             _is_post_deploy_failure,
+            _merge_rank,
             _positive_time,
             _pre_deploy_from_job,
             recorded_repair_environment,
@@ -537,6 +538,7 @@ class Repairs:
         latest_merged = None
         latest_payload = None
         latest_record = None
+        latest_rank = None
         for row in self.store.db.execute(
             "SELECT id, updated, payload FROM repair_jobs WHERE status='merged' AND incident!=? "
             "AND json_extract(payload,'$.evidence.target')=? "
@@ -550,10 +552,12 @@ class Repairs:
             merged_env_id, _ = recorded_repair_environment(payload, record)
             if merged_env_id != env_id:
                 continue
-            latest_merged = row
-            latest_payload = payload
-            latest_record = record
-            break
+            rank = _merge_rank(payload, fallback_id=row["id"])
+            if latest_rank is None or rank > latest_rank:
+                latest_rank = rank
+                latest_merged = row
+                latest_payload = payload
+                latest_record = record
         if latest_merged is None:
             return False
         if tracker is None or latest_record is None:

@@ -180,6 +180,8 @@ it('keeps URL paths intact when translating bare commands', () => {
   );
   expect(nextStepText('“/fix?x=1” (/fix/details)')).toBe('“/fix?x=1” (/fix/details)');
   expect(nextStepText('(“/fix”) (“/fix/details”)')).toBe('(“a code repair”) (“/fix/details”)');
+  const longPath = '('.repeat(10000) + '/fix' + '?'.repeat(10000) + 'x=1';
+  expect(nextStepText(longPath)).toBe(longPath);
   expect(nextStepText('Run /fix?')).toBe('Start a code repair?');
   expect(nextStepText('(/fix)')).toBe('(a code repair)');
   expect(nextStepText('/fix/details /incident?x=1 /diagnose#section /fix')).toBe(

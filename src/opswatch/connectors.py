@@ -392,12 +392,12 @@ class Collector:
         )
 
     async def collect(
-        self, target: Target, *, poll_started: float | None = None
+        self, target: Target, *, poll_started: float | None = None, clock: int | None = None
     ) -> tuple[list[Observation], list[AccessEvent]]:
         method = getattr(self, target.kind)
         try:
             if target.kind == "postgres":
-                observations, events = await self.postgres(target, poll_started=poll_started)
+                observations, events = await self.postgres(target, poll_started=poll_started, clock=clock)
             else:
                 observations, events = await method(target)
         except Exception as error:
@@ -787,9 +787,11 @@ class Collector:
         )
         return observations, []
 
-    async def postgres(self, target: Target, *, poll_started: float | None = None):
-        if poll_started is None:
-            poll_started = time.time()
+    async def postgres(self, target: Target, *, poll_started: float | None = None, clock: int | None = None):
+        if clock is None or poll_started is None:
+            now, clock = self.store.begin_query_poll(target.id)
+            if poll_started is None:
+                poll_started = now
         if target.dsn_env:
             dsn = secret(target.dsn_env)
         else:
@@ -895,7 +897,7 @@ class Collector:
         # Retry only local arithmetic, never the database query. If another
         # writer wins again, its baseline remains available to the next poll.
         for _ in range(2):
-            previous, previous_time, generation = self.store.query_baseline(target.id)
+            previous, previous_time, generation, saved_reset = self.store.query_baseline(target.id)
             if sampled_at < previous_time:
                 # An earlier request can finish sampling later than this one.
                 break
@@ -906,12 +908,20 @@ class Collector:
                 previous,
                 sampled_at - previous_time,
                 overlap=previous_time >= poll_started,
+                saved_reset=saved_reset,
             )
             if deltas is None:
                 break
             current, samples, low_volume = deltas
             accepted = self.store.save_query_baseline(
-                target.id, current, sampled_at, poll_started, low_volume, generation=generation
+                target.id,
+                current,
+                sampled_at,
+                poll_started,
+                low_volume,
+                generation=generation,
+                reset=reset,
+                clock=clock,
             )
             if accepted is not None:
                 if accepted:
@@ -920,17 +930,17 @@ class Collector:
         return observations, []
 
     @staticmethod
-    def _query_deltas(target, rows, reset, previous, gap, *, overlap):
+    def _query_deltas(target, rows, reset, previous, gap, *, overlap, saved_reset):
         query_samples = []
         low_volume = []
         current = {}
         expired = gap > target.interval_seconds * 2 + 30
         # A delayed snapshot can have larger counters from before a reset.
         # Compare database timestamps, independent of client completion order.
-        if overlap and previous:
+        if saved_reset is None and previous:
             saved_reset = next(iter(previous.values()))["reset"]
-            if reset != saved_reset and epoch(reset) < epoch(saved_reset):
-                return None
+        if overlap and epoch(reset) < epoch(saved_reset):
+            return None
         for row in rows:
             if not row["query"] or row["queryid"] is None:
                 continue
@@ -987,6 +997,10 @@ class Collector:
                     "Validate EXPLAIN on a test branch.",
                 )
             )
+        # A missing row has no counters to compare. Only a newer reset
+        # proves that a reduced result set supersedes an overlapping read.
+        if overlap and epoch(reset) <= epoch(saved_reset) and previous.keys() - current.keys():
+            return None
         return current, query_samples, low_volume
 
     async def server(self, target: Target):

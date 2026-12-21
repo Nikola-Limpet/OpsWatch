@@ -236,12 +236,48 @@ async def test_postgres_window_survives_restart_but_a_stale_poll_cannot_close_a_
         assert db.query()["healthy"] == 0 and db.incident()["status"] == "open"
 
 
-@pytest.mark.parametrize("reset_field", [None, "stats_since", "reset"])
+async def test_clock_rollback_restarts_measurement_and_rejects_old_poll_results(db):
+    target = db.config.targets[0]
+    old_start, old_clock = db.store.begin_query_poll("db")
+    db.now -= 3600
+    await db.poll(calls=10, mean=900)
+    assert db.incident()["occurrences"] == 1
+    assert db.store.get("pg_started:db") == db.now
+    assert db.store.get("pg_window:db")["through"] == db.now
+    assert not db.store.save_query_baseline("db", {}, old_start + 1, old_start, clock=old_clock)
+    db.store.observe_query_poll(target, [], db.config, old_start, clock=old_clock)
+    await db.poll(calls=5, mean=600)
+    assert db.query()["evidence"]["interval_calls"] == 5
+    assert db.query()["evidence"]["interval_mean_ms"] == 600
+    assert db.incident()["occurrences"] == 2
+
+
+async def test_delayed_pre_reset_read_cannot_replace_an_empty_new_epoch(db, monkeypatch):
+    target = db.config.targets[0]
+    db.reset = "2026-12-21T06:00:00Z"
+    newer_reset = "2026-12-21T06:01:00Z"
+    db.now += 30
+    started = db.now
+    save = db.store.save_query_baseline
+
+    def commit_empty_first(*args, **kwargs):
+        monkeypatch.setattr(db.store, "save_query_baseline", save)
+        assert save("db", {}, started, started - 1, generation=kwargs["generation"], reset=newer_reset)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(db.store, "save_query_baseline", commit_empty_first)
+    items, _ = await db.service.collector.collect(target, poll_started=started)
+    assert any(item.key == "query-statistics" and item.healthy for item in items)
+    assert db.store.query_baseline("db") == ({}, started, started - 1, newer_reset)
+
+
+@pytest.mark.parametrize("reset_field", [None, "stats_since", "reset", "empty"])
 async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, monkeypatch, reset_field):
     target = db.config.targets[0]
-    newer, _, generation = db.store.query_baseline("db")
+    newer, _, generation, _ = db.store.query_baseline("db")
     counter = next(iter(newer.values()))
-    if reset_field:
+    empty = reset_field == "empty"
+    if reset_field and not empty:
         # The pre-reset snapshot has larger counters and an earlier time in UTC.
         setattr(db, reset_field, "2026-12-21T13:00:00+07:00")
         counter[reset_field] = "2026-12-21T06:01:00Z"
@@ -258,14 +294,14 @@ async def test_late_snapshot_cannot_roll_back_overlapping_query_counters(db, mon
         db.now += 1
         assert db.store.save_query_baseline("db", newer, db.now, started - 1, generation=generation)
         db.now += 1
-        return rows
+        return [] if empty else rows
 
     with monkeypatch.context() as patch:
         patch.setattr(db, "fetchall", stalled_read)
         items, _ = await db.service.collector.collect(target, poll_started=started)
     assert any(item.key == "query-statistics" and item.healthy for item in items)
     assert db.store.get("pg:db") == newer
-    if reset_field:
+    if reset_field and not empty:
         setattr(db, reset_field, counter[reset_field])
     db.calls = counter["calls"] + 5
     db.elapsed = counter["time"] + 5000
@@ -280,7 +316,7 @@ async def test_retry_does_not_replace_a_more_recent_sample(db, monkeypatch):
     await db.poll(calls=5, mean=10)
     assert db.query()["successes"] == 1
     target = db.config.targets[0]
-    newer, _, generation = db.store.query_baseline("db")
+    newer, _, generation, _ = db.store.query_baseline("db")
     next(iter(newer.values()))["calls"] += 10
     db.now += 30
     save = db.store.save_query_baseline
@@ -306,7 +342,7 @@ async def test_retry_does_not_replace_a_more_recent_sample(db, monkeypatch):
 
 async def test_overlapping_successful_polls_measure_remaining_slow_calls_once(db, monkeypatch):
     target = db.config.targets[0]
-    previous, _, generation = db.store.query_baseline("db")
+    previous, _, generation, _ = db.store.query_baseline("db")
     first = next(iter(previous.values()))
     first["calls"] += 5
     first["time"] += 50

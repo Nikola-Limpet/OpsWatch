@@ -204,29 +204,48 @@ class Store:
             (target, target),
         )
         self.db.execute(
-            "DELETE FROM state WHERE name IN (?,?,?)",
-            (f"pg_started:{target}", f"pg_sample:{target}", f"pg:{target}"),
+            "DELETE FROM state WHERE name IN (?,?,?,?)",
+            (f"pg_started:{target}", f"pg_sample:{target}", f"pg:{target}", f"pg_reset:{target}"),
         )
         self.db.execute(
             "INSERT OR REPLACE INTO state VALUES (?,?)",
             (f"pg_window:{target}", json.dumps({"through": through})),
         )
 
+    def begin_query_poll(self, target: str) -> tuple[float, int]:
+        """Detect clock rollback before I/O, never from a delayed response."""
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            clock_key = f"pg_clock:{target}"
+            clock = self.get(clock_key, 0)
+            if now < max(
+                self.get(f"pg_started:{target}", 0),
+                self.get(f"pg_sample:{target}", 0),
+                self.get(f"pg_window:{target}", {}).get("through", 0),
+            ):
+                self._interrupt_quiet(target, 0)
+                clock += 1
+                db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (clock_key, json.dumps(clock)))
+            return now, clock
+
     def query_baseline(self, target: str):
         # One SQLite snapshot keeps counters, sample time and poll generation together.
         counters, sampled, generation = f"pg:{target}", f"pg_sample:{target}", f"pg_started:{target}"
+        reset = f"pg_reset:{target}"
         state = dict(
             self.db.execute(
-                "SELECT name,value FROM state WHERE name IN (?,?,?)", (counters, sampled, generation)
+                "SELECT name,value FROM state WHERE name IN (?,?,?,?)", (counters, sampled, generation, reset)
             )
         )
         if generation not in state:
             # Counters from before poll tracking have no verifiable continuity.
-            return {}, 0, 0
+            return {}, 0, 0, None
         return (
             json.loads(state.get(counters, "{}")),
             json.loads(state.get(sampled, "0")),
             json.loads(state[generation]),
+            json.loads(state.get(reset, "null")),
         )
 
     def save_query_baseline(
@@ -238,10 +257,14 @@ class Store:
         low_volume: tuple[Observation, ...] | list[Observation] = (),
         *,
         generation: float = 0,
+        reset: str | None = None,
+        clock: int = 0,
     ) -> bool | None:
         """True accepts deltas, False discards them, None requests recalculation."""
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
+            if clock != self.get(f"pg_clock:{target}", 0) or sampled_at < started:
+                return False
             previous_start = self.get(f"pg_started:{target}", 0)
             if started <= previous_start or started <= self.get(f"pg_window:{target}", {}).get("through", 0):
                 return False
@@ -254,7 +277,11 @@ class Store:
             )
             db.executemany(
                 "INSERT OR REPLACE INTO state VALUES (?,?)",
-                [(f"pg:{target}", json.dumps(counters)), (f"pg_sample:{target}", json.dumps(sampled_at))],
+                [
+                    (f"pg:{target}", json.dumps(counters)),
+                    (f"pg_sample:{target}", json.dumps(sampled_at)),
+                    (f"pg_reset:{target}", json.dumps(reset)),
+                ],
             )
 
             # An interrupted poll cleared the baseline. Keep the fresh counters
@@ -287,13 +314,17 @@ class Store:
             (bucket, item.target, item.key, calls, total),
         )
 
-    def observe_query_poll(self, target: Target, items: list[Observation], config: Config, started: float):
+    def observe_query_poll(
+        self, target: Target, items: list[Observation], config: Config, started: float, *, clock: int = 0
+    ):
         """Only uninterrupted, comparable polls can quiet an unmeasured query."""
         checks = {item.key: item for item in items if item.target == target.id}
         required = ("collector", "database", "query-statistics")
         name = f"pg_window:{target.id}"
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
+            if clock != self.get(f"pg_clock:{target.id}", 0):
+                return
             window = self.get(name, {})
             last = window.get("through", 0)
             # The collector may already have saved a newer sample before its window advances.

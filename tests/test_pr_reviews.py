@@ -1550,6 +1550,8 @@ async def test_nightly_large_review_isolates_each_batch(
     assert metrics["model"] == workspace[0].agent.model
     group = outcomes(workspace[0])["current"]["reviews"]["by_model"][metrics["model"]]
     assert group["nightly_calls"] == group["calls"] == 6
+    assert group["timed_calls"] == 6
+    assert group["total_call_ms"] >= group["slowest_call_ms"] >= 0
     assert group["usage_calls"] == 0
     assert "usage_calls" not in metrics
     assert set(calls) == {"bugs", "quality"}
@@ -1628,6 +1630,8 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
     assert "stop_reason" not in measurements
     group = outcomes(config)["current"]["reviews"]["by_model"][measurements["model"]]
     assert group["usage_calls"] == 1
+    assert measurements["timed_calls"] == group["timed_calls"] == 2
+    assert group["slowest_call_ms"] <= measurements["elapsed_ms"]
     assert group["input_tokens"] == 500
     assert group["cached_input_tokens"] == 234
     assert group["output_tokens"] == 100
@@ -1643,6 +1647,7 @@ async def test_queue_and_partial_codex_usage_stay_local(workspace, commands, mon
     for public in (snapshot(config), relay_snapshot(config)):
         assert "local_metrics" not in json.dumps(public)
         assert "input_tokens" not in json.dumps(public)
+        assert "total_call_ms" not in json.dumps(public)
 
 
 async def test_health_aggregates_only_numeric_local_metrics(workspace, commands):

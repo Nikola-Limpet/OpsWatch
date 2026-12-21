@@ -30,6 +30,9 @@ function dashboard(
           output_tokens: 52,
           queue_wait_ms: 7200000,
           elapsed_ms: 90000,
+          timed_calls: 2,
+          total_call_ms: 130000,
+          slowest_call_ms: 78000,
           to_findings_ms: 7290000,
         }
       : undefined,
@@ -104,6 +107,9 @@ it('separates time in the queue from runtime and labels partial usage', async ()
     screen.getByText('Token usage reported for 1 of 2 calls'),
   ).toBeVisible();
   expect(screen.getByText('Requested model · gpt-6.1-sol')).toBeVisible();
+  expect(
+    screen.getByText('2 timed calls · Mean 1.1 min · Slowest 1.3 min'),
+  ).toBeVisible();
   expect(
     screen.getByText('500 input tokens (30 cached) · 52 output tokens'),
   ).toBeVisible();
@@ -281,6 +287,8 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
             },
             unattributed: {
               calls: 2, jobs: 1, usage_calls: 0, input_tokens: 0, output_tokens: 0,
+              timed_calls: 2, total_call_ms: 8000, slowest_call_ms: 6500,
+              nightly_calls: 2, calls_on_stopped_reviews: 2,
             },
           },
           measured: 2,
@@ -326,6 +334,9 @@ it('loads only on demand, compares periods and keeps missing measurements visibl
   expect(table.getByText('gpt-6.1-sol')).toBeVisible();
   expect(table.getByText('480 reported tokens')).toBeVisible();
   expect(table.getByText('Unattributed')).toBeVisible();
+  expect(table.getByText(/2 via Nightly/)).toBeVisible();
+  expect(table.getByText('2 timed calls · Mean 4.0 s · Slowest 6.5 s')).toBeVisible();
+  expect(table.getByText('2 calls on stopped reviews')).toBeVisible();
   expect(table.queryByText('0 reported tokens')).toBeNull();
   expect(
     table.getByRole('row', { name: 'Queue wait · median 30.0 s Unmeasured' }),

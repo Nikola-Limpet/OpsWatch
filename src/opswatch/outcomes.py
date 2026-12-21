@@ -96,11 +96,16 @@ def _accumulate_metrics(counts, values):
         counts["sized"] += 1
 
 
-def _per_model(models, values):
+def _per_model(models, values, status):
     if not values["calls"]:
         return
     counts = models[values.get("model", "unattributed")]
     counts["jobs"] += 1
+    counts["calls_on_stopped_reviews"] += values["calls"] if status in ("blocked", "interrupted") else 0
+    if "timed_calls" in values:
+        counts["timed_calls"] += values["timed_calls"]
+        counts["total_call_ms"] += values["total_call_ms"]
+        counts["slowest_call_ms"] = max(counts["slowest_call_ms"], values["slowest_call_ms"])
     for key in ("calls", *_CALL_COUNTS):
         counts[key] += values.get(key, 0)
 
@@ -161,7 +166,7 @@ def _reviews(db, start, end):
         if not values:
             continue
         _accumulate_metrics(counts, values)
-        _per_model(models, values)
+        _per_model(models, values, status)
         _sample_metrics(samples, status, values)
     mid, p95 = _percentiles(samples["elapsed"])
     queue_mid, queue_p95 = _percentiles(samples["queue"])
@@ -349,6 +354,14 @@ def _breakdown_text(reviews):
             f"  {name}   {values['calls']} calls across {values['jobs']} jobs"
             f" · {values['usage_calls']} reporting · {_usage_text(values)}"
         )
+        if stopped := values.get("calls_on_stopped_reviews"):
+            yield f"    {stopped} {'call' if stopped == 1 else 'calls'} on stopped reviews"
+        if timed := values.get("timed_calls"):
+            yield (
+                f"    {timed} timed {'call' if timed == 1 else 'calls'}"
+                f" · mean {values['total_call_ms'] / timed / 1000:.2f}s"
+                f" · slowest {values['slowest_call_ms'] / 1000:.2f}s"
+            )
 
 
 def outcomes_text(report):

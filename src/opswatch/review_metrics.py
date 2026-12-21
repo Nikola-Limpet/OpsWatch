@@ -2,12 +2,14 @@
 
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
 from .codex_models import PUBLIC_CODEX_MODELS
 
 _FIELDS = ("elapsed_ms", "batches", "calls", "citation_retries", "citation_successes", "over_budget")
 _USAGE = ("input_tokens", "cached_input_tokens", "output_tokens")
+_CALL_TIMING = ("timed_calls", "total_call_ms", "slowest_call_ms")
 _MAX_MS = 365 * 86400000
 _MAX_COUNT = 2**31 - 1
 
@@ -120,6 +122,9 @@ class ReviewMetrics:
     citation_successes: int = 0
     over_budget: int = 0
     prompt_bytes: int = 0
+    timed_calls: int = 0
+    total_call_ms: int = 0
+    slowest_call_ms: int = 0
     usage_calls: int = 0
     input_tokens: int = 0
     cached_input_tokens: int = 0
@@ -135,10 +140,21 @@ class ReviewMetrics:
                 self.stop_reason = key
                 return
 
-    def count_call(self, prompt, *, nightly=False):
+    @contextmanager
+    def measure_call(self, prompt, *, nightly=False):
+        """Track time spent waiting for each reviewer, including cancellation and failed attempts."""
         self.calls += 1
         self.nightly_calls += int(nightly)
         self.prompt_bytes += len(prompt.encode())
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            # Roles overlap. Their combined wait is never the runtime of the job.
+            duration = round((time.monotonic() - started) * 1000)
+            self.timed_calls += 1
+            self.total_call_ms += duration
+            self.slowest_call_ms = max(self.slowest_call_ms, duration)
 
     def count_usage(self, events):
         if receipt := _codex_usage(events):
@@ -164,6 +180,9 @@ class ReviewMetrics:
         if not self.usage_calls:
             for k in ("usage_calls", *_USAGE):
                 del values[k]
+        if not self.timed_calls:
+            for k in _CALL_TIMING:
+                del values[k]
         # The final claim includes time spent waiting for quota and earlier read retries.
         if (wait := duration_ms(created, claimed)) is not None:
             values["queue_wait_ms"] = wait
@@ -173,8 +192,21 @@ class ReviewMetrics:
         return json.dumps(values)
 
 
+def _valid_call_timing(values):
+    if not _counts(values, _CALL_TIMING):
+        return False
+    timed, total, slowest = (values[k] for k in _CALL_TIMING)
+    return (
+        0 < timed <= values["calls"]
+        and slowest <= values["elapsed_ms"]
+        and slowest <= total <= slowest * timed
+    )
+
+
 def _optional_numbers(values):
     numbers = {}
+    if _valid_call_timing(values):
+        numbers.update({k: values[k] for k in _CALL_TIMING})
     if type(values.get("nightly_calls")) is int and 0 <= values["nightly_calls"] <= values["calls"]:
         numbers["nightly_calls"] = values["nightly_calls"]
     if (

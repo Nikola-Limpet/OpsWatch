@@ -72,6 +72,42 @@ def metrics(elapsed_ms, **changes):
     return json.dumps({**data, **changes})
 
 
+def test_model_waits_include_stopped_attempts_but_exclude_untimed_history(config, tmp_path, monkeypatch):
+    monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
+    model = "gpt-6.3-astra"
+    first = metrics(
+        2000, model=model, nightly_calls=2, timed_calls=2, total_call_ms=2250, slowest_call_ms=1750
+    )
+    stopped = metrics(
+        3100, model=model, nightly_calls=2, timed_calls=2, total_call_ms=5750, slowest_call_ms=3000
+    )
+    with closing(sqlite3.connect(tmp_path / "opswatch.sqlite3")) as db, db:
+        db.execute("CREATE TABLE pr_reviews(id INTEGER PRIMARY KEY, status TEXT, created REAL, metrics TEXT)")
+        db.executemany(
+            "INSERT INTO pr_reviews(status,created,metrics) VALUES(?,?,?)",
+            [
+                ("passed", NOW, first),
+                ("interrupted", NOW, stopped),
+                ("passed", NOW, metrics(7000, model=model)),
+                ("passed", NOW - 8 * DAY, first),
+            ],
+        )
+    report = outcomes(config)
+    current = report["current"]["reviews"]["by_model"][model]
+    assert current["calls"] == 6
+    assert current["timed_calls"] == current["nightly_calls"] == 4
+    assert current["total_call_ms"] == 8000
+    assert current["slowest_call_ms"] == 3000
+    assert current["calls_on_stopped_reviews"] == 2
+    assert current["usage_calls"] == 0
+    previous = report["previous"]["reviews"]["by_model"][model]
+    assert previous["slowest_call_ms"] == 1750
+    assert previous["calls_on_stopped_reviews"] == 0
+    text = outcomes_text(report)
+    assert "4 timed calls · mean 2.00s · slowest 3.00s" in text
+    assert text.count("2 calls on stopped reviews") == 1
+
+
 def test_outcomes_count_each_stop_once_without_returning_diagnostics(config, tmp_path, monkeypatch):
     monkeypatch.setattr("opswatch.outcomes.time", SimpleNamespace(time=lambda: NOW))
     reason = "PR changed during review. Request a new review."
@@ -105,6 +141,8 @@ def test_outcomes_count_each_stop_once_without_returning_diagnostics(config, tmp
     by_model = current["by_model"]
     assert set(by_model) == {public_model, "unattributed"}
     assert by_model[public_model]["calls"] == 6
+    assert by_model[public_model]["calls_on_stopped_reviews"] == 4
+    assert by_model["unattributed"]["calls_on_stopped_reviews"] == 2
     assert by_model[public_model]["jobs"] == 3
     assert by_model["unattributed"]["calls"] == 2
     assert sum(group["calls"] for group in by_model.values()) == current["calls"]
@@ -240,6 +278,7 @@ def test_outcomes_read_old_and_damaged_history_without_migrating_or_leaking(conf
         "by_model": {
             "unattributed": {
                 "jobs": 2,
+                "calls_on_stopped_reviews": 0,
                 "calls": 5,
                 "nightly_calls": 0,
                 "usage_calls": 1,

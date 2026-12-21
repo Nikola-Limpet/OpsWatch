@@ -119,13 +119,43 @@ def test_timing_boundaries_and_combined_receipts(monkeypatch):
 
 def test_nightly_calls_are_counted_without_borrowing_another_calls_tokens():
     metrics = ReviewMetrics()
-    metrics.count_call("redacted", nightly=True)
-    metrics.count_call("ok")
-    metrics.count_usage(RECEIPT)
-    raw = metrics.record("passed", 1, review_metrics.time.monotonic(), 1)
+    started = review_metrics.time.monotonic()
+    with metrics.measure_call("redacted", nightly=True), metrics.measure_call("ok"):
+        metrics.count_usage(RECEIPT)
+    raw = metrics.record("passed", 1, started, 1)
     result = parse_metrics(raw)
     assert result["calls"] == 2
     assert result["nightly_calls"] == 1
     assert result["usage_calls"] == 1
     assert "usage_calls" not in parse_metrics(json.dumps({**result, "usage_calls": 2}))
     assert parse_metrics(raw.replace('"calls":', '"calls":1,"calls":')) is None
+
+
+def test_overlapping_calls_and_timeouts_have_independent_waits_without_prompt_data(monkeypatch):
+    ticks = iter([1, 1.5, 3, 3.25, 4])
+    monkeypatch.setattr(review_metrics, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    metrics = ReviewMetrics()
+    with metrics.measure_call("private-one", nightly=True):
+        with pytest.raises(TimeoutError), metrics.measure_call("private-two", nightly=True):
+            raise TimeoutError("private-error")
+    raw = metrics.record("blocked", 0, 1, 0)
+    assert "private" not in raw
+    record = parse_metrics(raw)
+    assert record["elapsed_ms"] == 3000
+    assert record["timed_calls"] == record["nightly_calls"] == 2
+    assert record["slowest_call_ms"] == 2250
+    assert record["total_call_ms"] == 3750
+    assert "usage_calls" not in record
+    for bad in (
+        {"timed_calls": True},
+        {"timed_calls": 3},
+        {"timed_calls": 0},
+        {"total_call_ms": -1},
+        {"total_call_ms": 4501},
+        {"slowest_call_ms": 3001},
+        {"slowest_call_ms": "private"},
+        {"total_call_ms": 100},
+    ):
+        parsed = parse_metrics(json.dumps({**record, **bad}))
+        assert parsed["calls"] == 2
+        assert not {"timed_calls", "total_call_ms", "slowest_call_ms"} & parsed.keys()

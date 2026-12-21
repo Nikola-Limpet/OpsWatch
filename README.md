@@ -332,6 +332,12 @@ for each measured request.
   in `reviews.by_model`. Private aliases and older calls with no recorded model
   share the unattributed group. A request stopped before the first call adds
   no model usage.
+- Each timed call measures how long the worker waited for one reviewer, including
+  setup, validation and failed attempts. Use the mean and slowest call to spot
+  delays even when Nightly has no token receipts. Reviewers run in parallel, so
+  their times can overlap. The mean excludes calls without timing data.
+  **Calls on stopped reviews** counts every call on a blocked or interrupted
+  request, including calls that succeeded before the review stopped.
 - Token counts come from [Codex CLI completion events](https://developers.openai.com/codex/noninteractive).
   Cached input is part of total input. Missing or ambiguous receipts, including
   Nightly calls, stay unmeasured. Check the number of reporting calls before

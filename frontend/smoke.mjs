@@ -83,6 +83,7 @@ async function checkReview(page, offline, inspect) {
     assert(destinations.every(href => href.startsWith('t3code://threads/')));
     await page.getByRole('button', { name: 'Review time and usage' }).click();
     await page.getByText('Token usage reported for 0 of 6 calls').waitFor();
+    await page.getByText('6 timed calls · Mean 17.0 s · Slowest 28.0 s').waitFor();
     const confirm = page.getByRole('button', { name: 'Confirmed', exact: true });
     assert.equal(await confirm.count(), 1);
     await confirm.click();
@@ -117,7 +118,9 @@ async function checkReview(page, offline, inspect) {
     await page.getByRole('row', { name: 'Confirmed findings 1 of 1 Unrated' }).waitFor();
     await page.getByRole('row', { name: 'Precision on rated findings 100.0% · 1 rated Unmeasured' }).waitFor();
     await page.getByRole('row', { name: 'Queue wait · median 10.0 s Unmeasured' }).waitFor();
-    await page.getByRole('row', { name: /Calls by requested model.*gpt-6\.3-astra.*6 calls · 0 reporting/ }).waitFor();
+    const calls = page.getByRole('row', { name: /Calls by requested model.*gpt-6\.3-astra.*6 calls · 0 reporting/ });
+    await calls.getByText('6 timed calls · Mean 17.0 s · Slowest 28.0 s').waitFor();
+    await calls.getByText(/6 via Nightly/).waitFor();
     await page.getByRole('row', { name: /Files omitted.*1 of 7 files/ }).waitFor();
     await inspect('review outcomes');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

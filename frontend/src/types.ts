@@ -183,8 +183,13 @@ export interface ReviewFix extends NightlyJob {
   commit_url?: string;
   updated: number;
 }
+export interface ReviewCallTiming {
+  timed_calls?: number;
+  total_call_ms?: number;
+  slowest_call_ms?: number;
+}
 export interface PullRequestReview extends NightlyJob {
-  local_metrics?: {
+  local_metrics?: ReviewCallTiming & {
     model?: string;
     stop_reason?: string;
     queue_wait_ms?: number;

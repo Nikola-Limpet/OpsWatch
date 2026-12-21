@@ -466,10 +466,12 @@ async def review_patch(
     if before_start is not None:
         await retry_write(before_start)
 
-    def submit(role, prompt, batch, *, expected=None):
+    async def submit(role, prompt, batch, *, expected=None):
         metrics.model = model
-        metrics.count_call(prompt, nightly=isinstance(runner, NightlyReviews))
-        return _run_review(role, prompt, batch, config, model, env, runner, metrics, expected=expected)
+        with metrics.measure_call(prompt, nightly=isinstance(runner, NightlyReviews)):
+            return await _run_review(
+                role, prompt, batch, config, model, env, runner, metrics, expected=expected
+            )
 
     timeout = config.repair.review_timeout_seconds if allow_partial else None
     try:

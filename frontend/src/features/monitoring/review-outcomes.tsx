@@ -12,10 +12,12 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { request } from '../../api';
-import type { PullRequestReview } from '../../types';
+import type { PullRequestReview, ReviewCallTiming } from '../../types';
 
-interface ModelUsage {
+interface ModelUsage extends ReviewCallTiming {
   calls: number;
+  calls_on_stopped_reviews?: number;
+  nightly_calls?: number;
   usage_calls: number;
   input_tokens: number;
   output_tokens: number;
@@ -124,6 +126,17 @@ function runtime(ms?: number | null) {
   return `${(ms / 60000).toFixed(1)} min`;
 }
 
+function callTiming(timing: ReviewCallTiming) {
+  const { timed_calls: count, total_call_ms: total, slowest_call_ms: slowest } = timing;
+  if (!count || total == null || slowest == null) return null;
+  return (
+    <span className="block">
+      {quantity(count, 'timed call')} · Mean {runtime(Math.round(total / count))}
+      {' · '}Slowest {runtime(slowest)}
+    </span>
+  );
+}
+
 export function ReviewTiming({
   metrics: m,
 }: {
@@ -141,6 +154,7 @@ export function ReviewTiming({
         {m.to_findings_ms != null && (
           <p>Request to findings · {runtime(m.to_findings_ms)}</p>
         )}
+        {callTiming(m)}
         <p>
           {m.calls === 0
             ? 'No reviewer calls'
@@ -215,6 +229,13 @@ function modelSummary(reviews: Period['reviews']) {
             {model === 'unattributed' ? 'Unattributed' : model}
           </span>
           {quantity(usage.calls, 'call')} · {usage.usage_calls} reporting
+          {usage.nightly_calls ? ` · ${usage.nightly_calls} via Nightly` : null}
+          {callTiming(usage)}
+          {usage.calls_on_stopped_reviews ? (
+            <span className="block">
+              {quantity(usage.calls_on_stopped_reviews, 'call')} on stopped reviews
+            </span>
+          ) : null}
           {usage.usage_calls > 0 && (
             <span className="block">
               {quantity(usage.input_tokens + usage.output_tokens, 'reported token')}

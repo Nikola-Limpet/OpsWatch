@@ -172,8 +172,10 @@ export function SystemReadiness({
                   : 'No heartbeat recorded'}
               </p>
               {row.key === 'monitor' && verification ? (
-                <p role="status">
-                  <strong>{verification.label}.</strong> {verification.detail}
+                <p>
+                  <output>
+                    <strong>{verification.label}.</strong> {verification.detail}
+                  </output>
                 </p>
               ) : null}
               {!failed && ['stale', 'not_started'].includes(row.state) ? (
